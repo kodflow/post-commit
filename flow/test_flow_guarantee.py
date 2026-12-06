@@ -1,0 +1,184 @@
+import base64
+import json
+import unittest
+from unittest.mock import patch
+
+from flow_api import APIError
+from flow_controller import Controller, blob_sha
+from flow_guarantee import GUARD_NAME, LABELS, guarantee, guard_ruleset, main
+from flow_policy import rulesets
+from test_flow_policy import example_policy
+
+
+class FakeRepo:
+    """One repository's refs, files, labels, settings and rulesets, in memory."""
+
+    def __init__(self, *, installed=True, develop=True, merge_commit=True):
+        self.metadata = {"default_branch": "main", "allow_merge_commit": merge_commit,
+                         "delete_branch_on_merge": True, "owner": {"type": "User"}}
+        self.refs = {"main": "m1"} | ({"develop": "d1"} if develop else {})
+        self.files = {"main": {}, "develop": {}}
+        self.labels = []
+        self.rules = {}
+        self.mutations = []
+        if installed:
+            workflow = "jobs: {}\n"
+            policy = example_policy() | {"managed_files": {".github/workflows/ci.yml": blob_sha(workflow)},
+                                         "qualification_workflow": ".github/workflows/ci.yml"}
+            for branch in ("main", "develop"):
+                self.files[branch][".github/workflows/ci.yml"] = workflow
+            self.files["main"][".github/flow-policy.json"] = json.dumps(policy)
+
+    def pages(self, endpoint, field=None, parameters=None):
+        if endpoint.endswith("/labels"):
+            return [{"name": name} for name in self.labels]
+        if endpoint.endswith("/rulesets"):
+            return [{"id": i, "name": r["name"], "source_type": "Repository"} for i, r in self.rules.items()]
+        raise AssertionError(endpoint)
+
+    def request(self, method, endpoint, payload=None):
+        if method != "GET":
+            self.mutations.append((method, endpoint, payload))
+            return self.write(method, endpoint, payload)
+        path = endpoint.split("?")[0]
+        if path == "repos/a/b":
+            return self.metadata
+        if "/git/ref/heads/" in path:
+            branch = path.rsplit("/", 1)[1]
+            if branch not in self.refs:
+                raise APIError(endpoint, 404)
+            return {"object": {"sha": self.refs[branch]}}
+        if "/contents/" in path:
+            name = path.split("/contents/", 1)[1]
+            ref = endpoint.split("ref=")[1]
+            text = self.files.get(ref, {}).get(name)
+            if text is None:
+                raise APIError(endpoint, 404)
+            return {"encoding": "base64", "size": len(text), "sha": blob_sha(text),
+                    "content": base64.b64encode(text.encode()).decode()}
+        if "/rulesets/" in path:
+            return self.rules[int(path.rsplit("/", 1)[1])]
+        raise AssertionError(endpoint)
+
+    def write(self, method, endpoint, payload):
+        if endpoint.endswith("/git/refs"):
+            branch = payload["ref"].removeprefix("refs/heads/")
+            self.refs[branch] = payload["sha"]
+            # GitHub copies the tree of the commit; so does the fake.
+            self.files[branch] = dict(self.files["main"])
+        elif endpoint.endswith("/labels"):
+            self.labels.append(payload["name"])
+        elif endpoint.endswith("/rulesets"):
+            self.rules[len(self.rules) + 1] = dict(payload)
+        elif "/rulesets/" in endpoint:
+            self.rules[int(endpoint.rsplit("/", 1)[1])] = dict(payload)
+        elif endpoint == "repos/a/b":
+            self.metadata.update(payload)
+        else:
+            raise AssertionError(endpoint)
+        return {"id": len(self.rules)}
+
+
+class GuaranteeTests(unittest.TestCase):
+    def test_guard_forbids_deletion_and_force_push_of_both_branches_without_bypass(self):
+        rule = guard_ruleset()
+        self.assertEqual(rule["rules"], [{"type": "deletion"}, {"type": "non_fast_forward"}])
+        self.assertEqual(rule["conditions"]["ref_name"]["include"], ["refs/heads/develop", "refs/heads/main"])
+        self.assertEqual(rule["bypass_actors"], [])
+        self.assertEqual(rule["enforcement"], "active")
+
+    def test_nothing_is_assumed_before_installation(self):
+        repo = FakeRepo(installed=False, develop=False)
+        self.assertEqual(guarantee(repo, "a/b", apply=True), {"state": "not-installed"})
+        self.assertEqual(repo.mutations, [])
+
+    def test_check_reports_every_missing_piece_without_writing(self):
+        repo = FakeRepo(develop=False, merge_commit=False)
+        result = guarantee(repo, "a/b")
+        self.assertEqual(result["state"], "drift")
+        self.assertEqual(repo.mutations, [])
+        for expected in ("develop-missing", "merge-commits-disabled", f"ruleset-missing:{GUARD_NAME}",
+                         "ruleset-missing:flow-develop", "ruleset-missing:flow-main", "ruleset-missing:flow-writer",
+                         *(f"label-missing:{name}" for name in LABELS)):
+            self.assertIn(expected, result["drift"])
+
+    def test_apply_repairs_then_second_run_is_a_no_op(self):
+        repo = FakeRepo(develop=False, merge_commit=False)
+        self.assertEqual(guarantee(repo, "a/b", apply=True)["state"], "repaired")
+        self.assertEqual(repo.refs["develop"], "m1")
+        self.assertTrue(repo.metadata["allow_merge_commit"])
+        self.assertEqual(sorted(repo.labels), sorted(LABELS))
+        names = {rule["name"] for rule in repo.rules.values()}
+        self.assertEqual(names, {GUARD_NAME, "flow-develop", "flow-main", "flow-writer"})
+        repo.mutations.clear()
+        result = guarantee(repo, "a/b", apply=True)
+        self.assertEqual((result["state"], result["drift"], repo.mutations), ("conform", [], []))
+        self.assertEqual(guarantee(repo, "a/b")["state"], "conform")
+
+    def test_altered_guard_is_restored(self):
+        repo = FakeRepo()
+        guarantee(repo, "a/b", apply=True)
+        identifier = next(i for i, r in repo.rules.items() if r["name"] == GUARD_NAME)
+        repo.rules[identifier] = guard_ruleset() | {"rules": [{"type": "non_fast_forward"}]}
+        result = guarantee(repo, "a/b")
+        self.assertIn(f"ruleset-altered:{GUARD_NAME}", result["drift"])
+        guarantee(repo, "a/b", apply=True)
+        self.assertEqual(repo.rules[identifier], guard_ruleset())
+
+    def test_guard_installed_but_required_checks_wait_for_producers(self):
+        repo = FakeRepo()
+        repo.files["develop"][".github/workflows/ci.yml"] = "jobs: {old: {}}\n"
+        result = guarantee(repo, "a/b", apply=True)
+        self.assertEqual(result["state"], "producers-pending")
+        self.assertIn("producer-not-installed:develop:.github/workflows/ci.yml", result["drift"])
+        names = {rule["name"] for rule in repo.rules.values()}
+        self.assertEqual(names, {GUARD_NAME})
+        self.assertFalse(names & {r["name"] for r in rulesets(example_policy())})
+        self.assertEqual(guarantee(repo, "a/b", apply=True)["state"], "producers-pending")
+
+    def test_policy_without_producer_pins_never_gets_required_checks(self):
+        for managed in ({}, {".coderabbit.yaml": "x"}):
+            repo = FakeRepo()
+            policy = example_policy() | {"managed_files": managed, "qualification_workflow": ".github/workflows/ci.yml"}
+            repo.files["main"][".github/flow-policy.json"] = json.dumps(policy)
+            result = guarantee(repo, "a/b", apply=True)
+            self.assertEqual(result["state"], "producers-pending")
+            self.assertIn("producer-not-installed:policy:managed_files", result["drift"])
+            self.assertEqual({rule["name"] for rule in repo.rules.values()}, {GUARD_NAME})
+
+    def test_unrelated_rulesets_are_untouched(self):
+        repo = FakeRepo()
+        repo.rules[50] = {"name": "post-commit", "rules": [{"type": "deletion"}]}
+        guarantee(repo, "a/b", apply=True)
+        self.assertEqual(repo.rules[50], {"name": "post-commit", "rules": [{"type": "deletion"}]})
+
+    def test_check_mode_exit_status_follows_drift(self):
+        repo = FakeRepo(develop=False)
+        registry = {"policy": example_policy(), "projects": {"a/b": {}}}
+        import tempfile, os, io, contextlib
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "projects.json")
+            with open(path, "w") as handle:
+                json.dump(registry, handle)
+            with patch("flow_guarantee.GitHub", return_value=repo), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--registry", path, "--check", "a/b"]), 1)
+                self.assertEqual(main(["--registry", path, "--apply", "a/b"]), 0)
+                self.assertEqual(main(["--registry", path, "--check", "a/b"]), 0)
+            repo.files["develop"][".github/workflows/ci.yml"] = "drifted\n"
+            with patch("flow_guarantee.GitHub", return_value=repo), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--registry", path, "--apply", "a/b"]), 1)
+
+
+class PromotionKeepsDevelopTests(unittest.TestCase):
+    def test_develop_deleted_by_promotion_merge_is_recreated_at_promotion_head(self):
+        repo = FakeRepo()
+        del repo.refs["develop"]  # what delete_branch_on_merge did on 2026-12-05
+        self.assertTrue(Controller(repo, "a/b", apply=True).keep_develop("h"))
+        self.assertEqual(repo.refs["develop"], "h")
+        repo.mutations.clear()
+        self.assertFalse(Controller(repo, "a/b", apply=True).keep_develop("h"))
+        self.assertEqual(repo.mutations, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

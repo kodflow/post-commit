@@ -1,0 +1,195 @@
+"""Guarantee what the flow assumes on every enrolled repository; report drift.
+
+The migration (flow_rollout) installs producers and, only then, protections.
+It stops early when a project's authored workflow drifts from its reviewed
+profile, and with it every protection: ktn-linter ran for days with develop
+unprotected, and merging a promotion with delete_branch_on_merge deleted it.
+
+This step does not regenerate the migration. Once the flow is installed (its
+policy is on main) it reads the installed state and makes sure that:
+
+- develop exists (created from main's head when absent);
+- develop and main carry flow-branch-guard: no deletion, no force push, no
+  bypass. It needs no producer, so it never waits on one;
+- merge commits are allowed (promotions merge with merge_method=merge);
+- the flow:merge / flow:correction / flow:policy labels exist;
+- the producer-dependent rulesets (flow-develop, flow-main, flow-writer) are
+  reconciled once the managed files pinned in the installed policy match on
+  both branches. A required check is still never installed before its producer.
+
+Default is a dry run that reports drift; --check exits non-zero on drift;
+--apply repairs it. Unrelated rulesets and settings are left alone.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+from flow_api import APIError, GitHub, reconcile_rules, repository_name
+from flow_controller import contents
+from flow_policy import validate_policy
+
+
+POLICY_PATH = ".github/flow-policy.json"
+GUARD_NAME = "flow-branch-guard"
+FLOW_BRANCHES = ("develop", "main")
+LABELS = {
+    "flow:merge": "Request serialized admission and merge",
+    "flow:correction": "Authorize use of the correction reserve during promotion",
+    "flow:policy": "Administrator-approved update of managed CI policy files",
+}
+
+
+def guard_ruleset():
+    """Deletion and force-push protection for both flow branches, no bypass."""
+    return {"name": GUARD_NAME, "target": "branch", "enforcement": "active", "bypass_actors": [],
+            "conditions": {"ref_name": {"include": ["refs/heads/" + b for b in FLOW_BRANCHES], "exclude": []}},
+            "rules": [{"type": "deletion"}, {"type": "non_fast_forward"}]}
+
+
+def ensure_labels(api, repo, *, apply=False):
+    existing = {label["name"] for label in api.pages(f"repos/{repo}/labels")}
+    missing = [name for name in LABELS if name not in existing]
+    if apply:
+        for name in missing:
+            api.request("POST", f"repos/{repo}/labels", {"name": name, "color": "0969da", "description": LABELS[name]})
+    return missing
+
+
+def branch_head(api, repo, branch):
+    try:
+        return api.request("GET", f"repos/{repo}/git/ref/heads/{branch}")["object"]["sha"]
+    except APIError as error:
+        if error.status == 404:
+            return None
+        raise
+
+
+def installed_policy(api, repo):
+    try:
+        raw, _ = contents(api, repo, POLICY_PATH, "main")
+    except APIError as error:
+        if error.status == 404:
+            return None
+        raise
+    return validate_policy(json.loads(raw))
+
+
+def producer_drift(api, repo, policy, branch, ref=None):
+    """Managed files whose blob on branch (read at ref) differs from the policy pin."""
+    drift = []
+    for path, expected in sorted(policy.get("managed_files", {}).items()):
+        try:
+            actual = api.request("GET", f"repos/{repo}/contents/{path}?ref={ref or branch}").get("sha")
+        except APIError as error:
+            if error.status != 404:
+                raise
+            actual = None
+        if actual != expected:
+            drift.append(f"{branch}:{path}")
+    return drift
+
+
+def guarantee(api, repo, *, apply=False):
+    repository_name(repo)
+    metadata = api.request("GET", f"repos/{repo}")
+    if metadata.get("archived") or metadata.get("fork"):
+        return {"state": "skipped-archived-or-fork"}
+    if metadata.get("default_branch") != "main":
+        raise ValueError(f"{repo}: main must remain the default branch")
+    policy = installed_policy(api, repo)
+    if policy is None:
+        # Nothing is assumed before installation; the migration PR is rollout's.
+        return {"state": "not-installed"}
+    drift, changes = [], []
+
+    if branch_head(api, repo, "develop") is None:
+        drift.append("develop-missing")
+        if apply:
+            main = branch_head(api, repo, "main")
+            api.request("POST", f"repos/{repo}/git/refs", {"ref": "refs/heads/develop", "sha": main})
+            changes.append({"created": "develop", "sha": main})
+
+    if metadata.get("allow_merge_commit") is not True:
+        drift.append("merge-commits-disabled")
+        if apply:
+            api.request("PATCH", f"repos/{repo}", {"allow_merge_commit": True})
+            changes.append({"setting": "allow_merge_commit", "value": True})
+
+    for name in ensure_labels(api, repo, apply=apply):
+        drift.append(f"label-missing:{name}")
+
+    guard = reconcile_rules(api, f"repos/{repo}/rulesets", [guard_ruleset()], apply=apply)
+    drift += [f"ruleset-{'missing' if c['method'] == 'POST' else 'altered'}:{GUARD_NAME}" for c in guard]
+    changes += guard
+
+    # A develop not yet created (dry run) will be main's content: read it there.
+    absent = "develop-missing" in drift and not apply
+    managed = policy.get("managed_files")
+    if (not isinstance(managed, dict) or not managed
+            or policy.get("qualification_workflow") not in managed):
+        # Without a pin on the qualification workflow nothing proves its
+        # producers exist; required checks would then wait forever.
+        pending = ["policy:managed_files"]
+    else:
+        pending = (producer_drift(api, repo, policy, "develop", "main" if absent else None)
+                   + producer_drift(api, repo, policy, "main"))
+    if pending:
+        drift += [f"producer-not-installed:{item}" for item in pending]
+    else:
+        from flow_rollout import protect
+        protected = protect(api, repo, policy, apply=apply)
+        drift += [f"ruleset-{'missing' if c['method'] == 'POST' else 'altered'}:{c['payload']['name']}"
+                  for c in protected["changes"]]
+        changes += protected["changes"]
+
+    if not drift:
+        state = "conform"
+    elif not apply:
+        state = "drift"
+    else:
+        # Producer drift is not something this step may repair: it stays
+        # reported, and the run fails, until a reviewed install PR lands.
+        state = "producers-pending" if pending else "repaired"
+    return {"state": state, "drift": drift, "changes": changes,
+            "delete_branch_on_merge": metadata.get("delete_branch_on_merge")}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--registry", default=str(Path(__file__).with_name("projects.json")))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="repair drift")
+    mode.add_argument("--check", action="store_true", help="exit non-zero on drift")
+    parser.add_argument("targets", nargs="*")
+    args = parser.parse_args(argv)
+    registry = json.loads(Path(args.registry).read_text())
+    targets = args.targets or sorted(registry["projects"])
+    original = os.environ.get("GH_TOKEN")
+    failed = False
+    for repo in targets:
+        try:
+            repository_name(repo)
+            if repo not in registry["projects"]:
+                raise ValueError("project profile not registered")
+            key = "FLEET_TOKEN_" + repo.split("/")[0].upper().replace("-", "_")
+            if os.environ.get(key):
+                os.environ["GH_TOKEN"] = os.environ[key]
+            result = guarantee(GitHub(), repo, apply=args.apply)
+            if result["state"] == "producers-pending" or (args.check and result["state"] == "drift"):
+                failed = True
+            print(json.dumps({"repository": repo, **result}))
+        except (APIError, ValueError, KeyError, TypeError, OSError) as error:
+            failed = True
+            print(json.dumps({"repository": repo, "error": str(error)}))
+        finally:
+            if original is None:
+                os.environ.pop("GH_TOKEN", None)
+            else:
+                os.environ["GH_TOKEN"] = original
+    return int(failed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

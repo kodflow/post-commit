@@ -124,6 +124,28 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(evaluate.call_count, 1)
         self.assertTrue(result[0]["merged"])
 
+    def test_promotion_merge_keeps_develop_feature_merge_does_not_touch_it(self):
+        policy = example_policy() | {"managed_files": {}, "qualification_workflow": ".github/workflows/ci.yml"}
+        promotion = self.pr(1, base="main") | {"head": {"sha": "h", "ref": "develop", "repo": {"full_name": "a/b"}}}
+        for pr, kept in ((promotion, True), (self.pr(2), False)):
+            class Merges:
+                def pages(self, endpoint, **kwargs):
+                    return [pr]
+                def request(self, method, endpoint, payload=None):
+                    return {"merged": True} if method == "PUT" else pr
+            controller = Controller(Merges(), "a/b", apply=True)
+            with patch("flow_controller.contents", return_value=(json.dumps(policy).encode(), "blob")), \
+                    patch.object(controller, "writer_locked", return_value=True), \
+                    patch.object(controller, "evaluate", return_value=("flow-promotion", Verdict(True, "qualified"), ("m", "d"))), \
+                    patch.object(controller, "status"), patch.object(controller, "fresh", return_value=True), \
+                    patch.object(controller, "keep_develop", return_value=True) as keep, \
+                    patch("flow_controller.authorized_label", return_value=True):
+                result = controller.run()
+            self.assertTrue(result[0]["merged"])
+            self.assertEqual(keep.called, kept)
+            if kept:
+                keep.assert_called_once_with("h")
+
     def test_missing_exclusive_writer_rule_prevents_merging(self):
         class Empty:
             def pages(self, endpoint):

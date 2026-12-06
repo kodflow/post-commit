@@ -1086,6 +1086,11 @@ if $AUDIT; then
                 if ! python3 "$SCRIPT_DIR/../flow/flow_rollout.py" --registry "$flow_registry" --audit -- "$repo"; then
                     FLEET_ERRORS+=("$repo: flow audit failed")
                 fi
+                # The guarantee is audited apart from the migration: a drifted
+                # profile must not hide a missing develop or its protection.
+                if ! python3 "$SCRIPT_DIR/../flow/flow_guarantee.py" --registry "$flow_registry" --check -- "$repo"; then
+                    FLEET_ERRORS+=("$repo: flow guarantee drift")
+                fi
             else
                 FLEET_ERRORS+=("$repo: flow profile missing")
             fi
@@ -1173,6 +1178,14 @@ for repo in "${TARGETS[@]}"; do
             $AUDIT && flow_args+=(--audit)
             if ! python3 "$SCRIPT_DIR/../flow/flow_rollout.py" "${flow_args[@]}" -- "$repo"; then
                 FLEET_ERRORS+=("$repo: flow migration or protection failed")
+            fi
+            # Run even when the migration step failed: rollout stops at the
+            # first profile drift, and with it every protection. ktn-linter's
+            # develop was deleted that way by a promotion merge (2026-12-05).
+            guarantee_args=(--registry "$flow_registry")
+            if $AUDIT; then guarantee_args+=(--check); elif $APPLY; then guarantee_args+=(--apply); fi
+            if ! python3 "$SCRIPT_DIR/../flow/flow_guarantee.py" "${guarantee_args[@]}" -- "$repo"; then
+                FLEET_ERRORS+=("$repo: flow guarantee failed")
             fi
         else
             printf '%-40s flow=needs-profile\n' "$repo"

@@ -221,6 +221,22 @@ class Controller:
                 return False
         return True
 
+    def keep_develop(self, head):
+        """A promotion's head is develop: never let its merge leave it deleted.
+
+        flow-branch-guard forbids the deletion; this is the second line, for a
+        repository whose guard is missing while delete_branch_on_merge is on.
+        develop is recreated at the promotion head, which main now contains.
+        """
+        try:
+            self.api.request("GET", f"repos/{self.repo}/git/ref/heads/develop")
+            return False
+        except APIError as error:
+            if error.status != 404:
+                raise
+        self.api.request("POST", f"repos/{self.repo}/git/refs", {"ref": "refs/heads/develop", "sha": head})
+        return True
+
     def anchor(self, pr, statuses):
         description = "base=" + pr["base"]["sha"]
         for item in statuses:
@@ -344,6 +360,8 @@ class Controller:
                     response = self.api.request("PUT", f"repos/{self.repo}/pulls/{pr['number']}/merge", {
                         "sha": pr["head"]["sha"], "merge_method": "merge"})
                     result["merged"] = response.get("merged") is True
+                    if result["merged"] and pr["base"]["ref"] == "main":
+                        result["develop_restored"] = self.keep_develop(pr["head"]["sha"])
                     results.append(result)
                     break
             results.append(result)
