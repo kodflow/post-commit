@@ -49,8 +49,10 @@ def guard_ruleset():
 
 
 def ensure_labels(api, repo, *, apply=False):
-    existing = {label["name"] for label in api.pages(f"repos/{repo}/labels")}
-    missing = [name for name in LABELS if name not in existing]
+    # GitHub label names are case-insensitive: "Flow:merge" already is flow:merge,
+    # and creating it again answers 422 on every run.
+    existing = {label["name"].casefold() for label in api.pages(f"repos/{repo}/labels")}
+    missing = [name for name in LABELS if name.casefold() not in existing]
     if apply:
         for name in missing:
             api.request("POST", f"repos/{repo}/labels", {"name": name, "color": "0969da", "description": LABELS[name]})
@@ -89,6 +91,22 @@ def producer_drift(api, repo, policy, branch, ref=None):
         if actual != expected:
             drift.append(f"{branch}:{path}")
     return drift
+
+
+class Journal:
+    """Records every write that succeeded, so a failing apply still says what it did."""
+
+    def __init__(self, api):
+        self.api, self.applied = api, []
+
+    def pages(self, *args, **kwargs):
+        return self.api.pages(*args, **kwargs)
+
+    def request(self, method, endpoint, payload=None, **kwargs):
+        result = self.api.request(method, endpoint, payload, **kwargs)
+        if method != "GET":
+            self.applied.append({"method": method, "endpoint": endpoint})
+        return result
 
 
 def guarantee(api, repo, *, apply=False):
@@ -169,6 +187,7 @@ def main(argv=None):
     original = os.environ.get("GH_TOKEN")
     failed = False
     for repo in targets:
+        api = None
         try:
             repository_name(repo)
             if repo not in registry["projects"]:
@@ -176,13 +195,17 @@ def main(argv=None):
             key = "FLEET_TOKEN_" + repo.split("/")[0].upper().replace("-", "_")
             if os.environ.get(key):
                 os.environ["GH_TOKEN"] = os.environ[key]
-            result = guarantee(GitHub(), repo, apply=args.apply)
+            api = Journal(GitHub())
+            result = guarantee(api, repo, apply=args.apply)
             if result["state"] == "producers-pending" or (args.check and result["state"] == "drift"):
                 failed = True
             print(json.dumps({"repository": repo, **result}))
         except (APIError, ValueError, KeyError, TypeError, OSError) as error:
             failed = True
-            print(json.dumps({"repository": repo, "error": str(error)}))
+            report = {"repository": repo, "error": str(error)}
+            if api is not None and api.applied:
+                report["applied_before_error"] = api.applied
+            print(json.dumps(report))
         finally:
             if original is None:
                 os.environ.pop("GH_TOKEN", None)

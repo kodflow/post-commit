@@ -169,6 +169,39 @@ class GuaranteeTests(unittest.TestCase):
                 self.assertEqual(main(["--registry", path, "--apply", "a/b"]), 1)
 
 
+class FollowUpTests(unittest.TestCase):
+    def test_label_differing_only_in_case_is_not_recreated(self):
+        repo = FakeRepo()
+        repo.labels = ["Flow:Merge", "FLOW:CORRECTION", "flow:policy"]
+        result = guarantee(repo, "a/b", apply=True)
+        self.assertFalse([d for d in result["drift"] if d.startswith("label-missing")])
+        self.assertFalse([m for m in repo.mutations if m[1].endswith("/labels")])
+
+    def test_failing_apply_reports_writes_already_made(self):
+        repo = FakeRepo(develop=False)
+        original = repo.write
+        def fail_on_rulesets(method, endpoint, payload):
+            if endpoint.endswith("/rulesets"):
+                raise APIError(endpoint, 422)
+            return original(method, endpoint, payload)
+        repo.write = fail_on_rulesets
+        registry = {"policy": example_policy(), "projects": {"a/b": {}}}
+        import tempfile, os, io, contextlib
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "projects.json")
+            with open(path, "w") as handle:
+                json.dump(registry, handle)
+            out = io.StringIO()
+            with patch("flow_guarantee.GitHub", return_value=repo), contextlib.redirect_stdout(out):
+                self.assertEqual(main(["--registry", path, "--apply", "a/b"]), 1)
+        report = json.loads(out.getvalue())
+        self.assertIn("error", report)
+        applied = [(item["method"], item["endpoint"]) for item in report["applied_before_error"]]
+        self.assertIn(("POST", "repos/a/b/git/refs"), applied)
+        self.assertIn(("POST", "repos/a/b/labels"), applied)
+        self.assertNotIn(("POST", "repos/a/b/rulesets"), applied)
+
+
 class PromotionKeepsDevelopTests(unittest.TestCase):
     def test_develop_deleted_by_promotion_merge_is_recreated_at_promotion_head(self):
         repo = FakeRepo()
@@ -176,8 +209,25 @@ class PromotionKeepsDevelopTests(unittest.TestCase):
         self.assertTrue(Controller(repo, "a/b", apply=True).keep_develop("h"))
         self.assertEqual(repo.refs["develop"], "h")
         repo.mutations.clear()
-        self.assertFalse(Controller(repo, "a/b", apply=True).keep_develop("h"))
+        with patch("flow_controller.time.sleep") as sleep:
+            self.assertFalse(Controller(repo, "a/b", apply=True).keep_develop("h"))
         self.assertEqual(repo.mutations, [])
+        self.assertEqual(sleep.call_count, 3)  # bounded: four reads, three waits
+
+    def test_asynchronous_deletion_after_first_read_is_still_caught(self):
+        repo = FakeRepo()
+        reads = []
+        original = repo.request
+        def deleting_after_first_read(method, endpoint, payload=None):
+            if method == "GET" and endpoint.endswith("/heads/develop"):
+                reads.append(endpoint)
+                if len(reads) == 2:
+                    repo.refs.pop("develop", None)  # GitHub's auto-delete lands late
+            return original(method, endpoint, payload)
+        repo.request = deleting_after_first_read
+        with patch("flow_controller.time.sleep"):
+            self.assertTrue(Controller(repo, "a/b", apply=True).keep_develop("h"))
+        self.assertEqual(repo.refs["develop"], "h")
 
 
 if __name__ == "__main__":
