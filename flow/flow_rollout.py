@@ -13,6 +13,7 @@ from pathlib import Path
 
 from flow_api import APIError, GitHub, reconcile_rules, repository_name
 from flow_controller import blob_sha, contents
+from flow_guarantee import ensure_labels
 from flow_migrate import combine_workflows, configure_reviewers, main_events, migrate_workflow, migrate_graph_validator, parse_workflow, dump_workflow
 from flow_policy import rulesets, validate_policy
 
@@ -207,14 +208,7 @@ def install_pr(api, repo, files, base, *, apply=False):
 def protect(api, repo, policy, *, apply=False):
     metadata = api.request("GET", f"repos/{repo}")
     if apply:
-        existing_labels = {label["name"] for label in api.pages(f"repos/{repo}/labels")}
-        for name, description in {
-            "flow:merge": "Request serialized admission and merge",
-            "flow:correction": "Authorize use of the correction reserve during promotion",
-            "flow:policy": "Administrator-approved update of managed CI policy files",
-        }.items():
-            if name not in existing_labels:
-                api.request("POST", f"repos/{repo}/labels", {"name": name, "color": "0969da", "description": description})
+        ensure_labels(api, repo, apply=True)
     desired = rulesets(policy)
     if metadata["owner"]["type"] == "Organization":
         owner, name = repo.split("/")

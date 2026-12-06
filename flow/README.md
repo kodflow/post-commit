@@ -106,6 +106,23 @@ PR first. Organization rules are preferred when accessible, scoped to enrolled
 repositories, with repository fallback. Unavailable enforcement is an error.
 Unrelated rulesets and existing migration PR edits are preserved.
 
+## Guarantee
+
+Rollout stops at the first profile drift, and with it every protection. On
+ktn-linter that left develop unprotected; a promotion merge with
+`delete_branch_on_merge` deleted it. `flow/flow_guarantee.py` therefore runs on
+its own once the policy is on main, without regenerating the migration: develop
+exists (created from main), `flow-branch-guard` forbids deleting or force-pushing
+develop and main with no bypass, merge commits are allowed, the `flow:*` labels
+exist, and flow-develop/flow-main/flow-writer are reconciled as soon as the
+`managed_files` pinned in the installed policy match on both branches. The
+controller also recreates develop at the promotion head if a merge removed it.
+
+```sh
+python flow/flow_guarantee.py --check -- kodflow/ktn-linter   # drift, exit 1
+python flow/flow_guarantee.py --apply -- kodflow/ktn-linter   # repair
+```
+
 `scripts/enforce.sh --flow` connects deployment to fleet reconciliation; the
 scheduled workflow enables it. Existing callers without the flag keep their
 old behavior. Profiles currently cover post-commit, ktn-linter, agent, libprobe
