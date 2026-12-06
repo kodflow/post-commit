@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import zipfile
 from dataclasses import asdict
 from pathlib import Path
@@ -221,21 +222,28 @@ class Controller:
                 return False
         return True
 
-    def keep_develop(self, head):
+    def keep_develop(self, head, attempts=4, delay=3.0):
         """A promotion's head is develop: never let its merge leave it deleted.
 
         flow-branch-guard forbids the deletion; this is the second line, for a
         repository whose guard is missing while delete_branch_on_merge is on.
         develop is recreated at the promotion head, which main now contains.
+        GitHub deletes the head branch asynchronously after the merge, so a
+        present develop is re-read a few times (bounded, about 9 s) before it
+        is trusted; the next guarantee run covers a deletion later still.
         """
-        try:
-            self.api.request("GET", f"repos/{self.repo}/git/ref/heads/develop")
-            return False
-        except APIError as error:
-            if error.status != 404:
-                raise
-        self.api.request("POST", f"repos/{self.repo}/git/refs", {"ref": "refs/heads/develop", "sha": head})
-        return True
+        for attempt in range(attempts):
+            if attempt:
+                time.sleep(delay)
+            try:
+                self.api.request("GET", f"repos/{self.repo}/git/ref/heads/develop")
+                continue
+            except APIError as error:
+                if error.status != 404:
+                    raise
+            self.api.request("POST", f"repos/{self.repo}/git/refs", {"ref": "refs/heads/develop", "sha": head})
+            return True
+        return False
 
     def anchor(self, pr, statuses):
         description = "base=" + pr["base"]["sha"]
