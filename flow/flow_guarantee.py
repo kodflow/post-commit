@@ -126,8 +126,15 @@ def guarantee(api, repo, *, apply=False):
 
     # A develop not yet created (dry run) will be main's content: read it there.
     absent = "develop-missing" in drift and not apply
-    pending = (producer_drift(api, repo, policy, "develop", "main" if absent else None)
-               + producer_drift(api, repo, policy, "main"))
+    managed = policy.get("managed_files")
+    if (not isinstance(managed, dict) or not managed
+            or policy.get("qualification_workflow") not in managed):
+        # Without a pin on the qualification workflow nothing proves its
+        # producers exist; required checks would then wait forever.
+        pending = ["policy:managed_files"]
+    else:
+        pending = (producer_drift(api, repo, policy, "develop", "main" if absent else None)
+                   + producer_drift(api, repo, policy, "main"))
     if pending:
         drift += [f"producer-not-installed:{item}" for item in pending]
     else:
@@ -139,8 +146,12 @@ def guarantee(api, repo, *, apply=False):
 
     if not drift:
         state = "conform"
+    elif not apply:
+        state = "drift"
     else:
-        state = "repaired" if apply else "drift"
+        # Producer drift is not something this step may repair: it stays
+        # reported, and the run fails, until a reviewed install PR lands.
+        state = "producers-pending" if pending else "repaired"
     return {"state": state, "drift": drift, "changes": changes,
             "delete_branch_on_merge": metadata.get("delete_branch_on_merge")}
 
@@ -166,7 +177,7 @@ def main(argv=None):
             if os.environ.get(key):
                 os.environ["GH_TOKEN"] = os.environ[key]
             result = guarantee(GitHub(), repo, apply=args.apply)
-            if args.check and result["state"] == "drift":
+            if result["state"] == "producers-pending" or (args.check and result["state"] == "drift"):
                 failed = True
             print(json.dumps({"repository": repo, **result}))
         except (APIError, ValueError, KeyError, TypeError, OSError) as error:

@@ -23,7 +23,8 @@ class FakeRepo:
         self.mutations = []
         if installed:
             workflow = "jobs: {}\n"
-            policy = example_policy() | {"managed_files": {".github/workflows/ci.yml": blob_sha(workflow)}}
+            policy = example_policy() | {"managed_files": {".github/workflows/ci.yml": blob_sha(workflow)},
+                                         "qualification_workflow": ".github/workflows/ci.yml"}
             for branch in ("main", "develop"):
                 self.files[branch][".github/workflows/ci.yml"] = workflow
             self.files["main"][".github/flow-policy.json"] = json.dumps(policy)
@@ -128,10 +129,22 @@ class GuaranteeTests(unittest.TestCase):
         repo = FakeRepo()
         repo.files["develop"][".github/workflows/ci.yml"] = "jobs: {old: {}}\n"
         result = guarantee(repo, "a/b", apply=True)
+        self.assertEqual(result["state"], "producers-pending")
         self.assertIn("producer-not-installed:develop:.github/workflows/ci.yml", result["drift"])
         names = {rule["name"] for rule in repo.rules.values()}
         self.assertEqual(names, {GUARD_NAME})
         self.assertFalse(names & {r["name"] for r in rulesets(example_policy())})
+        self.assertEqual(guarantee(repo, "a/b", apply=True)["state"], "producers-pending")
+
+    def test_policy_without_producer_pins_never_gets_required_checks(self):
+        for managed in ({}, {".coderabbit.yaml": "x"}):
+            repo = FakeRepo()
+            policy = example_policy() | {"managed_files": managed, "qualification_workflow": ".github/workflows/ci.yml"}
+            repo.files["main"][".github/flow-policy.json"] = json.dumps(policy)
+            result = guarantee(repo, "a/b", apply=True)
+            self.assertEqual(result["state"], "producers-pending")
+            self.assertIn("producer-not-installed:policy:managed_files", result["drift"])
+            self.assertEqual({rule["name"] for rule in repo.rules.values()}, {GUARD_NAME})
 
     def test_unrelated_rulesets_are_untouched(self):
         repo = FakeRepo()
@@ -151,6 +164,9 @@ class GuaranteeTests(unittest.TestCase):
                 self.assertEqual(main(["--registry", path, "--check", "a/b"]), 1)
                 self.assertEqual(main(["--registry", path, "--apply", "a/b"]), 0)
                 self.assertEqual(main(["--registry", path, "--check", "a/b"]), 0)
+            repo.files["develop"][".github/workflows/ci.yml"] = "drifted\n"
+            with patch("flow_guarantee.GitHub", return_value=repo), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--registry", path, "--apply", "a/b"]), 1)
 
 
 class PromotionKeepsDevelopTests(unittest.TestCase):
