@@ -161,6 +161,24 @@ def external_e2e_receipt(api, repo, merge, source_run, jobs, spec):
     return ""
 
 
+def writer_bypass_ok(detail, policy):
+    """Whether the merger App, and only it, bypasses flow-writer, as far as the caller can see.
+
+    GitHub returns bypass_actors only to a caller with write access to the
+    ruleset (REST "Get a repository ruleset"), i.e. Administration: write. The
+    controller's token has Administration: read, so for it the field is absent
+    and the exact list cannot be compared. It then falls back to
+    current_user_can_bypass, which states the caller's own bypass: the App
+    must bypass through pull requests only. The full list stays reconciled by
+    flow_guarantee, which runs with Administration: write. When the list is
+    visible it must match exactly.
+    """
+    if "bypass_actors" in detail:
+        expected = [{"actor_type": "Integration", "actor_id": policy["merger_app_id"], "bypass_mode": "pull_request"}]
+        return detail["bypass_actors"] == expected
+    return detail.get("current_user_can_bypass") == "pull_requests_only"
+
+
 class Controller:
     def __init__(self, api, repo, *, apply=False, token=None):
         self.api, self.repo, self.apply = api, repository_name(repo), apply
@@ -213,9 +231,8 @@ class Controller:
                 source = rule.get("ruleset_source_type")
                 endpoint = (f"orgs/{self.repo.split('/')[0]}" if source == "Organization" else f"repos/{self.repo}")
                 detail = self.api.request("GET", endpoint + f"/rulesets/{rule['ruleset_id']}")
-                expected = [{"actor_type": "Integration", "actor_id": policy["merger_app_id"], "bypass_mode": "pull_request"}]
                 if (detail.get("name") == "flow-writer" and detail.get("enforcement") == "active"
-                        and detail.get("bypass_actors") == expected
+                        and writer_bypass_ok(detail, policy)
                         and detail.get("rules") == [{"type": "update"}]):
                     valid = True
             if not valid:

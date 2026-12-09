@@ -163,6 +163,34 @@ class ControllerTests(unittest.TestCase):
                     "rules": [{"type": "update"}, {"type": "required_status_checks"}]}
         self.assertFalse(Controller(Wrong(), "a/b").writer_locked(policy))
 
+    def test_writer_lock_holds_when_bypass_actors_are_hidden(self):
+        # The App's token (Administration: read) is never shown bypass_actors.
+        def ruleset(can_bypass):
+            class Hidden:
+                def pages(self, endpoint):
+                    return [{"type": "update", "ruleset_id": 1, "ruleset_source_type": "Repository"}]
+                def request(self, method, endpoint, payload=None):
+                    return {"name": "flow-writer", "enforcement": "active", "rules": [{"type": "update"}],
+                            "current_user_can_bypass": can_bypass}
+            return Hidden()
+        policy = example_policy()
+        self.assertTrue(Controller(ruleset("pull_requests_only"), "a/b").writer_locked(policy))
+        for can_bypass in ("always", "never", "exempt", None):
+            self.assertFalse(Controller(ruleset(can_bypass), "a/b").writer_locked(policy), can_bypass)
+
+    def test_visible_bypass_actors_must_match_exactly(self):
+        policy = example_policy()
+        class Extra:
+            def pages(self, endpoint):
+                return [{"type": "update", "ruleset_id": 1, "ruleset_source_type": "Repository"}]
+            def request(self, method, endpoint, payload=None):
+                return {"name": "flow-writer", "enforcement": "active", "rules": [{"type": "update"}],
+                        "current_user_can_bypass": "pull_requests_only",
+                        "bypass_actors": [
+                            {"actor_type": "Integration", "actor_id": policy["merger_app_id"], "bypass_mode": "pull_request"},
+                            {"actor_type": "RepositoryRole", "actor_id": 5, "bypass_mode": "always"}]}
+        self.assertFalse(Controller(Extra(), "a/b").writer_locked(policy))
+
     def test_freshness_rechecks_freeze_before_develop_merge(self):
         pr = self.pr()
         promotion = self.pr(2, "main")
