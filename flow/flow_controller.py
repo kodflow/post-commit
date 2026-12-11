@@ -339,7 +339,8 @@ class Controller:
                 all_paths = [os.fsdecode(p) for p in git.git("diff", "--name-only", "-z", "--no-renames", merge_base, head).stdout.split(b"\0") if p]
                 receipts = {name: evidence(name, head=head, base=main, anchor_time=anchor,
                     expected_paths=[p for p in all_paths if not excluded(p, patterns)],
-                    reviews=reviews, comments=comments, statuses=statuses, unresolved=threads[name])
+                    reviews=reviews, comments=comments, statuses=statuses, unresolved=threads[name],
+                    paths_since=lambda old, new: [os.fsdecode(p) for p in git.git("diff", "--name-only", "-z", "--no-renames", old, new).stdout.split(b"\0") if p])
                     for name, patterns in providers.items()}
                 verdict = admit_promotion(head=head, base=main, source_repository=self.repo,
                     repository=self.repo, source_branch="develop", volumes=volumes, limits=caps,

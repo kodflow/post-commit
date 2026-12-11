@@ -20,6 +20,77 @@ def listed_paths(body, expected):
     return set(expected) <= quoted
 
 
+SUMMARY_OPEN = r"<summary>(?:(?!</summary>).)*?"
+LISTED = re.compile(r"(?m)^\s*[-*] `([^`\n]+)`\s*$")
+EXCLUDED = re.compile(r"(?m)^\s*[-*] `([^`\n]+)` is excluded by\b.*$")
+NO_ACTIONABLE = re.compile(r"(?i)\bno actionable comments (?:were )?(?:generated|posted|found)\b")
+
+
+def coderabbit_findings(body):
+    """Count findings from the legacy phrase or the 'N actionable comment(s)
+    inline' layout; an explicit 'no actionable comments' is zero. None means
+    the format is unknown, never zero."""
+    legacy = re.search(r"Actionable comments posted:\s*\**\s*([0-9]+)", body)
+    if legacy:
+        return int(legacy[1])
+    inline = re.search(r"(?i)\*\*([0-9]+) actionable comments?(?: inline)?\*\*", body)
+    if inline:
+        return int(inline[1])
+    if NO_ACTIONABLE.search(body):
+        return 0
+    return None
+
+
+def coderabbit_files(body):
+    """(selected, ignored-by-path-filter) path sets, each only when its count
+    agrees with its list. None when the section is absent or inconsistent."""
+    def section(label, pattern):
+        found = re.search(r"(?is)" + SUMMARY_OPEN + label + r":\s*([0-9]+)</summary>(.*?)</details>", body)
+        if not found:
+            return set()
+        paths = set(pattern.findall(found[2]))
+        return paths if int(found[1]) == len(paths) else None
+    selected = section("Files selected for processing", LISTED)
+    ignored = section("Files ignored due to path filters", EXCLUDED)
+    has_selected = re.search(r"(?i)Files selected for processing:", body)
+    if selected is None or ignored is None or not has_selected:
+        return None
+    return selected, ignored
+
+
+def coderabbit_head_bound(comments, authors, head, cutoff):
+    """A CodeRabbit summary comment, refreshed after the anchor, that says no
+    actionable comments and names this exact head in its own markers."""
+    exact = re.compile(r'(?:change_assessment_commit:"|coveredCommitId":")' + re.escape(head) + '"')
+    for item in comments:
+        body = item.get("body", "")
+        if (item.get("user", {}).get("login") in authors and item.get("updated_at")
+                and timestamp(item["updated_at"]) >= cutoff
+                and NO_ACTIONABLE.search(body) and exact.search(body)):
+            return True
+    return False
+
+
+def prior_coverage(reviews, authors, head, expected, paths_since):
+    """Paths a full-format review of this PR listed that have not changed
+    since that review's commit. Without paths_since nothing is carried."""
+    covered = set()
+    if paths_since is None:
+        return covered
+    for item in reviews:
+        if item.get("user", {}).get("login") not in authors or not item.get("commit_id"):
+            continue
+        files = coderabbit_files(item.get("body", ""))
+        if not files:
+            continue
+        try:
+            changed = set(paths_since(item["commit_id"], head))
+        except Exception:
+            continue
+        covered |= {path for path in files[0] | files[1] if path not in changed}
+    return covered
+
+
 def current_qodo_section(body):
     return re.split(
         r"(?im)(?:<summary>[^<]*(?:previous reviews|audit trail)|^\s*#{1,6}\s+previous reviews\b)",
@@ -27,7 +98,9 @@ def current_qodo_section(body):
     )[0]
 
 
-def evidence(provider, *, head, base, anchor_time, expected_paths, reviews, comments, statuses, unresolved):
+def evidence(provider, *, head, base, anchor_time, expected_paths, reviews, comments, statuses, unresolved, paths_since=None):
+    # paths_since(commit, head) -> paths changed in between; lets a short
+    # head approval inherit the file lists of earlier full reviews.
     if unresolved:
         return Review(head, base, False, False, len(unresolved), "unresolved-findings")
     authors = PROVIDERS[provider]["authors"]
@@ -59,14 +132,21 @@ def evidence(provider, *, head, base, anchor_time, expected_paths, reviews, comm
     if state not in {"APPROVED", "COMMENTED"}:
         return Review(head, base, False, False, 0, "review-not-completed")
     if provider == "coderabbit":
-        findings = re.search(r"Actionable comments posted:\s*([0-9]+)", body)
-        selection = re.search(r"(?is)<summary>[^<]*Files selected for processing:\s*([0-9]+)</summary>(.*?)</details>", body)
-        if not findings or not selection:
+        findings = coderabbit_findings(body)
+        files = coderabbit_files(body)
+        if files is None and state == "APPROVED" and findings is None and not body.strip():
+            # Short approval: no findings and no file list of its own. Accept
+            # only if the CodeRabbit summary comment is bound to this exact head
+            # and reports no actionable comments, and count as covered only the
+            # files an earlier full review listed and the head has not touched.
+            if not coderabbit_head_bound(comments, authors, head, cutoff):
+                return Review(head, base, False, False, 0, "unknown-review-format")
+            carried = prior_coverage(reviews, authors, head, expected_paths, paths_since)
+            return Review(head, base, True, set(expected_paths) <= carried, 0)
+        if findings is None or files is None:
             return Review(head, base, False, False, 0, "unknown-review-format")
-        # A selected-file count that disagrees with its list is not complete.
-        selected = set(re.findall(r"(?m)^\s*[-*] `([^`\n]+)`\s*$", selection[2]))
-        covered = set(expected_paths) <= selected and int(selection[1]) == len(selected)
-        return Review(head, base, True, covered, int(findings[1]))
+        # Path-filtered files were excluded by the provider on purpose, and say so.
+        return Review(head, base, True, set(expected_paths) <= files[0] | files[1], findings)
     current = current_qodo_section(body)
     no_findings = re.search(r"(?im)^\s*[*_✅ ]*no (?:issues|findings|problems) (?:were )?(?:found|detected|identified)[*_!. ]*\s*$", current)
     if not no_findings:
