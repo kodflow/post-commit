@@ -15,6 +15,72 @@ class ReviewAdapterTests(unittest.TestCase):
     def cr_body(self, count=0, paths="* `src/a.py`", number=1):
         return f"**Actionable comments posted: {count}**\n<summary>📒 Files selected for processing: {number}</summary>\n{paths}\n</details>"
 
+    def new_body(self, inline=1, selected="* `src/a.py`", ignored="* `x.lock` is excluded by `!**/*.lock`", n=1, m=1):
+        head = "**%d actionable comment inline** · <sub><picture><img alt=\"Minor\"/></picture></sub> 1" % inline if inline else ""
+        return ("<!-- actionable-findings-layout:v1 -->\n\n" + head + "\n\n<details>\n<summary><picture><source media=\"x\"><img src=\"y\"></picture> "
+                f"Files ignored due to path filters: {m}</summary>\n<dl>\n<dd>\n<br>\n\n{ignored}\n\n</dd>\n</dl>\n</details>\n\n<details>\n<summary><picture><img src=\"y\"></picture> "
+                f"Files selected for processing: {n}</summary>\n<dl>\n<dd>\n<br>\n\n{selected}\n\n</dd>\n</dl>\n</details>")
+
+    def summary_comment(self, head="a" * 40, text="No actionable comments were generated in the recent review.", **updates):
+        return {"user": {"login": "coderabbitai[bot]"}, "updated_at": "2026-10-21T12:00:00Z",
+                "body": f"{text}\n<!-- change_assessment_commit:\"{head}\" -->", **updates}
+
+    def test_new_layout_with_picture_in_summary_and_path_filter_coverage(self):
+        args = self.args() | {"expected_paths": ["src/a.py", "x.lock"],
+                              "reviews": [self.review(self.new_body(), state="COMMENTED")]}
+        result = evidence("coderabbit", **args)
+        self.assertTrue(result.completed and result.complete_coverage)
+        self.assertEqual(result.blocking_findings, 1)
+
+    def test_new_layout_ignored_path_is_not_covered_if_count_disagrees(self):
+        args = self.args() | {"expected_paths": ["src/a.py", "x.lock"],
+                              "reviews": [self.review(self.new_body(m=2), state="COMMENTED")]}
+        self.assertEqual(evidence("coderabbit", **args).error, "unknown-review-format")
+
+    def test_new_layout_missing_expected_path_is_partial(self):
+        args = self.args() | {"expected_paths": ["src/a.py", "other.py"],
+                              "reviews": [self.review(self.new_body(), state="COMMENTED")]}
+        self.assertFalse(evidence("coderabbit", **args).complete_coverage)
+
+    def test_new_layout_changes_requested_blocks(self):
+        result = evidence("coderabbit", **(self.args() | {"reviews": [self.review(self.new_body(), state="CHANGES_REQUESTED")]}))
+        self.assertGreater(result.blocking_findings, 0)
+
+    def short_args(self, since, comments, expected=("src/a.py",)):
+        full = self.review(self.new_body(inline=0, ignored="* `x.lock` is excluded by `!**/*.lock`"),
+                           state="COMMENTED", commit_id="c" * 40, submitted_at="2026-10-21T10:30:00Z")
+        full["body"] = "No actionable comments were generated.\n" + full["body"]
+        short = self.review("", state="APPROVED", submitted_at="2026-10-21T11:30:00Z")
+        return self.args() | {"expected_paths": list(expected), "reviews": [full, short],
+                              "comments": comments, "paths_since": since}
+
+    def test_short_approval_carries_unchanged_files_of_earlier_full_review(self):
+        args = self.short_args(lambda old, new: ["unrelated.py"], [self.summary_comment()], ("src/a.py", "x.lock"))
+        result = evidence("coderabbit", **args)
+        self.assertTrue(result.completed and result.complete_coverage)
+        self.assertEqual(result.blocking_findings, 0)
+
+    def test_short_approval_does_not_cover_files_changed_since_the_full_review(self):
+        args = self.short_args(lambda old, new: ["src/a.py"], [self.summary_comment()])
+        result = evidence("coderabbit", **args)
+        self.assertTrue(result.completed)
+        self.assertFalse(result.complete_coverage)
+
+    def test_short_approval_without_paths_since_covers_nothing(self):
+        args = self.short_args(None, [self.summary_comment()])
+        self.assertFalse(evidence("coderabbit", **args).complete_coverage)
+
+    def test_short_approval_needs_head_bound_no_findings_summary(self):
+        since = lambda old, new: []
+        for comment in (self.summary_comment(head="d" * 40), self.summary_comment(text="1 actionable comment"), None):
+            args = self.short_args(since, [comment] if comment else [])
+            self.assertEqual(evidence("coderabbit", **args).error, "unknown-review-format")
+
+    def test_non_empty_approval_without_format_stays_unknown(self):
+        review = self.review("Looks good", state="APPROVED")
+        args = self.args() | {"reviews": [review], "comments": [self.summary_comment()]}
+        self.assertEqual(evidence("coderabbit", **args).error, "unknown-review-format")
+
     def test_coderabbit_explicit_zero_findings_and_file_list(self):
         result = evidence("coderabbit", **(self.args() | {"reviews": [self.review(self.cr_body())]}))
         self.assertTrue(result.completed and result.complete_coverage)
