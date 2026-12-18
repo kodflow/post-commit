@@ -99,13 +99,17 @@ def validation_receipt(api, repo, pr, policy):
     if not runs:
         return {}, "validation-not-started"
     run = max(runs, key=lambda item: item["id"])
-    if run["status"] != "completed":
+    running = run["status"] != "completed"
+    # A running run is read only for a policy that asks for the review after
+    # some checks; its partial results always come with validation-running,
+    # which nothing may merge on.
+    if running and not policy.get("review_after_checks"):
         return {}, "validation-running"
     attempt = run.get("run_attempt", 1)
     artifacts = api.pages(f"repos/{repo}/actions/runs/{run['id']}/artifacts", "artifacts")
     artifacts = [a for a in artifacts if a["name"] == f"flow-candidate-{attempt}" and not a.get("expired")]
     if len(artifacts) != 1 or artifacts[0].get("size_in_bytes", 0) > 65536:
-        return {}, "candidate-receipt-missing"
+        return {}, "validation-running" if running and not artifacts else "candidate-receipt-missing"
     raw = api.request("GET", f"repos/{repo}/actions/artifacts/{artifacts[0]['id']}/zip", raw=True)
     try:
         if len(raw) > 65536:
@@ -128,11 +132,30 @@ def validation_receipt(api, repo, pr, policy):
         # A missing or duplicate summary must not accidentally validate a lane.
         if len(matches) == 1 and matches[0]["status"] == "completed":
             result[context] = matches[0]["conclusion"]
+    if running:
+        return result, "validation-running"
     if policy.get("external_e2e") and all(result.get(c) == "success" for c in policy["promotion_checks"]):
         error = external_e2e_receipt(api, repo, pr["merge_commit_sha"], run, jobs, policy["external_e2e"])
         if error:
             return {}, error
     return result, ""
+
+
+def review_gate(policy, checks, validation_error):
+    """Return (review_ready, merge_block) for a promotion's CI results.
+
+    merge_block is empty only when the receipt is clean and every promotion
+    check succeeded: review_after_checks never changes it. review_ready is
+    true then, or, when the policy names review_after_checks, as soon as
+    those checks succeeded on a valid receipt whose run may still be going.
+    """
+    merge_block = validation_error or (
+        "validation-incomplete" if any(checks.get(name) != "success" for name in policy["promotion_checks"]) else "")
+    early = policy.get("review_after_checks")
+    review_ready = not merge_block or bool(
+        early and validation_error in ("", "validation-running")
+        and all(checks.get(name) == "success" for name in early))
+    return review_ready, merge_block
 
 
 def external_e2e_receipt(api, repo, merge, source_run, jobs, spec):
@@ -327,15 +350,18 @@ class Controller:
                 if any(volumes[name].exceeds(caps[name].hard) for name in caps):
                     return context, Verdict(False, "hard-limit"), None
                 checks, validation_error = validation_receipt(self.api, self.repo, pr, policy)
-                if validation_error:
-                    return context, Verdict(False, validation_error), None
-                if any(checks.get(name) != "success" for name in policy["promotion_checks"]):
-                    return context, Verdict(False, "validation-incomplete"), None
+                review_ready, merge_block = review_gate(policy, checks, validation_error)
+                if not review_ready:
+                    return context, Verdict(False, merge_block), None
                 anchor = self.anchor(pr, statuses)
                 if not anchor:
                     return context, Verdict(False, "review-anchor-not-created-in-dry-run"), None
                 comments = self.api.pages(f"repos/{self.repo}/issues/{pr['number']}/comments")
+                # The marker keyed on head/base keeps this to one request when
+                # the rest of CI finishes after an early one.
                 self.request_reviews(pr, comments, tuple(policy["reviewers"]))
+                if merge_block:
+                    return context, Verdict(False, merge_block), None
                 reviews = self.api.pages(f"repos/{self.repo}/pulls/{pr['number']}/reviews")
                 threads = unresolved_threads(self.api, self.repo, pr["number"])
                 all_paths = [os.fsdecode(p) for p in git.git("diff", "--name-only", "-z", "--no-renames", merge_base, head).stdout.split(b"\0") if p]

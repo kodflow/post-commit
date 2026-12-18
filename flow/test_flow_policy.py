@@ -61,6 +61,21 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse(policy)
 
+    def test_review_after_checks_names_a_subset_of_promotion_checks(self):
+        policy = example_policy() | {"review_after_checks": ["ci-lint", "ci-unit"]}
+        self.assertEqual(self.parse(policy)["review_after_checks"], ["ci-lint", "ci-unit"])
+
+    def test_review_after_checks_is_optional(self):
+        self.assertNotIn("review_after_checks", self.parse(example_policy()))
+
+    def test_malformed_review_after_checks_is_rejected(self):
+        # A check the promotion does not run would never turn green, and an
+        # empty list would request the paid review before any CI result.
+        for value in ([], ["ci-lint", "ci-lint"], ["ci-lint", "ci-other"], "ci-lint", [""], [1], None):
+            policy = example_policy() | {"review_after_checks": value}
+            with self.assertRaises(ValueError, msg=repr(value)):
+                self.parse(policy)
+
     def test_global_review_exclusion_is_rejected(self):
         policy = example_policy()
         policy["reviewers"]["qodo"]["exclude"] = ["**/*"]

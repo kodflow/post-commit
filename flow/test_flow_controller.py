@@ -2,10 +2,11 @@ import io
 import json
 import unittest
 import zipfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from flow_controller import Controller, validation_receipt
-from flow_core import Verdict
+from flow_core import Review, Verdict, Volume
 from test_flow_policy import example_policy
 
 
@@ -50,8 +51,9 @@ class ControllerTests(unittest.TestCase):
     def test_latest_running_validation_does_not_reuse_old_success(self):
         api = ValidationAPI()
         api.run_status = "in_progress"
+        api.request = lambda *args, **kwargs: self.fail("a running run's receipt is read without review_after_checks")
         policy = example_policy() | {"qualification_workflow": ".github/workflows/ci.yml"}
-        self.assertEqual(validation_receipt(api, "a/b", self.pr(), policy)[1], "validation-running")
+        self.assertEqual(validation_receipt(api, "a/b", self.pr(), policy), ({}, "validation-running"))
 
     def test_green_local_summaries_do_not_bypass_external_e2e(self):
         api = ValidationAPI()
@@ -68,6 +70,19 @@ class ControllerTests(unittest.TestCase):
         checks, _ = validation_receipt(api, "a/b", self.pr(), policy)
         self.assertEqual(checks["ci-lint"], "skipped")
         self.assertNotIn("ci-unit", checks)
+
+    def test_running_validation_reports_finished_summaries_only_when_early_review_is_declared(self):
+        api = ValidationAPI()
+        api.run_status = "in_progress"
+        api.jobs[2]["status"] = "in_progress"
+        api.jobs[2]["conclusion"] = None
+        policy = example_policy() | {"qualification_workflow": ".github/workflows/ci.yml",
+                                     "review_after_checks": ["ci-lint", "ci-unit"]}
+        checks, error = validation_receipt(api, "a/b", self.pr(), policy)
+        self.assertEqual(error, "validation-running")
+        self.assertEqual(checks, {"ci-lint": "success", "ci-unit": "success"})
+        api.receipt["head"] = "old"
+        self.assertEqual(validation_receipt(api, "a/b", self.pr(), policy), ({}, "stale-validation"))
 
     def test_no_status_or_merge_mutation_in_dry_run(self):
         class NoWrites:
@@ -219,6 +234,151 @@ class ControllerTests(unittest.TestCase):
                 return [promotion]
         with patch("flow_controller.authorized_label", side_effect=lambda a, r, p, label: label == "flow:merge"):
             self.assertFalse(Controller(Fresh(), "a/b").fresh(pr, "main", "develop"))
+
+
+class FakeGit:
+    """The candidate checkout of a promotion: develop at h, main at b."""
+
+    def __init__(self, directory):
+        pass
+
+    def commit(self, ref):
+        return {"main": "b", "develop": "h", "candidate": "h"}[ref]
+
+    def git(self, *args):
+        return SimpleNamespace(stdout=b"mb\n" if args[0] == "merge-base" else b"a.go\0")
+
+    def metrics(self, base, head, patterns):
+        return Volume(1, 1, 1, 1)
+
+
+class PromotionAPI:
+    """Records the review commands and statuses the controller posts."""
+
+    def __init__(self):
+        self.comments, self.writes = [], []
+
+    def pages(self, endpoint, field=None, parameters=None):
+        return list(self.comments) if endpoint.endswith("/comments") else []
+
+    def request(self, method, endpoint, payload=None, **kwargs):
+        self.writes.append((method, endpoint))
+        if endpoint.endswith("/comments"):
+            self.comments.append({"user": {"login": "kodflow-ci[bot]"}, "body": payload["body"]})
+            return {}
+        return payload | {"created_at": "2026-12-18T10:00:00Z", "creator": {"login": "kodflow-ci[bot]"}}
+
+
+class EarlyReviewTests(unittest.TestCase):
+    """review_after_checks moves the paid review request, never the merge."""
+
+    FAST = {"ci-lint": "success", "ci-unit": "success"}
+    ALL = FAST | {"ci-heavy": "success"}
+
+    def promotion(self):
+        return {"number": 7, "state": "open", "draft": False, "mergeable": True,
+                "base": {"ref": "main", "sha": "b"}, "merge_commit_sha": "m",
+                "head": {"sha": "h", "ref": "develop", "repo": {"full_name": "a/b"}}}
+
+    def evaluate(self, policy, receipt, api=None):
+        """One controller pass on a promotion whose reviews are already complete.
+
+        A complete review is planted so that CI is the only thing left that
+        can hold the merge: the verdict then shows exactly what CI decides.
+        """
+        api = api or PromotionAPI()
+        policy = policy | {"managed_files": {}, "qualification_workflow": ".github/workflows/ci.yml"}
+        done = Review("h", "b", True, True, 0)
+        with patch("flow_controller.contents", return_value=(json.dumps(policy).encode(), "blob")), \
+                patch("flow_controller.authorized_label", return_value=False), \
+                patch("flow_controller.checkout_objects"), \
+                patch("flow_controller.Repository", FakeGit), \
+                patch("flow_controller.validation_receipt", return_value=receipt), \
+                patch("flow_controller.unresolved_threads", return_value={"qodo": [], "coderabbit": []}), \
+                patch("flow_controller.evidence", return_value=done):
+            _, verdict, _ = Controller(api, "a/b", apply=True).evaluate(self.promotion(), [], policy)
+        return verdict, api
+
+    def early(self):
+        return example_policy() | {"review_after_checks": ["ci-lint", "ci-unit"]}
+
+    def requests(self, api):
+        return [c["body"].split("\n")[0] for c in api.comments]
+
+    def test_review_requested_while_the_slow_lane_still_runs(self):
+        verdict, api = self.evaluate(self.early(), (dict(self.FAST), "validation-running"))
+        self.assertEqual(sorted(self.requests(api)), ["/agentic_review", "@coderabbitai full review"])
+        self.assertFalse(verdict.allowed)
+        self.assertEqual(verdict.reason, "validation-running")
+
+    def test_completed_run_with_slow_lane_red_requests_review_but_refuses_merge(self):
+        verdict, api = self.evaluate(self.early(), (self.FAST | {"ci-heavy": "failure"}, ""))
+        self.assertEqual(len(api.comments), 2)
+        self.assertFalse(verdict.allowed)
+        self.assertEqual(verdict.reason, "validation-incomplete")
+
+    def test_no_review_while_a_fast_check_is_red_or_absent(self):
+        for checks in ({"ci-lint": "failure", "ci-unit": "success"}, {"ci-lint": "success"},
+                       {"ci-lint": "success", "ci-unit": "skipped"}, {}):
+            verdict, api = self.evaluate(self.early(), (checks, "validation-running"))
+            self.assertEqual(api.comments, [], checks)
+            self.assertFalse(verdict.allowed, checks)
+
+    def test_receipt_errors_other_than_running_never_request_review(self):
+        for error in ("stale-validation", "candidate-receipt-missing", "validation-not-started"):
+            verdict, api = self.evaluate(self.early(), (dict(self.FAST), error))
+            self.assertEqual(api.comments, [], error)
+            self.assertEqual(verdict.reason, error)
+
+    def test_end_of_ci_never_requests_a_second_review(self):
+        api = PromotionAPI()
+        self.evaluate(self.early(), (dict(self.FAST), "validation-running"), api)
+        self.assertEqual(len(api.comments), 2)
+        verdict, api = self.evaluate(self.early(), (dict(self.ALL), ""), api)
+        self.assertEqual(len(api.comments), 2)
+        self.assertTrue(verdict.allowed)
+        self.assertEqual(verdict.reason, "qualified")
+
+    def test_without_the_option_review_waits_for_all_of_ci(self):
+        for receipt in ((dict(self.FAST), "validation-running"), ({}, "validation-running"),
+                        (self.FAST | {"ci-heavy": "failure"}, "")):
+            verdict, api = self.evaluate(example_policy(), receipt)
+            self.assertEqual(api.comments, [], receipt)
+            self.assertFalse(verdict.allowed)
+        verdict, api = self.evaluate(example_policy(), (dict(self.ALL), ""))
+        self.assertEqual(len(api.comments), 2)
+        self.assertTrue(verdict.allowed)
+
+    def test_merge_waits_for_every_required_check(self):
+        # The run reached its end, every review is complete, and only the
+        # slow summary is missing or not green: nothing may merge.
+        for heavy in ("failure", "cancelled", "skipped", None):
+            checks = dict(self.FAST) if heavy is None else self.FAST | {"ci-heavy": heavy}
+            for error in ("", "validation-running"):
+                verdict, _ = self.evaluate(self.early(), (checks, error))
+                self.assertFalse(verdict.allowed, (heavy, error))
+
+    def test_refused_promotion_is_never_merged(self):
+        pr = self.promotion()
+        class Merges(PromotionAPI):
+            def pages(self, endpoint, field=None, parameters=None):
+                return [pr] if endpoint.endswith("/pulls") else super().pages(endpoint)
+            def request(self, method, endpoint, payload=None, **kwargs):
+                if method == "PUT":
+                    raise AssertionError("merged before every required check passed")
+                return pr if method == "GET" else super().request(method, endpoint, payload)
+        api = Merges()
+        policy = self.early() | {"managed_files": {}, "qualification_workflow": ".github/workflows/ci.yml"}
+        controller = Controller(api, "a/b", apply=True)
+        verdict, _ = self.evaluate(self.early(), (dict(self.FAST), "validation-running"))
+        with patch("flow_controller.contents", return_value=(json.dumps(policy).encode(), "blob")), \
+                patch.object(controller, "writer_locked", return_value=True), \
+                patch.object(controller, "evaluate", return_value=("flow-promotion", verdict, ("b", "h"))), \
+                patch.object(controller, "fresh", return_value=True), \
+                patch("flow_controller.authorized_label", return_value=True):
+            result = controller.run()
+        self.assertEqual(result[0]["merged"], False)
+        self.assertEqual(result[0]["reason"], "validation-running")
 
 
 if __name__ == "__main__":
