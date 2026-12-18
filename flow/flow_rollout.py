@@ -67,7 +67,7 @@ def managed_coderabbit(repo, local, deployed, legacy):
                 source = deployed
             else:
                 source, _ = central.render(None)
-        local, _ = configure_reviewers(source, "")
+        local = configure_reviewers(source)
         rendered, data = central.render(local)
     except Refused as error:
         raise ValueError(str(error)) from error

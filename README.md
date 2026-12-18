@@ -761,7 +761,7 @@ review. Once on `main`, the rule is live everywhere on the next run.
 
 The optional fleet flow separates permissive integration from complete release
 qualification. Lint/unit failures are visible but do not block develop; main
-promotions require lint/unit, heavy tests and current Qodo/CodeRabbit evidence.
+promotions require lint/unit, heavy tests and current CodeRabbit evidence.
 A soft/hard review budget reserves room for corrections and a central App
 controller serializes merges without requiring a rebase. See [flow/README.md](flow/README.md)
 for rules, project profiles, dry-run/apply commands and rollout limitations.
