@@ -442,8 +442,11 @@ class Controller:
                 return context, Verdict(False, "managed-policy-file-changed", (path,)), None
         with self.candidate_directory() as directory:
             remaining = self.remaining()
+            # An exhausted budget starts no fetch; a positive one bounds it.
+            if remaining is not None and remaining <= 0:
+                return context, Verdict(False, "budget-exhausted"), None
             checkout_objects(directory, self.repo, pr["number"], self.token,
-                             timeout=300 if remaining is None else max(1.0, min(300.0, remaining)))
+                             timeout=300 if remaining is None else min(300.0, remaining))
             git = Repository(directory)
             main, develop = git.commit("main"), git.commit("develop")
             # Only a promotion is bound to the base it was validated on. A
@@ -536,8 +539,22 @@ class Controller:
                     result["allowed"] = False
                     result["reason"] = "base-or-head-changed"
                 else:
-                    response = self.api.request("PUT", f"repos/{self.repo}/pulls/{pr['number']}/merge", {
-                        "sha": pr["head"]["sha"], "merge_method": "merge"})
+                    try:
+                        response = self.api.request("PUT", f"repos/{self.repo}/pulls/{pr['number']}/merge", {
+                            "sha": pr["head"]["sha"], "merge_method": "merge"})
+                    except APIError as error:
+                        # A develop PR GitHub refuses to merge (a required
+                        # check failed, a conflict, a stale head) is its own
+                        # verdict: the next PR is still evaluated. Any other
+                        # error, and a refused promotion, still stop the run.
+                        if pr["base"]["ref"] != "develop" or error.status not in (405, 409, 422):
+                            raise
+                        reason = f"merge-refused-{error.status}"
+                        self.status(pr["head"]["sha"], context, "pending", reason)
+                        result["allowed"] = False
+                        result["reason"] = reason
+                        results.append(result)
+                        continue
                     result["merged"] = response.get("merged") is True
                     if result["merged"] and pr["base"]["ref"] == "main":
                         result["develop_restored"] = self.keep_develop(pr["head"]["sha"])
