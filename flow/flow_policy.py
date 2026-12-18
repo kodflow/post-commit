@@ -54,6 +54,14 @@ def validate_policy(policy):
         raise ValueError("promotion_checks must be a nonempty unique list")
     if not {"ci-lint", "ci-unit", "ci-heavy"}.issubset(checks):
         raise ValueError("promotion requires ci-lint, ci-unit and ci-heavy")
+    if "review_after_checks" in policy:
+        # Moves only the paid review request; merging still needs every
+        # promotion check. A name outside them could never turn green.
+        early = policy["review_after_checks"]
+        if (not isinstance(early, list) or not early
+                or any(not isinstance(c, str) or c not in checks for c in early)
+                or len(early) != len(set(early))):
+            raise ValueError("review_after_checks must be a nonempty unique subset of promotion_checks")
     for kind, context in policy.get("check_sources", {}).items():
         if kind not in checks:
             raise ValueError(f"unknown check source: {kind}")

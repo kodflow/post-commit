@@ -61,6 +61,25 @@ After all CI succeeds and the diff fits hard limits, the controller requests
 one full CodeRabbit review and one Qodo review per head/base pair. Vendor push
 triggers are disabled. Polling does not repeat requests or enable paid overflow.
 
+A project may ask for that review earlier by naming, in its
+`.github/flow-policy.json`, the promotion checks after which it is requested:
+
+```json
+"review_after_checks": ["ci-lint", "ci-unit"]
+```
+
+The list is optional, nonempty, unique and a subset of `promotion_checks`.
+Absent, nothing changes. Present, the controller reads the qualification run
+while it is still running: once the candidate receipt matches the current
+head, base and merge, and every named summary has completed with success,
+the review is requested, provided the diff fits the hard limits. Any other
+receipt error (stale, missing, invalid) still requests nothing. The option
+moves only the request. The promotion stays `validation-running` or
+`validation-incomplete`, and so unmergeable, until the run has completed and
+every check in `promotion_checks`, `ci-heavy` included, has succeeded.
+`flow-main` keeps requiring those checks too. The request carries the same
+head/base marker, so the end of CI never posts a second one.
+
 Silence and green commit statuses do not prove a review. Adapters bind completion
 to the current head, require reported file coverage and reject quota, partial,
 error and unresolved-findings results. Unknown formats stay pending. CodeRabbit's

@@ -15,29 +15,6 @@
       "ci-heavy": 15368
     },
     "reviewers": {
-      "qodo": {
-        "soft": {
-          "files": 80,
-          "lines": 2000,
-          "patch_bytes": 64000,
-          "largest_patch_bytes": 16000
-        },
-        "hard": {
-          "files": 100,
-          "lines": 2500,
-          "patch_bytes": 80000,
-          "largest_patch_bytes": 20000
-        },
-        "exclude": [
-          "**/go.sum",
-          "go.sum",
-          "**/Cargo.lock",
-          "Cargo.lock",
-          "**/MODULE.bazel.lock",
-          "MODULE.bazel.lock",
-          "**/*.pb.go"
-        ]
-      },
       "coderabbit": {
         "soft": {
           "files": 80,
