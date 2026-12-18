@@ -45,7 +45,7 @@ def coderabbit_files(body):
     """(selected, ignored-by-path-filter) path sets, each only when its count
     agrees with its list. None when the section is absent or inconsistent."""
     def section(label, pattern):
-        found = re.search(r"(?is)" + SUMMARY_OPEN + label + r":\s*([0-9]+)</summary>(.*?)</details>", body)
+        found = re.search(r"(?is)" + SUMMARY_OPEN + label + r":\s*([0-9]+)(?:</strong>)?</summary>(.*?)</details>", body)
         if not found:
             return set()
         paths = set(pattern.findall(found[2]))
@@ -59,16 +59,18 @@ def coderabbit_files(body):
 
 
 def coderabbit_head_bound(comments, authors, head, cutoff):
-    """A CodeRabbit summary comment, refreshed after the anchor, that says no
-    actionable comments and names this exact head in its own markers."""
+    """The CodeRabbit summary comment, refreshed after the anchor, that says no
+    actionable comments and names this exact head in its own markers, or None."""
     exact = re.compile(r'(?:change_assessment_commit:"|coveredCommitId":")' + re.escape(head) + '"')
     for item in comments:
         body = item.get("body", "")
         if (item.get("user", {}).get("login") in authors and item.get("updated_at")
                 and timestamp(item["updated_at"]) >= cutoff
-                and NO_ACTIONABLE.search(body) and exact.search(body)):
-            return True
-    return False
+                and NO_ACTIONABLE.search(body) and coderabbit_findings(body) == 0 and exact.search(body)
+                and not PARTIAL.search(body)):
+            # A summary that counts a finding, or is partial, never stands in for a review.
+            return body
+    return None
 
 
 def prior_coverage(reviews, authors, head, expected, paths_since):
@@ -120,6 +122,11 @@ def evidence(provider, *, head, base, anchor_time, expected_paths, reviews, comm
                     and re.search(r"(?<![0-9a-f])" + re.escape(head) + r"(?![0-9a-f])", identity[0]) and item.get("updated_at")
                     and timestamp(item["updated_at"]) >= cutoff):
                 candidates.append((timestamp(item["updated_at"]), body, "COMMENTED"))
+    approved = [at for at, _, state in candidates if state == "APPROVED"]
+    if provider == "coderabbit" and approved:
+        # An empty comment CodeRabbit leaves after approving the same head
+        # (its reply to a command) does not replace the approval.
+        candidates = [c for c in candidates if not (c[2] == "COMMENTED" and not c[1].strip() and c[0] >= min(approved))]
     if not candidates:
         blockers = provider_blockers(provider, comments, statuses)
         return Review(head, base, False, False, 0, ",".join(blockers) or "review-not-completed")
@@ -139,9 +146,14 @@ def evidence(provider, *, head, base, anchor_time, expected_paths, reviews, comm
             # only if the CodeRabbit summary comment is bound to this exact head
             # and reports no actionable comments, and count as covered only the
             # files an earlier full review listed and the head has not touched.
-            if not coderabbit_head_bound(comments, authors, head, cutoff):
+            summary = coderabbit_head_bound(comments, authors, head, cutoff)
+            if summary is None:
                 return Review(head, base, False, False, 0, "unknown-review-format")
             carried = prior_coverage(reviews, authors, head, expected_paths, paths_since)
+            # A clean re-review of this head leaves no review, only its summary.
+            listed = coderabbit_files(summary)
+            if listed:
+                carried |= listed[0] | listed[1]
             return Review(head, base, True, set(expected_paths) <= carried, 0)
         if findings is None or files is None:
             return Review(head, base, False, False, 0, "unknown-review-format")
