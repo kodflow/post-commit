@@ -1,4 +1,4 @@
-"""Develop admission, per PR: evaluation, freshness, required checks, checkout.
+"""Develop admission: several merges per run, isolated failures, bounded work.
 
 Every fake here is loud: an endpoint it does not serve fails the test, so a
 code path that starts reading something new cannot pass by accident.
@@ -26,6 +26,7 @@ RULES = [{"type": "required_status_checks", "parameters": {"required_status_chec
 # without Checks: read.
 GREEN = [{"id": 1, "name": "post-commit", "status": "completed", "conclusion": "success"}]
 
+
 def feature(number, base="develop"):
     head = {"sha": f"h{number}", "ref": f"feature-{number}", "repo": {"full_name": "a/b"}}
     if base == "main":
@@ -50,6 +51,7 @@ class FakeSimulation:
             raise MergeConflict("candidate conflicts with the integration branch")
         volume = {name: Volume(1, 1, 1, 1) for name in providers}
         return Snapshot(main, develop, head, "tree", volume, volume)
+
 
 class EvaluateTests(unittest.TestCase):
     def evaluate(self, pr, conflict=False):
@@ -192,8 +194,8 @@ class MergeRefusalTests(unittest.TestCase):
         prs = [feature(1), feature(2)]
         merged = []
         class Merges:
-            def pages(self, endpoint, **kwargs):
-                return prs
+            def pages(self, endpoint, field=None, parameters=None):
+                return prs if endpoint.endswith("/pulls") else []
             def request(self, method, endpoint, payload=None):
                 number = int(endpoint.split("/pulls/")[1].split("/")[0])
                 if method == "PUT":
@@ -221,14 +223,15 @@ class MergeRefusalTests(unittest.TestCase):
 
     def test_other_merge_errors_still_stop_the_repository(self):
         for refusal in (APIError("repos/a/b/pulls/1/merge", 502), OSError("connection reset")):
-            with self.assertRaises(type(refusal)):
-                self.run_with(refusal)
+            results, merged, _ = self.run_with(refusal)
+            self.assertEqual([(r["pr"], r["reason"]) for r in results], [(1, "merge-outcome-unknown")])
+            self.assertEqual(merged, [])
 
-    def test_promotion_merge_refusal_still_stops_the_repository(self):
+    def test_promotion_merge_refusal_is_a_verdict_too(self):
         promotion = feature(1, base="main") | {"head": {"sha": "h1", "ref": "develop", "repo": {"full_name": "a/b"}}}
         class Refuses:
-            def pages(self, endpoint, **kwargs):
-                return [promotion]
+            def pages(self, endpoint, field=None, parameters=None):
+                return [promotion] if endpoint.endswith("/pulls") else []
             def request(self, method, endpoint, payload=None):
                 if method == "PUT":
                     raise APIError(endpoint, 405)
@@ -239,8 +242,8 @@ class MergeRefusalTests(unittest.TestCase):
                 patch.object(controller, "evaluate", return_value=("flow-promotion", Verdict(True, "qualified"), ("m", "d"))), \
                 patch.object(controller, "status"), patch.object(controller, "fresh", return_value=True), \
                 patch("flow_controller.authorized_label", return_value=True):
-            with self.assertRaises(APIError):
-                controller.run()
+            results = controller.run()
+        self.assertEqual([(r["pr"], r["reason"], r["merged"]) for r in results], [(1, "merge-refused-405", False)])
 
 
 class BudgetTests(unittest.TestCase):
