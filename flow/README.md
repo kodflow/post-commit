@@ -96,39 +96,74 @@ Agent's project graph validator reads the preserved authored workflow under
 The generated wrapper graph is guarded by managed-file hashes and migration tests.
 Validator source drift blocks rollout until the pinned profile is reviewed.
 
-After all CI succeeds and the diff fits hard limits, the controller requests
-one full CodeRabbit review per head/base pair. Vendor push
-triggers are disabled. Polling does not repeat requests or enable paid overflow.
+## Review stage
 
-A project may ask for that review earlier by naming, in its
-`.github/flow-policy.json`, the promotion checks after which it is requested:
+CodeRabbit is the only reviewer the controller reads. Where its single paid
+review happens is the policy's `review_stage`:
 
 ```json
-"review_after_checks": ["ci-lint", "ci-unit"]
+"review_stage": "integration",
+"review_wait_minutes": 20
 ```
 
-The list is optional, nonempty, unique and a subset of `promotion_checks`.
-Absent, nothing changes. Present, the controller reads the qualification run
-while it is still running: once the candidate receipt matches the current
-head, base and merge, and every named summary has completed with success,
-the review is requested, provided the diff fits the hard limits. Any other
-receipt error (stale, missing, invalid) still requests nothing. The option
-moves only the request. The promotion stays `validation-running` or
-`validation-incomplete`, and so unmergeable, until the run has completed and
-every check in `promotion_checks`, `ci-heavy` included, has succeeded.
-`flow-main` keeps requiring those checks too. The request carries the same
-head/base marker, so the end of CI never posts a second one.
+**`promotion`** (the default, unchanged). After all CI succeeds and the diff
+fits hard limits, the controller requests one full CodeRabbit review per
+head/base pair on the promotion, then requires its evidence. Vendor push
+triggers are disabled. Polling does not repeat requests or enable paid
+overflow. A project may ask for that review earlier with
+`"review_after_checks": ["ci-lint", "ci-unit"]`: optional, nonempty, unique,
+a subset of `promotion_checks`. It moves only the request: the promotion
+stays `validation-running` or `validation-incomplete`, and so unmergeable,
+until every check in `promotion_checks` has succeeded, and the request
+carries the same head/base marker, so the end of CI never posts a second one.
 
 Silence and green commit statuses do not prove a review. Adapters bind completion
 to the current head, require reported file coverage and reject quota, partial,
 error and unresolved-findings results. Unknown formats stay pending. CodeRabbit's
-format was checked against real reviews.
+format was checked against real reviews. ktn-linter PR 861 exposed CodeRabbit
+success with description "Review rate limited" and no submitted review; this is
+covered by tests. After quota recovery, an operator may request a review with
+`@coderabbitai full review`; the controller does not retry paid reviews.
 
-ktn-linter PR 861 exposed CodeRabbit success with description "Review rate
-limited" and no submitted review. This is covered by tests.
-After quota recovery, an operator may request a review manually using
-`@coderabbitai full review`; the controller does not retry paid reviews
-continuously.
+**`integration`**. The review happens once per feature, on its way into
+develop, and never blocks it. The controller posts nothing: CodeRabbit
+ignores commands posted by kodflow-ci[bot] (2 answers out of 21, measured on
+18/12/2026), so it is CodeRabbit itself that starts on the `flow:merge` label,
+configured in `.coderabbit.local.yaml`:
+
+```yaml
+reviews:
+  auto_review:
+    enabled: false
+    labels: [flow:merge]        # a positive label starts a review even when enabled is false
+    base_branches: [^develop$]  # CodeRabbit adds the default branch on its own
+    auto_incremental_review: false
+```
+
+From the latest `flow:merge` label event, a feature otherwise admissible is
+held as `review-wait` until the first of: a review submitted by
+coderabbitai[bot] after the label; a CodeRabbit reply created or edited after
+it saying its review limit is reached, or a CodeRabbit quota status ("Review
+rate limited"); `review_wait_minutes` (default 20, only with this stage).
+Human commands, CodeRabbit acknowledgements and its summary comment, rewritten
+on every pass, never end the wait. A dry run reads the same and writes nothing.
+A promotion then needs CI only: no anchor, no request, no evidence. The
+reviewer's soft/hard volumes keep applying, so they become the size of the
+batch a promotion carries. `review_after_checks` is refused with this stage.
+
+Because CodeRabbit always covers the default branch, a promotion labeled
+`flow:merge` also starts one CodeRabbit review. It is not waited for.
+
+## Protected paths
+
+```json
+"protected_paths": [".github/flow-policy.json", ".github/workflows/**", "flow/**"]
+```
+
+Globs of the control plane. A feature or promotion whose diff (from its fork
+point, renames as delete plus add) touches one is held as
+`protected-path-changed` unless an administrator applied `flow:policy`, the
+same authorization as a managed-file change, rechecked right before the merge.
 
 ## Deployment
 

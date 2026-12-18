@@ -100,14 +100,13 @@ class ControllerTests(unittest.TestCase):
         api = Requests()
         controller = Controller(api, "a/b", apply=True)
         pr = self.pr()
-        both = ("qodo", "coderabbit")
-        controller.request_reviews(pr, [], both)
-        self.assertEqual(len(api.comments), 2)
-        controller.request_reviews(pr, api.comments, both)
-        self.assertEqual(len(api.comments), 2)
+        controller.request_reviews(pr, [], ("coderabbit",))
+        self.assertEqual(len(api.comments), 1)
+        controller.request_reviews(pr, api.comments, ("coderabbit",))
+        self.assertEqual(len(api.comments), 1)
         pr["head"]["sha"] = "new-head"
-        controller.request_reviews(pr, api.comments, both)
-        self.assertEqual(len(api.comments), 4)
+        controller.request_reviews(pr, api.comments, ("coderabbit",))
+        self.assertEqual(len(api.comments), 2)
 
     def test_only_declared_reviewers_are_requested(self):
         class Requests:
@@ -120,14 +119,12 @@ class ControllerTests(unittest.TestCase):
         controller.request_reviews(self.pr(), [], ("coderabbit",))
         self.assertEqual(len(api.comments), 1)
         self.assertIn("@coderabbitai full review", api.comments[0]["body"])
-        self.assertNotIn("qodo", api.comments[0]["body"])
-        self.assertNotIn("/agentic_review", api.comments[0]["body"])
 
     def test_dry_run_never_posts_review_commands(self):
         class NoWrites:
             def request(self, *args, **kwargs):
                 raise AssertionError("unexpected write")
-        Controller(NoWrites(), "a/b").request_reviews(self.pr(), [], ("coderabbit", "qodo"))
+        Controller(NoWrites(), "a/b").request_reviews(self.pr(), [], ("coderabbit",))
 
     def test_promotion_merge_keeps_develop_feature_merge_does_not_touch_it(self):
         policy = example_policy() | {"managed_files": {}, "qualification_workflow": ".github/workflows/ci.yml"}
@@ -273,7 +270,7 @@ class EarlyReviewTests(unittest.TestCase):
                 patch("flow_controller.checkout_objects"), \
                 patch("flow_controller.Repository", FakeGit), \
                 patch("flow_controller.validation_receipt", return_value=receipt), \
-                patch("flow_controller.unresolved_threads", return_value={"qodo": [], "coderabbit": []}), \
+                patch("flow_controller.unresolved_threads", return_value={"coderabbit": []}), \
                 patch("flow_controller.evidence", return_value=done):
             _, verdict, _ = Controller(api, "a/b", apply=True).evaluate(self.promotion(), [], policy)
         return verdict, api
@@ -286,13 +283,13 @@ class EarlyReviewTests(unittest.TestCase):
 
     def test_review_requested_while_the_slow_lane_still_runs(self):
         verdict, api = self.evaluate(self.early(), (dict(self.FAST), "validation-running"))
-        self.assertEqual(sorted(self.requests(api)), ["/agentic_review", "@coderabbitai full review"])
+        self.assertEqual(self.requests(api), ["@coderabbitai full review"])
         self.assertFalse(verdict.allowed)
         self.assertEqual(verdict.reason, "validation-running")
 
     def test_completed_run_with_slow_lane_red_requests_review_but_refuses_merge(self):
         verdict, api = self.evaluate(self.early(), (self.FAST | {"ci-heavy": "failure"}, ""))
-        self.assertEqual(len(api.comments), 2)
+        self.assertEqual(len(api.comments), 1)
         self.assertFalse(verdict.allowed)
         self.assertEqual(verdict.reason, "validation-incomplete")
 
@@ -312,9 +309,9 @@ class EarlyReviewTests(unittest.TestCase):
     def test_end_of_ci_never_requests_a_second_review(self):
         api = PromotionAPI()
         self.evaluate(self.early(), (dict(self.FAST), "validation-running"), api)
-        self.assertEqual(len(api.comments), 2)
+        self.assertEqual(len(api.comments), 1)
         verdict, api = self.evaluate(self.early(), (dict(self.ALL), ""), api)
-        self.assertEqual(len(api.comments), 2)
+        self.assertEqual(len(api.comments), 1)
         self.assertTrue(verdict.allowed)
         self.assertEqual(verdict.reason, "qualified")
 
@@ -325,7 +322,7 @@ class EarlyReviewTests(unittest.TestCase):
             self.assertEqual(api.comments, [], receipt)
             self.assertFalse(verdict.allowed)
         verdict, api = self.evaluate(example_policy(), (dict(self.ALL), ""))
-        self.assertEqual(len(api.comments), 2)
+        self.assertEqual(len(api.comments), 1)
         self.assertTrue(verdict.allowed)
 
     def test_merge_waits_for_every_required_check(self):

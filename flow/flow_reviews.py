@@ -14,12 +14,6 @@ from flow_evidence import PROVIDERS, provider_blockers, timestamp
 PARTIAL = re.compile(r"(?i)(files? (?:not processed|skipped|omitted)|partial review|review (?:failed|cancelled)|token limit exceeded)")
 
 
-def listed_paths(body, expected):
-    # Exact quoted paths avoid accepting 'foo.py' as a substring of 'old/foo.py'.
-    quoted = set(re.findall(r"`([^`\n]+)`", body))
-    return set(expected) <= quoted
-
-
 SUMMARY_OPEN = r"<summary>(?:(?!</summary>).)*?"
 LISTED = re.compile(r"(?m)^\s*[-*] `([^`\n]+)`\s*$")
 EXCLUDED = re.compile(r"(?m)^\s*[-*] `([^`\n]+)` is excluded by\b.*$")
@@ -91,13 +85,6 @@ def prior_coverage(reviews, authors, head, expected, paths_since):
     return covered
 
 
-def current_qodo_section(body):
-    return re.split(
-        r"(?im)(?:<summary>[^<]*(?:previous reviews|audit trail)|^\s*#{1,6}\s+previous reviews\b)",
-        body, maxsplit=1,
-    )[0]
-
-
 def evidence(provider, *, head, base, anchor_time, expected_paths, reviews, comments, statuses, unresolved, paths_since=None):
     # paths_since(commit, head) -> paths changed in between; lets a short
     # head approval inherit the file lists of earlier full reviews.
@@ -110,16 +97,6 @@ def evidence(provider, *, head, base, anchor_time, expected_paths, reviews, comm
         if (item.get("user", {}).get("login") in authors and item.get("commit_id") == head
                 and item.get("submitted_at") and timestamp(item["submitted_at"]) >= cutoff):
             candidates.append((timestamp(item["submitted_at"]), item.get("body", ""), item["state"]))
-    # Qodo documents a comment linking 'Review updated until commit'. A plain
-    # summary without that head binding must not stand in for a review.
-    if provider == "qodo":
-        for item in comments:
-            body = current_qodo_section(item.get("body", ""))
-            identity = re.search(r"(?is)review updated until commit.{0,500}", body)
-            if (item.get("user", {}).get("login") in authors and identity
-                    and re.search(r"(?<![0-9a-f])" + re.escape(head) + r"(?![0-9a-f])", identity[0]) and item.get("updated_at")
-                    and timestamp(item["updated_at"]) >= cutoff):
-                candidates.append((timestamp(item["updated_at"]), body, "COMMENTED"))
     if not candidates:
         blockers = provider_blockers(provider, comments, statuses)
         return Review(head, base, False, False, 0, ",".join(blockers) or "review-not-completed")
@@ -131,24 +108,18 @@ def evidence(provider, *, head, base, anchor_time, expected_paths, reviews, comm
         return Review(head, base, True, False, 1, "changes-requested")
     if state not in {"APPROVED", "COMMENTED"}:
         return Review(head, base, False, False, 0, "review-not-completed")
-    if provider == "coderabbit":
-        findings = coderabbit_findings(body)
-        files = coderabbit_files(body)
-        if files is None and state == "APPROVED" and findings is None and not body.strip():
-            # Short approval: no findings and no file list of its own. Accept
-            # only if the CodeRabbit summary comment is bound to this exact head
-            # and reports no actionable comments, and count as covered only the
-            # files an earlier full review listed and the head has not touched.
-            if not coderabbit_head_bound(comments, authors, head, cutoff):
-                return Review(head, base, False, False, 0, "unknown-review-format")
-            carried = prior_coverage(reviews, authors, head, expected_paths, paths_since)
-            return Review(head, base, True, set(expected_paths) <= carried, 0)
-        if findings is None or files is None:
+    findings = coderabbit_findings(body)
+    files = coderabbit_files(body)
+    if files is None and state == "APPROVED" and findings is None and not body.strip():
+        # Short approval: no findings and no file list of its own. Accept
+        # only if the CodeRabbit summary comment is bound to this exact head
+        # and reports no actionable comments, and count as covered only the
+        # files an earlier full review listed and the head has not touched.
+        if not coderabbit_head_bound(comments, authors, head, cutoff):
             return Review(head, base, False, False, 0, "unknown-review-format")
-        # Path-filtered files were excluded by the provider on purpose, and say so.
-        return Review(head, base, True, set(expected_paths) <= files[0] | files[1], findings)
-    current = current_qodo_section(body)
-    no_findings = re.search(r"(?im)^\s*[*_✅ ]*no (?:issues|findings|problems) (?:were )?(?:found|detected|identified)[*_!. ]*\s*$", current)
-    if not no_findings:
-        return Review(head, base, False, False, 0, "findings-not-cleared")
-    return Review(head, base, True, listed_paths(current, expected_paths), 0)
+        carried = prior_coverage(reviews, authors, head, expected_paths, paths_since)
+        return Review(head, base, True, set(expected_paths) <= carried, 0)
+    if findings is None or files is None:
+        return Review(head, base, False, False, 0, "unknown-review-format")
+    # Path-filtered files were excluded by the provider on purpose, and say so.
+    return Review(head, base, True, set(expected_paths) <= files[0] | files[1], findings)

@@ -110,22 +110,10 @@ class ReviewAdapterTests(unittest.TestCase):
         result = evidence("coderabbit", **(self.args() | {"reviews": [self.review(self.cr_body())], "unresolved": [1]}))
         self.assertFalse(result.completed)
 
-    def test_qodo_comment_must_link_exact_commit_and_clear_findings(self):
-        comment = {"user": {"login": "qodo-code-review[bot]"}, "updated_at": "2026-10-21T11:00:00Z",
-                   "body": "No findings detected\n`src/a.py`\nReview updated until commit https://github.com/a/b/commit/" + "a" * 40}
-        result = evidence("qodo", **(self.args() | {"comments": [comment]}))
-        self.assertTrue(result.completed and result.complete_coverage)
-        comment["body"] = "No findings detected\n`src/a.py`"
-        self.assertFalse(evidence("qodo", **(self.args() | {"comments": [comment]})).completed)
-
     def test_unknown_vendor_output_is_pending(self):
         result = evidence("coderabbit", **(self.args() | {"reviews": [self.review("All good")] }))
         self.assertEqual(result.error, "unknown-review-format")
 
-    def test_qodo_previous_zero_findings_does_not_clear_current_findings(self):
-        comment = {"user": {"login": "qodo-code-review[bot]"}, "updated_at": "2026-10-21T11:00:00Z",
-                   "body": "Current review has findings\n`src/a.py`\n<summary>Previous reviews</summary>\nNo findings detected\nReview updated until commit " + "a" * 40}
-        self.assertFalse(evidence("qodo", **(self.args() | {"comments": [comment]})).completed)
 
 
 if __name__ == "__main__":

@@ -9,12 +9,6 @@ from datetime import datetime, timezone
 
 
 PROVIDERS = {
-    "qodo": {
-        "authors": {"qodo-code-review[bot]", "qodo-merge-pro[bot]", "pr-agent[bot]"},
-        "contexts": {"Qodo", "Qodo Code Review", "PR-Agent"},
-        "markers": {"qodo:billing-blocked": "billing-blocked",
-                    "out of credits": "billing-blocked"},
-    },
     "coderabbit": {
         "authors": {"coderabbitai[bot]"},
         "contexts": {"CodeRabbit"},

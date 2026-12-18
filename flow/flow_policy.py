@@ -12,9 +12,22 @@ from flow_core import Limits, Volume
 
 
 METRICS = {"files", "lines", "patch_bytes", "largest_patch_bytes"}
-# Every reviewer the controller knows how to read and to ask. A policy declares
-# a nonempty subset: the projects that do not use one are not made to wait for it.
-REVIEWERS = {"qodo", "coderabbit"}
+# Every reviewer the controller knows how to read. A policy declares a
+# nonempty subset of it: today CodeRabbit is the only one.
+REVIEWERS = {"coderabbit"}
+# Where the paid review happens: on the promotion to main (the controller asks
+# for it and reads its evidence), or on each integration into develop
+# (CodeRabbit starts on the flow:merge label; the promotion needs CI only).
+REVIEW_STAGES = ("promotion", "integration")
+DEFAULT_REVIEW_WAIT_MINUTES = 20
+
+
+def review_stage(policy):
+    return policy.get("review_stage", "promotion")
+
+
+def review_wait_minutes(policy):
+    return policy.get("review_wait_minutes", DEFAULT_REVIEW_WAIT_MINUTES)
 
 
 def positive_integer(value, label):
@@ -62,6 +75,23 @@ def validate_policy(policy):
                 or any(not isinstance(c, str) or c not in checks for c in early)
                 or len(early) != len(set(early))):
             raise ValueError("review_after_checks must be a nonempty unique subset of promotion_checks")
+    if review_stage(policy) not in REVIEW_STAGES:
+        raise ValueError("review_stage must be one of: " + ", ".join(REVIEW_STAGES))
+    if "review_wait_minutes" in policy:
+        # Only an integration-stage policy waits for a review on develop.
+        if review_stage(policy) != "integration":
+            raise ValueError("review_wait_minutes requires review_stage integration")
+        positive_integer(policy["review_wait_minutes"], "review_wait_minutes")
+    if review_stage(policy) == "integration" and "review_after_checks" in policy:
+        # That option times the promotion's review, which this stage removes.
+        raise ValueError("review_after_checks applies to review_stage promotion only")
+    if "protected_paths" in policy:
+        # Globs of the control plane: a PR or promotion touching one needs an
+        # administrator's flow:policy, exactly like a managed file.
+        paths = policy["protected_paths"]
+        if (not isinstance(paths, list) or not paths
+                or any(not isinstance(p, str) or not p for p in paths) or len(paths) != len(set(paths))):
+            raise ValueError("protected_paths must be a nonempty unique list of glob patterns")
     for kind, context in policy.get("check_sources", {}).items():
         if kind not in checks:
             raise ValueError(f"unknown check source: {kind}")

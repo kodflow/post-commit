@@ -7,8 +7,8 @@
   "gate_app_id": 5136597,
   "gate_bot_login": "kodflow-ci[bot]",
   "managed_files": {
-    ".coderabbit.local.yaml": "aaeec36b9f4df188f57b0dfc22bd18214a6051bd",
-    ".coderabbit.yaml": "5e9217f45b3315138bc35467203ea17be1c89b56",
+    ".coderabbit.local.yaml": "d4d6859f7abb0b1f0a6a5a69b6ad538124f5b590",
+    ".coderabbit.yaml": "e27c4498eb5a3409e44c3bf46524b8fcf2372511",
     ".github/flow-source/ci.yml": "0e6e80740571e82e45a98ee5636b14c57c41fbd0",
     ".github/workflows/ci.yml": "295a28329b497bc5a3d81da0f500c251e603d177",
     ".github/workflows/flow-advisory.yml": "7e9bf22f4d1577cb6a05cf3a4f3c1816f43d8eb8"
@@ -19,7 +19,13 @@
     "ci-unit",
     "ci-heavy"
   ],
+  "protected_paths": [
+    ".github/flow-policy.json",
+    ".github/workflows/**",
+    "flow/**"
+  ],
   "qualification_workflow": ".github/workflows/ci.yml",
+  "review_stage": "integration",
   "reviewers": {
     "coderabbit": {
       "exclude": [

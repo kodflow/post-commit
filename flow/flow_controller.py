@@ -17,13 +17,14 @@ import tempfile
 import time
 import zipfile
 from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from flow_api import APIError, GitHub, authorized_label, repository_name
 from flow_core import Verdict, admit_integration, admit_promotion
 from flow_evidence import PROVIDERS
 from flow_git import GitError, MergeConflict, Repository
-from flow_policy import limits, load_policy
+from flow_policy import limits, load_policy, review_stage, review_wait_minutes
 from flow_paths import excluded
 from flow_reviews import evidence
 from flow_evidence import timestamp
@@ -194,6 +195,52 @@ def external_e2e_receipt(api, repo, merge, source_run, jobs, spec):
     return ""
 
 
+# CodeRabbit's own words for "no review is coming": its included review
+# limit reply (real one: "Your included review limit is currently reached")
+# and its quota commit status ("Review rate limited", kodflow/ktn-linter#861).
+QUOTA_MARKERS = ("review limit", "rate limited")
+# The summary comment is rewritten on every pass, quota or not; it is never
+# evidence of anything here.
+SUMMARY_MARKERS = ("summarize by coderabbit.ai", "review skipped")
+
+
+def review_wait(now, labeled_at, reviews, comments, statuses, minutes):
+    """How a develop admission stands with CodeRabbit's review (review_stage integration).
+
+    The review is non-blocking: it is waited for, never required. The wait
+    starts when flow:merge was labeled (CodeRabbit starts on that label) and
+    ends at the first of: a review CodeRabbit submitted after it
+    ("review-arrived"); a CodeRabbit quota reply created or edited after it,
+    or a quota status of its context ("review-quota"); minutes elapsed
+    ("review-timeout"). Otherwise "review-wait". Human commands, CodeRabbit
+    acknowledgements and its summary comment never end the wait. Pure: the
+    caller supplies the clock and the payloads.
+    """
+    definition = PROVIDERS["coderabbit"]
+    start = timestamp(labeled_at)
+    def after(*values):
+        return any(value and timestamp(value) >= start for value in values)
+    for review in reviews:
+        if (review.get("user") or {}).get("login") in definition["authors"] and after(review.get("submitted_at")):
+            return "review-arrived"
+    for comment in comments:
+        if (comment.get("user") or {}).get("login") not in definition["authors"]:
+            continue
+        body = (comment.get("body") or "").lower()
+        if any(marker in body for marker in SUMMARY_MARKERS):
+            continue
+        if any(marker in body for marker in QUOTA_MARKERS) and after(comment.get("created_at"), comment.get("updated_at")):
+            return "review-quota"
+    for status in statuses:
+        description = (status.get("description") or "").lower()
+        if (status.get("context") in definition["contexts"] and any(marker in description for marker in QUOTA_MARKERS)
+                and after(status.get("created_at"), status.get("updated_at"))):
+            return "review-quota"
+    if now >= start + timedelta(minutes=minutes):
+        return "review-timeout"
+    return "review-wait"
+
+
 def writer_bypass_ok(detail, policy):
     """Whether the merger App, and only it, bypasses flow-writer, as far as the caller can see.
 
@@ -287,7 +334,8 @@ def required_state(rules, jobs, statuses, own=("flow-admission",)):
 
 
 class Controller:
-    def __init__(self, api, repo, *, apply=False, token=None, deadline=None, cursor=0, clock=time.monotonic):
+    def __init__(self, api, repo, *, apply=False, token=None, deadline=None, cursor=0, clock=time.monotonic,
+                 wallclock=lambda: datetime.now(timezone.utc)):
         self.api, self.repo, self.apply = api, repository_name(repo), apply
         self.token = token
         self.status_cache = {}
@@ -295,6 +343,7 @@ class Controller:
         # deadline is on clock's scale (time.monotonic by default); None means
         # unbounded, for a single-repository call by hand.
         self.deadline, self.cursor, self.clock = deadline, cursor, clock
+        self.wallclock = wallclock
         # Results acquired so far: a caller still prints them when run() raises.
         self.results = []
         # Labels whose authorization an evaluation saw, per PR number: fresh()
@@ -397,16 +446,34 @@ class Controller:
         return item["created_at"] if item else None
 
     def request_reviews(self, pr, comments, reviewers):
-        if not self.apply:
+        """review_stage promotion only: one full CodeRabbit review per head/base pair."""
+        if not self.apply or "coderabbit" not in reviewers:
             return
-        for provider, command in (("coderabbit", "@coderabbitai full review"), ("qodo", "/agentic_review")):
-            if provider not in reviewers:
-                continue
-            marker = f"<!-- flow-review-request {provider} head={pr['head']['sha']} base={pr['base']['sha']} -->"
-            if any((comment.get("user") or {}).get("login") == self.bot_login and marker in comment.get("body", "") for comment in comments):
-                continue
-            self.api.request("POST", f"repos/{self.repo}/issues/{pr['number']}/comments", {
-                "body": command + "\n\n" + marker})
+        marker = f"<!-- flow-review-request coderabbit head={pr['head']['sha']} base={pr['base']['sha']} -->"
+        if any((comment.get("user") or {}).get("login") == self.bot_login and marker in comment.get("body", "") for comment in comments):
+            return
+        self.api.request("POST", f"repos/{self.repo}/issues/{pr['number']}/comments", {
+            "body": "@coderabbitai full review\n\n" + marker})
+
+    def labeled_at(self, pr, name):
+        """When the label still on the PR was last applied, or None."""
+        if name not in {item["name"] for item in pr.get("labels", [])}:
+            return None
+        for event in reversed(self.api.pages(f"repos/{self.repo}/issues/{pr['number']}/events")):
+            if (event.get("label") or {}).get("name") == name:
+                return event.get("created_at") if event.get("event") == "labeled" else None
+        return None
+
+    def review_pending(self, pr, policy):
+        """review_stage integration: whether this feature still waits for CodeRabbit."""
+        labeled = self.labeled_at(pr, "flow:merge")
+        if not labeled:
+            return False  # Nothing asked to merge it, so nothing started a review.
+        reviews = self.api.pages(f"repos/{self.repo}/pulls/{pr['number']}/reviews")
+        comments = self.api.pages(f"repos/{self.repo}/issues/{pr['number']}/comments")
+        statuses = self.api.pages(f"repos/{self.repo}/commits/{pr['head']['sha']}/statuses")
+        return review_wait(self.wallclock(), labeled, reviews, comments, statuses,
+                           review_wait_minutes(policy)) == "review-wait"
 
     def evaluate(self, pr, open_prs, policy):
         context = "flow-promotion" if pr["base"]["ref"] == "main" else "flow-admission"
@@ -444,6 +511,16 @@ class Controller:
                 return context, Verdict(False, "base-changed"), None
             if git.commit("candidate") != head:
                 return context, Verdict(False, "candidate-changed"), None
+            if policy.get("protected_paths"):
+                # The control plane (the controller, its workflows, its policy)
+                # changes only with an administrator's flow:policy, like a
+                # managed file: develop and promotion alike.
+                target = main if pr["base"]["ref"] == "main" else develop
+                fork = git.git("merge-base", target, head).stdout.decode().strip()
+                changed = [os.fsdecode(p) for p in git.git("diff", "--name-only", "-z", "--no-renames", fork, head).stdout.split(b"\0") if p]
+                hits = sorted(path for path in changed if excluded(path, policy["protected_paths"]))
+                if hits and not maintenance:
+                    return context, Verdict(False, "protected-path-changed", tuple(hits[:10])), None
             providers = {name: item["exclude"] for name, item in policy["reviewers"].items()}
             caps = limits(policy)
             if pr["base"]["ref"] == "develop":
@@ -457,6 +534,8 @@ class Controller:
                                                       correction_authorized=False, conflicts=True), None
                 verdict = admit_integration(snapshot.before, snapshot.after, caps,
                     promotion_open=promotion_open(open_prs, self.repo), correction_authorized=correction)
+                if verdict.allowed and review_stage(policy) == "integration" and self.review_pending(pr, policy):
+                    verdict = Verdict(False, "review-wait")
             else:
                 if pr["head"]["ref"] != "develop" or (pr["head"].get("repo") or {}).get("full_name") != self.repo or head != develop:
                     return context, Verdict(False, "invalid-promotion-source"), None
@@ -467,6 +546,16 @@ class Controller:
                     return context, Verdict(False, "hard-limit"), None
                 checks, validation_error = validation_receipt(self.api, self.repo, pr, policy)
                 review_ready, merge_block = review_gate(policy, checks, validation_error)
+                if review_stage(policy) == "integration":
+                    # Every change was reviewed on its way into develop: no
+                    # anchor, no request, no evidence, CI only.
+                    if merge_block:
+                        return context, Verdict(False, merge_block), None
+                    verdict = admit_promotion(head=head, base=main, source_repository=self.repo,
+                        repository=self.repo, source_branch="develop", volumes=volumes, limits=caps,
+                        reviews={}, checks=checks, required_checks=tuple(policy["promotion_checks"]),
+                        reviews_required=False)
+                    return context, verdict, (main, develop)
                 if not review_ready:
                     return context, Verdict(False, merge_block), None
                 anchor = self.anchor(pr, statuses)

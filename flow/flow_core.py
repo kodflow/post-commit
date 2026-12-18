@@ -131,11 +131,14 @@ def admit_promotion(
     required_checks: tuple[str, ...],
     conflicts: bool = False,
     draft: bool = False,
+    reviews_required: bool = True,
 ) -> Verdict:
     """Checks are results for this exact head/base candidate, fetched by caller.
 
     Missing, neutral, skipped, pending and cancelled checks all fail closed.
     The controller supplies independent lint/unit and heavy check names.
+    reviews_required=False is review_stage integration: every change was
+    reviewed on its way into develop, so a promotion needs CI only.
     """
     if not head or not base or head == base:
         return Verdict(False, "invalid-candidate")
@@ -143,7 +146,7 @@ def admit_promotion(
         return Verdict(False, "invalid-promotion-source")
     if conflicts or draft:
         return Verdict(False, "candidate-not-ready")
-    if not limits or set(volumes) != set(limits) or set(reviews) != set(limits):
+    if not limits or set(volumes) != set(limits) or (reviews_required and set(reviews) != set(limits)):
         return Verdict(False, "missing-review-evidence")
     violations = tuple(
         f"{reviewer}.{dimension}"
@@ -157,7 +160,7 @@ def admit_promotion(
     failures = tuple(name for name in required_checks if checks.get(name) != "success")
     if failures:
         return Verdict(False, "validation-incomplete", failures)
-    for reviewer, review in reviews.items():
+    for reviewer, review in (reviews.items() if reviews_required else ()):
         if review.head != head or review.base != base:
             return Verdict(False, "stale-review", (reviewer,))
         if (review.error or not review.completed or not review.complete_coverage
