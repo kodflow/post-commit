@@ -66,8 +66,9 @@ def coderabbit_head_bound(comments, authors, head, cutoff):
         body = item.get("body", "")
         if (item.get("user", {}).get("login") in authors and item.get("updated_at")
                 and timestamp(item["updated_at"]) >= cutoff
-                and NO_ACTIONABLE.search(body) and coderabbit_findings(body) == 0 and exact.search(body)):
-            # A summary that also counts a finding never stands in for a review.
+                and NO_ACTIONABLE.search(body) and coderabbit_findings(body) == 0 and exact.search(body)
+                and not PARTIAL.search(body)):
+            # A summary that counts a finding, or is partial, never stands in for a review.
             return body
     return None
 

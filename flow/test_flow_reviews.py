@@ -172,6 +172,14 @@ class CleanReviewTests(unittest.TestCase):
                         for i, c in enumerate(self.PR53["comments"])]
             self.assertEqual(self.evidence(comments=comments).error, "unknown-review-format", finding)
 
+    def test_partial_summary_plus_short_approval_covers_nothing(self):
+        # Résumé partiel + approbation : APPROVED vide, résumé lié à la tête,
+        # no actionable et liste complète, mais « Partial review ».
+        self.assertEqual(coderabbit_files(self.PR53["comments"][0]["body"]), (set(self.EXPECTED), set()))
+        comments = [dict(c, body=c["body"] + "\nPartial review") if i == 0 else c
+                    for i, c in enumerate(self.PR53["comments"])]
+        self.assertEqual(self.evidence(comments=comments).error, "unknown-review-format")
+
     def test_summary_older_than_the_anchor_covers_nothing(self):
         comments = [dict(c, updated_at="2026-12-18T17:00:00Z") if i == 0 else c
                     for i, c in enumerate(self.PR53["comments"])]
