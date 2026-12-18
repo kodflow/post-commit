@@ -1,0 +1,34 @@
+name: flow-tick
+# On-demand wake-up of flow-control (flow/README.md, "Wake-up"). A short run
+# only: wait three minutes, dispatch flow-control in apply mode, end. A newer
+# tick replaces this one; when the fleet is at rest nobody dispatches a tick.
+'on':
+  workflow_dispatch:
+    inputs:
+      memory:
+        description: Fingerprints of the run that dispatched this tick
+        type: string
+        default: ''
+      idle:
+        description: Ticks in a row that evaluated nothing
+        type: string
+        default: '0'
+permissions:
+  actions: write
+concurrency:
+  group: flow-tick
+  cancel-in-progress: true
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+    - name: wait, then wake flow-control
+      env:
+        GH_TOKEN: ${{ github.token }}
+        FLOW_MEMORY: ${{ inputs.memory }}
+        FLOW_IDLE: ${{ inputs.idle }}
+      run: |
+        sleep 180
+        gh workflow run flow-control.yml --repo "$GITHUB_REPOSITORY" --ref main \
+          -f apply=true -f source=tick -f memory="$FLOW_MEMORY" -f idle="$FLOW_IDLE"

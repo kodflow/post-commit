@@ -16,9 +16,11 @@ develop; conflicts must be resolved. Promotions use merge commits.
 ## Admission and correction reserve
 
 Apply `flow:merge` to request a merge. Its latest application must be by an
-account with write/maintain/admin permission. The central controller polls the
-enrolled fleet every five minutes or runs on demand through flow-control.
-GitHub schedules can be delayed; this is not a five-minute SLA.
+account with write/maintain/admin permission. While a PR of the fleet waits
+on something that resolves on its own, flow-control wakes itself about every
+three minutes through short flow-tick runs (below). Its five-minute cron
+stays as a safety net, but GitHub delays schedules (about nine hours observed
+on 18/12/2026), so the cron alone is no SLA.
 
 Only the kodflow-ci App can merge through flow-writer. Its bypass applies only
 to that update restriction, never the separate CI/PR rules. The controller
@@ -237,3 +239,58 @@ git diff --check
 Git tests use real temporary repositories and merges. Other tests cover API
 pagination, stale candidates, serialized admission, source/matrix preservation,
 partial/absent reviews, quota-success statuses, producer readiness and org fallback.
+
+## Wake-up: flow-tick
+
+No job sleeps around the clock. At the end of a writing flow-control run,
+`flow/flow_tick.py after` dispatches `.github/workflows/flow-tick.yml` when
+the pure function `tick_needed` says a repository of the fleet is in a state
+that resolves without anyone acting: `review-wait`,
+`required-checks-pending`, `validation-running`, `promotion-frozen`,
+mergeability pending, or a merge made in the run. flow-tick's job token asks
+for `actions: write` only; it waits three minutes (`timeout-minutes: 6`),
+dispatches `flow-control` with `apply=true` and `source=tick`, and ends. A
+newer tick cancels a waiting one (`concurrency: flow-tick`). A
+workflow_dispatch created with the job's GITHUB_TOKEN does start a run.
+
+- **Nothing changed, nothing evaluated.** Each run reads, per repository,
+  main and develop SHAs, each open PR's head, labels, last update and
+  statuses (one GraphQL query) and the latest Actions runs, and hands those
+  fingerprints to the tick, which hands them back. On a tick, a repository
+  whose fingerprint did not change and whose `review-wait` has not outlived
+  20 minutes is skipped (`unchanged since the last run` in the summary). Cron
+  and manual runs always evaluate.
+- **The chain ends by itself.** When no repository waits, no tick is
+  dispatched. After 10 ticks in a row that evaluated nothing (about 40
+  minutes), the chain stops too; the cron takes over.
+- **Watchdog.** A writing run dispatches a tick only when none is queued or
+  running; a lost tick is replaced by the next writing run, cron included.
+- **Summary.** Per repository, the verdicts and the REST requests left; the
+  tick state; how many flow-control runs a person dispatched in the last 7
+  days (ticks dispatch as github-actions[bot]; the target is 0).
+- Below 1500 REST requests left on an owner's token, a repository is
+  evaluated read-only (`apply-suspended` in the summary).
+
+Writing flow-control runs (cron, tick, dispatch with apply) share the
+concurrency group `flow-control-apply`; a dry run gets `flow-control-dry-<run
+id>` and never evicts them. Accepted risk: a targeted writing run can evict a
+waiting fleet run; the next tick or cron run evaluates again.
+
+## Runbook: the controller misbehaves at 3 a.m.
+
+1. **Stop writing.** Set the repository variable `FLOW_PAUSE=true`
+   (`gh variable set FLOW_PAUSE --body true -R kodflow/post-commit`). Every
+   flow-control run reads it before minting any token and then runs
+   read-only; a read-only run dispatches no tick, so the chain stops. Its
+   summary says `apply=false`.
+2. **Stop the runs in flight**, which read the variable before you set it:
+   `gh run list -R kodflow/post-commit -w flow-control.yml -s in_progress`
+   (and `-w flow-tick.yml`), then `gh run cancel <id> -R kodflow/post-commit`.
+3. **Roll back.** Once `flow-good-*` tags exist (cut from main only after the
+   tick is live), set `FLOW_CONTROLLER_REF=refs/tags/flow-good-<date>`:
+   flow-control, still run from main, checks out that tag. Any other value is
+   ignored. Before the first such tag, roll back by reverting the promotion
+   that brought the fault, with `FLOW_PAUSE` still set.
+4. **Resume.** Remove `FLOW_PAUSE` (`gh variable delete FLOW_PAUSE`), then
+   `FLOW_CONTROLLER_REF` once main is fixed. The next cron run restarts the
+   chain if something waits.
