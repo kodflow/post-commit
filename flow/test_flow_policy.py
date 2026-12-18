@@ -7,7 +7,7 @@ from pathlib import Path
 from flow_policy import limits, load_policy, rulesets
 
 
-def example_policy(reviewers=("qodo", "coderabbit")):
+def example_policy(reviewers=("coderabbit",)):
     return {
         "version": 1, "gate_app_id": 100, "merger_app_id": 200,
         "promotion_checks": ["ci-lint", "ci-unit", "ci-heavy"],
@@ -48,10 +48,6 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(self.parse(policy), policy)
         self.assertEqual(set(limits(policy)), {"coderabbit"})
 
-    def test_either_known_reviewer_alone_is_accepted(self):
-        for name in ("qodo", "coderabbit"):
-            self.assertEqual(set(self.parse(example_policy((name,)))["reviewers"]), {name})
-
     def test_no_reviewer_is_rejected(self):
         with self.assertRaises(ValueError):
             self.parse(example_policy(()))
@@ -78,7 +74,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_global_review_exclusion_is_rejected(self):
         policy = example_policy()
-        policy["reviewers"]["qodo"]["exclude"] = ["**/*"]
+        policy["reviewers"]["coderabbit"]["exclude"] = ["**/*"]
         with self.assertRaises(ValueError):
             self.parse(policy)
 

@@ -17,6 +17,8 @@ reviews:
       - 'ci(coderabbit): sync .coderabbit.yaml with the central template'
     enabled: false
     drafts: false
-    base_branches: []
-    labels: []
+    base_branches:
+      - ^develop$
+    labels:
+      - flow:merge
     auto_incremental_review: false
