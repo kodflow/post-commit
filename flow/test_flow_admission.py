@@ -25,7 +25,9 @@ POLICY = example_policy(("coderabbit",)) | {"managed_files": {}, "qualification_
 RULES = [{"type": "required_status_checks", "parameters": {"required_status_checks": [
     {"context": "post-commit", "integration_id": 15368},
     {"context": "flow-admission", "integration_id": 5136597}]}}]
-GREEN = [{"id": 1, "name": "post-commit", "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+# Actions jobs of the head's runs: how the post-commit check run is read
+# without Checks: read.
+GREEN = [{"id": 1, "name": "post-commit", "status": "completed", "conclusion": "success"}]
 
 
 def feature(number, base="develop"):
@@ -52,10 +54,15 @@ class FleetAPI:
             return [pr for pr in self.prs.values() if not pr["merged"]]
         if endpoint == "repos/a/b/rules/branches/develop":
             return self.rules
-        if re.fullmatch(r"repos/a/b/commits/h\d+/check-runs", endpoint):
+        if endpoint == "repos/a/b/actions/runs":
+            self.assert_field(field, "workflow_runs")
+            if not re.fullmatch(r"h\d+", (parameters or {}).get("head_sha", "")):
+                raise AssertionError("runs must be filtered by head_sha")
+            return [{"id": 77}]
+        if endpoint == "repos/a/b/actions/runs/77/jobs":
             if isinstance(self.check_runs, Exception):
                 raise self.check_runs
-            self.assert_field(field, "check_runs")
+            self.assert_field(field, "jobs")
             return self.check_runs
         if re.fullmatch(r"repos/a/b/commits/h\d+/statuses", endpoint):
             return []
@@ -188,19 +195,23 @@ class AdmissionRunTests(unittest.TestCase):
         by_pr, _ = RunHarness(self, api, {}).run()
         self.assertEqual(by_pr[1]["reason"], "required-checks-failed")
 
-    def test_unreadable_required_checks_leave_the_decision_to_github(self):
-        # Without Checks: read the pre-check is skipped, never a block:
-        # GitHub applies the same rules to the merge and states its refusal.
-        unreadable = APIError("repos/a/b/commits/h1/check-runs", 403)
-        api = FleetAPI([feature(1), feature(2)], check_runs=unreadable,
-                       put={2: APIError("repos/a/b/pulls/2/merge", 405)})
+    def test_unreadable_required_checks_hold_the_merge(self):
+        api = FleetAPI([feature(1), feature(2)],
+                       check_runs=APIError("repos/a/b/actions/runs/77/jobs", 403))
         by_pr, _ = RunHarness(self, api, {}).run()
-        self.assertEqual(api.merged, [1])
-        self.assertEqual(by_pr[1]["required_checks"], "unreadable")
-        self.assertEqual(by_pr[2]["reason"], "merge-refused-405")
+        self.assertEqual(by_pr[1]["reason"], "required-checks-unreadable")
+        self.assertEqual(api.merged, [])
+
+    def test_context_of_another_app_is_unreadable_and_never_merged(self):
+        rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [
+            {"context": "external", "integration_id": 42}]}}]
+        api = FleetAPI([feature(1)], rules=rules)
+        by_pr, _ = RunHarness(self, api, {}).run()
+        self.assertEqual(by_pr[1]["reason"], "required-checks-unreadable")
+        self.assertEqual(api.merged, [])
 
     def test_other_errors_reading_required_checks_are_the_pr_own(self):
-        api = FleetAPI([feature(1), feature(2)], check_runs=APIError("repos/a/b/commits/h1/check-runs", 502))
+        api = FleetAPI([feature(1), feature(2)], check_runs=APIError("repos/a/b/actions/runs/77/jobs", 502))
         by_pr, _ = RunHarness(self, api, {}).run()
         self.assertEqual(by_pr[1]["reason"], "error:APIError")
         self.assertEqual(by_pr[2]["reason"], "error:APIError")
@@ -348,16 +359,29 @@ class RequiredStateTests(unittest.TestCase):
             ([self.run_(conclusion="failure")], [], "required-checks-failed"),
             ([self.run_(conclusion="cancelled")], [], "required-checks-failed"),
             ([self.run_(conclusion="timed_out")], [], "required-checks-failed"),
-            # The same name from another App is not the required check.
-            ([self.run_(app={"id": 1})], [], "required-checks-pending"),
-            # A commit status cannot prove which App wrote it.
+            # Another job name is not the required check.
+            ([self.run_(name="post-commit-x")], [], "required-checks-pending"),
+            # A commit status cannot stand for a context pinned to Actions.
             ([], [{"id": 1, "context": "post-commit", "state": "success"}], "required-checks-pending"),
-            # The latest attempt decides.
+            # The latest job decides.
             ([self.run_(conclusion="failure"), self.run_(id=2)], [], ""),
             ([self.run_(), self.run_(id=2, conclusion="failure")], [], "required-checks-failed"),
         ]
-        for check_runs, statuses, expected in cases:
-            self.assertEqual(required_state(RULES, check_runs, statuses), expected, (check_runs, statuses))
+        for jobs, statuses, expected in cases:
+            self.assertEqual(required_state(RULES, jobs, statuses), expected, (jobs, statuses))
+
+    def test_context_pinned_to_another_app_is_unreadable(self):
+        rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [
+            {"context": "external", "integration_id": 42}]}}]
+        self.assertEqual(required_state(rules, [dict(GREEN[0], name="external")], []), "required-checks-unreadable")
+        failing = rules[0]["parameters"]["required_status_checks"] + [{"context": "lint"}]
+        rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": failing}}]
+        self.assertEqual(required_state(rules, [], [{"id": 1, "context": "lint", "state": "failure"}]),
+                         "required-checks-failed")
+
+    def test_unpinned_context_may_be_an_actions_job(self):
+        rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "post-commit"}]}}]
+        self.assertEqual(required_state(rules, GREEN, []), "")
 
     def test_unpinned_context_may_be_a_commit_status(self):
         rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "lint"}]}}]

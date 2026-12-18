@@ -134,7 +134,11 @@ class ControllerTests(unittest.TestCase):
         promotion = self.pr(1, base="main") | {"head": {"sha": "h", "ref": "develop", "repo": {"full_name": "a/b"}}}
         for pr, kept in ((promotion, True), (self.pr(2), False)):
             class Merges:
-                def pages(self, endpoint, field=None, **kwargs):
+                def pages(self, endpoint, field=None, parameters=None):
+                    if endpoint.endswith("/actions/runs/1/jobs"):
+                        return [{"id": 1, "name": "post-commit", "status": "completed", "conclusion": "success"}]
+                    if endpoint.endswith("/actions/runs"):
+                        return [{"id": 1}]
                     return [pr] if endpoint.endswith("/pulls") else []
                 def request(self, method, endpoint, payload=None):
                     return {"merged": True} if method == "PUT" else pr

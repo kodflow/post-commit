@@ -225,17 +225,34 @@ PASSING = {"success", "skipped", "neutral"}
 WAITING = {"queued", "in_progress", "waiting", "requested", "pending"}
 
 
-def required_state(rules, check_runs, statuses, own=("flow-admission",)):
+# The GitHub Actions App: a check it reports is a job of a workflow run.
+ACTIONS_APP_ID = 15368
+
+
+def required_state(rules, jobs, statuses, own=("flow-admission",)):
     """What develop's required checks say about a head, before asking to merge.
 
-    rules are GET rules/branches/develop. A context pinned to an App
-    (integration_id) is matched only against that App's check runs: a
-    commit status cannot prove which App wrote it, so a pinned context
-    reported only as a status stays pending. The latest attempt decides.
-    The controller's own context is excluded: it is posted just before the
-    merge. "" means every required check passed.
+    The kodflow-ci App does not hold Checks: read, so check runs are read the
+    two ways its token can: a context pinned to GitHub Actions (integration
+    15368) through the Actions jobs of the head's runs, matched by job name
+    as validation_receipt does; an unpinned context through the commit
+    statuses, then the jobs. A context pinned to another App cannot be read
+    that way: "required-checks-unreadable", and nothing is merged. The latest
+    report decides. The controller's own context is excluded: it is posted
+    just before the merge. "" means every required check passed.
     """
-    pending = failed = False
+    pending = failed = unreadable = False
+    def from_jobs(context):
+        nonlocal pending, failed
+        matching = [job for job in jobs if job.get("name") == context]
+        if not matching:
+            return False
+        latest = max(matching, key=lambda job: job.get("id", 0))
+        if latest.get("status") != "completed":
+            pending = True
+        elif latest.get("conclusion") not in PASSING:
+            failed = True
+        return True
     for rule in rules:
         if rule.get("type") != "required_status_checks":
             continue
@@ -243,18 +260,17 @@ def required_state(rules, check_runs, statuses, own=("flow-admission",)):
             context, app = required.get("context"), required.get("integration_id")
             if context in own:
                 continue
-            runs = [run for run in check_runs if run.get("name") == context
-                    and (app is None or (run.get("app") or {}).get("id") == app)]
-            if runs:
-                latest = max(runs, key=lambda run: run.get("id", 0))
-                if latest.get("status") != "completed":
+            if app == ACTIONS_APP_ID:
+                if not from_jobs(context):
                     pending = True
-                elif latest.get("conclusion") not in PASSING:
-                    failed = True
                 continue
-            reported = [item for item in statuses if item.get("context") == context] if app is None else []
+            if app is not None:
+                unreadable = True
+                continue
+            reported = [item for item in statuses if item.get("context") == context]
             if not reported:
-                pending = True
+                if not from_jobs(context):
+                    pending = True
                 continue
             state = max(reported, key=lambda item: item.get("id", 0)).get("state")
             if state == "success":
@@ -263,7 +279,11 @@ def required_state(rules, check_runs, statuses, own=("flow-admission",)):
                 pending = True
             else:
                 failed = True
-    return "required-checks-failed" if failed else "required-checks-pending" if pending else ""
+    if failed:
+        return "required-checks-failed"
+    if unreadable:
+        return "required-checks-unreadable"
+    return "required-checks-pending" if pending else ""
 
 
 class Controller:
@@ -500,20 +520,19 @@ class Controller:
         return promotions + features
 
     def required_checks(self, pr):
-        """develop's required checks on the head, read like GitHub reads them."""
+        """develop's required checks on the head, from statuses and Actions jobs."""
+        sha = pr["head"]["sha"]
         try:
             rules = self.api.pages(f"repos/{self.repo}/rules/branches/develop")
-            runs = self.api.pages(f"repos/{self.repo}/commits/{pr['head']['sha']}/check-runs", "check_runs")
-            statuses = self.api.pages(f"repos/{self.repo}/commits/{pr['head']['sha']}/statuses")
+            statuses = self.api.pages(f"repos/{self.repo}/commits/{sha}/statuses")
+            jobs = []
+            for run in self.api.pages(f"repos/{self.repo}/actions/runs", "workflow_runs", {"head_sha": sha}):
+                jobs.extend(self.api.pages(f"repos/{self.repo}/actions/runs/{run['id']}/jobs", "jobs"))
         except APIError as error:
-            # The kodflow-ci installation does not grant Checks: read
-            # (measured 18/12/2026: requesting it makes the token step fail).
-            # Unreadable is not a verdict: GitHub enforces the same rules on
-            # the merge itself, and its refusal becomes merge-refused-405.
             if error.status == 403:
-                return "unreadable"
+                return "required-checks-unreadable"
             raise
-        return required_state(rules, runs, statuses)
+        return required_state(rules, jobs, statuses)
 
     def merge(self, pr, result):
         """PUT the merge. Returns False when the repository must stop.
@@ -558,7 +577,6 @@ class Controller:
             return {"pr": pr["number"], "allowed": False, "reason": "error:" + type(error).__name__,
                     "merged": False}, True
         requested = self.apply and verdict.allowed and refs and authorized_label(self.api, self.repo, pr, "flow:merge")
-        unreadable = False
         if requested and pr["base"]["ref"] == "develop":
             # Read before the status is posted: a PR waiting on post-commit
             # keeps one pending status instead of flipping it every run.
@@ -567,14 +585,10 @@ class Controller:
             except (APIError, OSError) as error:
                 return {"pr": pr["number"], "allowed": False, "reason": "error:" + type(error).__name__,
                         "merged": False}, True
-            if waiting == "unreadable":
-                unreadable = True
-            elif waiting:
+            if waiting:
                 verdict, requested = Verdict(False, waiting), False
         self.status(pr["head"]["sha"], context, "success" if verdict.allowed else "pending", verdict.reason)
         result = {"pr": pr["number"], **asdict(verdict), "merged": False}
-        if unreadable:
-            result["required_checks"] = "unreadable"
         if not requested:
             return result, True
         if not self.writer_locked(policy):

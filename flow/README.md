@@ -47,16 +47,16 @@ printed even when a repository aborts later.
   repository stops), then main's policy, gate identity and writer lock are read
   again before any feature.
 - **Required checks**: before asking to merge into develop, the controller
-  reads develop's rules and the head's check runs (contexts pinned to an App
-  match that App's check runs only) and holds the PR with
-  `required-checks-pending` or `required-checks-failed`. The kodflow-ci
-  installation does not grant Checks: read (measured on 18/12/2026: asking
-  the token for it makes token creation fail, so flow-control does not ask).
-  Where check runs are unreadable (403), the pre-check is skipped and noted
-  `"required_checks": "unreadable"`: GitHub applies the same rules to the
-  merge, and its refusal is the verdict `merge-refused-405`. Granting
-  Checks: read to the installation, then adding `permission-checks: read` to
-  flow-control's token steps, turns the pre-check on everywhere.
+  reads develop's rules and holds the PR with `required-checks-pending` or
+  `required-checks-failed`. The kodflow-ci App does not hold Checks: read
+  (its permissions: actions, administration, contents, metadata, runners,
+  pull requests, statuses, workflows; asking a token for checks makes token
+  creation fail), so check runs are read with what it has: a context pinned
+  to GitHub Actions (integration 15368) through the Actions jobs of the
+  head's runs, matched by job name; an unpinned context through the commit
+  statuses, then those jobs. A context pinned to another App, or a 403, is
+  `required-checks-unreadable`, and nothing is merged. Granting Checks: read
+  to the App stays an optional maintainer setting.
 
 | Verdict | Meaning | Run |
 |---|---|---|
