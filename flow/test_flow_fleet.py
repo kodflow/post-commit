@@ -57,6 +57,26 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn({"repository": "o/a", "results": [{"pr": 1, "merged": True}], "error": "later failure"}, printed)
 
+    def test_policy_gone_after_a_merge_is_an_error_with_the_merges(self):
+        # main_policy() is read again after a promotion: its 404 then is not
+        # an absent migration, and the merge already made must be reported.
+        from flow_api import APIError
+        class Aborts:
+            def __init__(self, *args, **kwargs):
+                self.results = [{"pr": 1, "merged": True}]
+            def run(self):
+                raise APIError("repos/o/a/contents/.github/flow-policy.json?ref=main", 404)
+        printed = []
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("flow_fleet.Controller", Aborts), patch("flow_fleet.GitHub") as github, \
+                patch.dict("os.environ", {"GH_TOKEN": "t"}), \
+                patch("builtins.print", side_effect=lambda line: printed.append(json.loads(line))):
+            github.return_value.request.return_value = {}
+            status = flow_fleet.main(["--registry", self.registry(directory, ["o/a"])])
+        self.assertEqual(status, 1)
+        self.assertEqual(printed[0]["results"], [{"pr": 1, "merged": True}])
+        self.assertNotIn({"repository": "o/a", "state": "migration-not-installed"}, printed)
+
 
 if __name__ == "__main__":
     unittest.main()

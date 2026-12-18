@@ -61,7 +61,9 @@ def main(argv=None):
             results = controller.run()
             print(json.dumps({"repository": repo, "results": results}))
         except APIError as error:
-            if error.status == 404 and error.endpoint.split("?")[0].endswith("/.github/flow-policy.json"):
+            # After a merge, the policy re-read is no absent migration.
+            if (error.status == 404 and error.endpoint.split("?")[0].endswith("/.github/flow-policy.json")
+                    and not (controller is not None and controller.results)):
                 print(json.dumps({"repository": repo, "state": "migration-not-installed"}))
             else:
                 partial(repo, controller, error)

@@ -79,6 +79,7 @@ class RunHarness:
         self.controller = Controller(api, "a/b", apply=apply, **options)
         self.keep = keep
         self.after_evaluate = lambda pr: None
+        self.label = lambda *args, **kwargs: True
 
     def evaluate(self, pr, open_prs, policy):
         verdict = self.verdicts.get(pr["number"], Verdict(True, "within-budget"))
@@ -95,8 +96,9 @@ class RunHarness:
                 patch.object(controller, "writer_locked", return_value=True), \
                 patch.object(controller, "evaluate", side_effect=self.evaluate) as evaluate, \
                 patch.object(controller, "status") as status, patch.object(controller, "fresh", return_value=True), \
-                patch.object(controller, "keep_develop", return_value=self.keep) as keep, \
-                patch("flow_controller.authorized_label", return_value=True), \
+                patch.object(controller, "keep_develop", return_value=self.keep,
+                             side_effect=self.keep if isinstance(self.keep, BaseException) else None) as keep, \
+                patch("flow_controller.authorized_label", side_effect=self.label), \
                 patch("flow_controller.time.sleep"):
             results = controller.run()
         self.contents, self.evaluated, self.kept = contents, [c.args[0]["number"] for c in evaluate.call_args_list], keep
@@ -248,8 +250,8 @@ class AdmissionRunTests(unittest.TestCase):
         harness = RunHarness(self, api, {2: ValueError("policy changed during evaluation")})
         with self.assertRaises(ValueError):
             harness.run()
-        self.assertEqual([r["pr"] for r in harness.controller.results], [1])
-        self.assertTrue(harness.controller.results[0]["merged"])
+        # The PR under evaluation when the run aborted is listed, unmerged.
+        self.assertEqual([(r["pr"], r["merged"]) for r in harness.controller.results], [(1, True), (2, False)])
 
     def test_run_passes_the_remaining_budget_to_the_fetch(self):
         api = FleetAPI([feature(1)])

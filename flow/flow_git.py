@@ -66,6 +66,10 @@ class Repository:
             raise GitError("invalid commit object")
         return sha
 
+    def is_ancestor(self, older, newer):
+        # 1: not an ancestor; 128: older is not in the fetched objects at all.
+        return self.git("merge-base", "--is-ancestor", "--end-of-options", older, newer, allowed=(0, 1, 128)).returncode == 0
+
     def merge_tree(self, base, head):
         # A PR can choose a merge driver through .gitattributes. Never let it
         # select an executable configured by the runner or target repository.

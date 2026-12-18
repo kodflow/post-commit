@@ -1,4 +1,4 @@
-"""Develop admission: several merges per run, isolated failures, bounded work.
+"""Develop admission, per PR: evaluation, freshness, required checks, checkout.
 
 Every fake here is loud: an endpoint it does not serve fails the test, so a
 code path that starts reading something new cannot pass by accident.
@@ -26,7 +26,6 @@ RULES = [{"type": "required_status_checks", "parameters": {"required_status_chec
 # without Checks: read.
 GREEN = [{"id": 1, "name": "post-commit", "status": "completed", "conclusion": "success"}]
 
-
 def feature(number, base="develop"):
     head = {"sha": f"h{number}", "ref": f"feature-{number}", "repo": {"full_name": "a/b"}}
     if base == "main":
@@ -51,7 +50,6 @@ class FakeSimulation:
             raise MergeConflict("candidate conflicts with the integration branch")
         volume = {name: Volume(1, 1, 1, 1) for name in providers}
         return Snapshot(main, develop, head, "tree", volume, volume)
-
 
 class EvaluateTests(unittest.TestCase):
     def evaluate(self, pr, conflict=False):

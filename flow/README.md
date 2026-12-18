@@ -28,42 +28,30 @@ before merging, and pins the requested head SHA in the API.
 
 ### One run, several merges
 
-A run takes one snapshot of the open pull requests: promotions first, then
-features, rotated by a cursor (the run number) so that a cut-off never starves
-the same tail. Every evaluation fetches main and develop again into one bare
-repository per repository and run (incremental fetches, no gc), so a feature
-is always simulated against develop's current tip. After a merge only the
-open list is read again, because it decides the freeze. A run merges at most
-10 pull requests per repository; the fleet shares a 20-minute wall-clock
-budget (below the job's 30-minute timeout), split across repositories, each
-repository receiving what the earlier ones left. Results already acquired are
-printed even when a repository aborts later.
+A run snapshots the open pull requests: promotions first, then features
+rotated by the run number. Each evaluation fetches main and develop again into
+one bare repository per run, so a feature is simulated against develop's
+current tip, and a merge this run made must be in that fetch
+(`merge-not-visible` otherwise). At most 10 merges per repository; the fleet
+shares a 20-minute budget. A result is recorded before its PR is evaluated, so
+a merge is reported even when a later step fails.
 
-- **develop**: GitHub's `mergeable` is ignored (it is computed lazily against
-  the base the PR last saw); the merge-tree against develop's tip decides. An
-  old base is not `base-changed`. A conflict is the verdict `merge-conflict`.
-- **main**: a promotion keeps `mergeable` and `base-changed`. After it merges,
-  develop is restored if the merge deleted it (`develop_restored`; if not, the
-  repository stops), then main's policy, gate identity and writer lock are read
-  again before any feature.
-- **Required checks**: before asking to merge into develop, the controller
-  reads develop's rules and holds the PR with `required-checks-pending` or
-  `required-checks-failed`. The kodflow-ci App does not hold Checks: read
-  (its permissions: actions, administration, contents, metadata, runners,
-  pull requests, statuses, workflows; asking a token for checks makes token
-  creation fail), so check runs are read with what it has: a context pinned
-  to GitHub Actions (integration 15368) through the Actions jobs of the
-  head's runs, matched by job name; an unpinned context through the commit
-  statuses, then those jobs. A context pinned to another App, or a 403, is
-  `required-checks-unreadable`, and nothing is merged. Granting Checks: read
-  to the App stays an optional maintainer setting.
+- **develop**: `mergeable` is ignored; the merge-tree against develop decides.
+  Required checks are read from statuses and from the Actions jobs of the
+  head's `pull_request` runs (the App has no Checks: read), the qualification
+  workflow excluded. A job name two workflows report, a context pinned to
+  another App, or a 403 is `required-checks-unreadable`: nothing is merged.
+- **main**: a promotion keeps `mergeable` and `base-changed`; afterwards
+  develop is restored if deleted, and main's policy is read again.
 
-| Verdict | Meaning | Run |
-|---|---|---|
-| `error:<type>` | Git, API or OS error while evaluating this PR | goes on |
-| `merge-refused-405/409/422` | GitHub refused the merge | goes on |
-| `merge-outcome-unknown` | the merge request failed in transport and the PR is still unmerged when read again | repository stops |
-| `budget-exhausted`, `merge-cap-reached` | the rest waits for the next run (`not_evaluated` lists it) | repository stops |
+| Verdict | Run |
+|---|---|
+| `error:<type>` on one PR, before any merge of it | goes on |
+| `merge-refused-<403/404/405/409/422>` | goes on |
+| `merge-outcome-unknown`, or an error after a merge | repository stops |
+| `budget-exhausted`, `merge-cap-reached` (`not_evaluated`) | repository stops |
+
+Whatever stops a PR short of its merge sets its status back to pending.
 
 A ready develop → main promotion freezes feature admission. A writer may label
 a repair `flow:correction`. Corrections can use the reserve between soft and hard
