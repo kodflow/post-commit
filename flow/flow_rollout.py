@@ -52,7 +52,7 @@ def optional_file(api, repo, path, ref="main"):
         raise
 
 
-def managed_coderabbit(repo, local, deployed, legacy, qodo):
+def managed_coderabbit(repo, local, deployed, legacy):
     """Render the same files that the central CodeRabbit reconciler expects."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
     from coderabbit import Central, GENERATED, Refused
@@ -67,13 +67,13 @@ def managed_coderabbit(repo, local, deployed, legacy, qodo):
                 source = deployed
             else:
                 source, _ = central.render(None)
-        local, qodo = configure_reviewers(source, qodo)
+        local, _ = configure_reviewers(source, "")
         rendered, data = central.render(local)
     except Refused as error:
         raise ValueError(str(error)) from error
     if data["reviews"]["auto_review"]["enabled"] is not False:
         raise ValueError("central CodeRabbit configuration enables automatic review")
-    return local, rendered, qodo
+    return local, rendered
 
 
 def migration_files(api, repo, default_policy, spec):
@@ -103,12 +103,11 @@ def migration_files(api, repo, default_policy, spec):
     combined_spec = copy.deepcopy(spec)
     combined_spec["lanes"]["heavy"] += added
     full, advisory = migrate_workflow(combined, combined_spec)
-    cr_local, cr, qodo = managed_coderabbit(repo, optional_file(api, repo, ".coderabbit.local.yaml"),
-                                   optional_file(api, repo, ".coderabbit.yaml"),
-                                   optional_file(api, repo, ".coderabbit.yml"),
-                                   optional_file(api, repo, ".pr_agent.toml"))
+    cr_local, cr = managed_coderabbit(repo, optional_file(api, repo, ".coderabbit.local.yaml"),
+                                      optional_file(api, repo, ".coderabbit.yaml"),
+                                      optional_file(api, repo, ".coderabbit.yml"))
     files = {**included_files, backup: source, source_path: full, ".github/workflows/flow-advisory.yml": advisory,
-             ".coderabbit.local.yaml": cr_local, ".coderabbit.yaml": cr, ".pr_agent.toml": qodo}
+             ".coderabbit.local.yaml": cr_local, ".coderabbit.yaml": cr}
     if spec.get("graph_validator"):
         validator = spec["graph_validator"]
         path = validator["path"]
@@ -144,7 +143,7 @@ def migration_files(api, repo, default_policy, spec):
     policy = copy.deepcopy(default_policy)
     if spec.get("external_e2e"):
         policy["external_e2e"] = copy.deepcopy(spec["external_e2e"])
-    import yaml, tomllib
+    import yaml
     from flow_migrate import WorkflowLoader
     cr_config = yaml.load(cr, Loader=WorkflowLoader)
     filters = cr_config.get("reviews", {}).get("path_filters", [])
@@ -152,11 +151,6 @@ def migration_files(api, repo, default_policy, spec):
         raise ValueError("positive CodeRabbit path selectors require an explicit budget profile")
     policy["reviewers"]["coderabbit"]["exclude"] = sorted(set(
         policy["reviewers"]["coderabbit"]["exclude"] + [value[1:] for value in filters]))
-    qodo_ignore = tomllib.loads(qodo).get("ignore", {})
-    if qodo_ignore.get("regex"):
-        raise ValueError("Qodo regex exclusions require an explicit budget profile")
-    policy["reviewers"]["qodo"]["exclude"] = sorted(set(
-        policy["reviewers"]["qodo"]["exclude"] + qodo_ignore.get("glob", [])))
     policy.update({"qualification_workflow": source_path,
                    "managed_files": {path: blob_sha(text) for path, text in files.items()}})
     files[POLICY_PATH] = json.dumps(policy, indent=2, sort_keys=True) + "\n"
@@ -200,7 +194,7 @@ def install_pr(api, repo, files, base, *, apply=False):
     api.request("POST", f"repos/{repo}/git/refs", {"ref": "refs/heads/" + BRANCH, "sha": new["sha"]})
     pr = api.request("POST", f"repos/{repo}/pulls", {
         "title": "ci(flow): integrate on develop and qualify promotions to main", "head": BRANCH, "base": base,
-        "body": "Integration lint/unit checks remain visible but nonblocking on develop. Main promotions run the complete existing CI, including lint/unit, and require Qodo/CodeRabbit evidence. Review soft/hard limits reserve correction capacity. This PR installs producers first; branch protections are reconciled only after installation. Existing CI commands are retained under .github/flow-source/. For policy updates after enrollment, a maintainer must authorize flow:policy on the update PR and on its promotion.",
+        "body": "Integration lint/unit checks remain visible but nonblocking on develop. Main promotions run the complete existing CI, including lint/unit, and require CodeRabbit evidence. Review soft/hard limits reserve correction capacity. This PR installs producers first; branch protections are reconciled only after installation. Existing CI commands are retained under .github/flow-source/. For policy updates after enrollment, a maintainer must authorize flow:policy on the update PR and on its promotion.",
     })
     return {"state": "migration-created", "url": pr["html_url"]}
 

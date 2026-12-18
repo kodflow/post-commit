@@ -62,3 +62,29 @@ class RolloutTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CodeRabbitOnlyTests(unittest.TestCase):
+    def test_migration_declares_only_coderabbit_and_no_qodo_file(self):
+        import json
+        from pathlib import Path
+        from unittest.mock import patch
+        from flow_controller import blob_sha
+        from flow_rollout import migration_files
+        from test_flow_migrate import SOURCE, spec
+
+        profile = spec() | {"workflow": ".github/workflows/ci.yml", "source_sha": blob_sha(SOURCE)}
+        registry = json.loads((Path(__file__).parent / "projects.json").read_text())
+
+        class Listing:
+            def request(self, method, endpoint, payload=None):
+                return []
+
+        def fetch(api, repo, path, ref="main"):
+            return SOURCE if path == ".github/workflows/ci.yml" else None
+
+        with patch("flow_rollout.optional_file", side_effect=fetch):
+            files, policy = migration_files(Listing(), "kodflow/demo", registry["policy"], profile)
+        self.assertNotIn(".pr_agent.toml", files)
+        self.assertNotIn(".pr_agent.toml", policy["managed_files"])
+        self.assertEqual(set(policy["reviewers"]), {"coderabbit"})
