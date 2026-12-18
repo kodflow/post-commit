@@ -6,6 +6,7 @@ group. Only this App may update develop/main; other rules still apply to it.
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -21,7 +22,7 @@ from pathlib import Path
 from flow_api import APIError, GitHub, authorized_label, repository_name
 from flow_core import Verdict, admit_integration, admit_promotion
 from flow_evidence import PROVIDERS
-from flow_git import GitError, Repository
+from flow_git import GitError, MergeConflict, Repository
 from flow_policy import limits, load_policy
 from flow_paths import excluded
 from flow_reviews import evidence
@@ -44,7 +45,14 @@ def contents(api, repo, path, ref):
     return data, result["sha"]
 
 
-def checkout_objects(path, repo, number, token):
+def checkout_objects(path, repo, number, token, timeout=300):
+    """Fetch main, develop and one candidate into the run's bare repository.
+
+    The repository is created once per run and every later fetch is
+    incremental. Automatic gc and maintenance stay off: a run is short-lived
+    and must not spend its budget repacking. timeout bounds each git call so
+    that the fetch never outlives the run's budget.
+    """
     env = os.environ.copy()
     env.update({"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
                 "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1"})
@@ -54,13 +62,15 @@ def checkout_objects(path, repo, number, token):
                     "GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic " + encoded})
     def git(*args):
         try:
-            process = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", str(path), *args],
-                                     env=env, capture_output=True, timeout=300, check=False)
+            process = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0",
+                                      "-c", "maintenance.auto=false", "-C", str(path), *args],
+                                     env=env, capture_output=True, timeout=timeout, check=False)
         except subprocess.TimeoutExpired as error:
             raise GitError("candidate object fetch timed out") from error
         if process.returncode:
             raise GitError("could not fetch candidate objects")
-    git("init", "--bare", "-q")
+    if not Path(path, "HEAD").exists():
+        git("init", "--bare", "-q")
     git("fetch", "--quiet", "--no-tags", "https://github.com/" + repo + ".git",
         "+refs/heads/main:refs/heads/main", "+refs/heads/develop:refs/heads/develop",
         f"+refs/pull/{number}/head:refs/heads/candidate")
@@ -202,12 +212,95 @@ def writer_bypass_ok(detail, policy):
     return detail.get("current_user_can_bypass") == "pull_requests_only"
 
 
+def promotion_open(open_prs, repo):
+    """A ready develop -> main promotion of this repository freezes features."""
+    return any(p["base"]["ref"] == "main" and p["head"]["ref"] == "develop"
+               and (p["head"].get("repo") or {}).get("full_name") == repo and not p["draft"] for p in open_prs)
+
+
+# Most merges one run makes in one repository. A run is not a release train:
+# past this, the next run takes over with a fresh snapshot.
+MAX_MERGES = 10
+PASSING = {"success", "skipped", "neutral"}
+WAITING = {"queued", "in_progress", "waiting", "requested", "pending"}
+
+
+# The GitHub Actions App: a check it reports is a job of a workflow run.
+ACTIONS_APP_ID = 15368
+
+
+def required_state(rules, jobs, statuses, own=("flow-admission",)):
+    """What develop's required checks say about a head, before asking to merge.
+
+    The kodflow-ci App does not hold Checks: read, so check runs are read the
+    two ways its token can: a context pinned to GitHub Actions (integration
+    15368) through the Actions jobs of the head's runs, matched by job name
+    as validation_receipt does; an unpinned context through the commit
+    statuses, then the jobs. A context pinned to another App cannot be read
+    that way: "required-checks-unreadable", and nothing is merged. The latest
+    report decides. The controller's own context is excluded: it is posted
+    just before the merge. "" means every required check passed.
+    """
+    pending = failed = unreadable = False
+    def from_jobs(context):
+        nonlocal pending, failed
+        matching = [job for job in jobs if job.get("name") == context]
+        if not matching:
+            return False
+        latest = max(matching, key=lambda job: job.get("id", 0))
+        if latest.get("status") != "completed":
+            pending = True
+        elif latest.get("conclusion") not in PASSING:
+            failed = True
+        return True
+    for rule in rules:
+        if rule.get("type") != "required_status_checks":
+            continue
+        for required in (rule.get("parameters") or {}).get("required_status_checks", []):
+            context, app = required.get("context"), required.get("integration_id")
+            if context in own:
+                continue
+            if app == ACTIONS_APP_ID:
+                if not from_jobs(context):
+                    pending = True
+                continue
+            if app is not None:
+                unreadable = True
+                continue
+            reported = [item for item in statuses if item.get("context") == context]
+            if not reported:
+                if not from_jobs(context):
+                    pending = True
+                continue
+            state = max(reported, key=lambda item: item.get("id", 0)).get("state")
+            if state == "success":
+                continue
+            if state in WAITING:
+                pending = True
+            else:
+                failed = True
+    if failed:
+        return "required-checks-failed"
+    if unreadable:
+        return "required-checks-unreadable"
+    return "required-checks-pending" if pending else ""
+
+
 class Controller:
-    def __init__(self, api, repo, *, apply=False, token=None):
+    def __init__(self, api, repo, *, apply=False, token=None, deadline=None, cursor=0, clock=time.monotonic):
         self.api, self.repo, self.apply = api, repository_name(repo), apply
         self.token = token
         self.status_cache = {}
         self.bot_login = "kodflow-ci[bot]"
+        # deadline is on clock's scale (time.monotonic by default); None means
+        # unbounded, for a single-repository call by hand.
+        self.deadline, self.cursor, self.clock = deadline, cursor, clock
+        # Results acquired so far: a caller still prints them when run() raises.
+        self.results = []
+        # Labels whose authorization an evaluation saw, per PR number: fresh()
+        # checks them again right before the merge.
+        self.authorizations = {}
+        self.workdir = None
 
     def status(self, sha, context, state, reason):
         if not self.apply:
@@ -231,17 +324,26 @@ class Controller:
                 for branch in ("main", "develop")}
         if not authorized_label(self.api, self.repo, current, "flow:merge"):
             return False
+        # An exception the evaluation relied on must still hold: a revoked
+        # flow:policy or flow:correction stops the merge here, not next run.
+        for label in sorted(self.authorizations.get(pr["number"], ())):
+            if label == "flow:policy":
+                if not authorized_label(self.api, self.repo, current, label, admin_only=True):
+                    return False
+            elif not authorized_label(self.api, self.repo, current, label):
+                return False
         if current["base"]["ref"] != pr["base"]["ref"]:
             return False
         if current["base"]["ref"] == "develop":
             opened = self.api.pages(f"repos/{self.repo}/pulls", parameters={"state": "open"})
-            frozen = any(p["base"]["ref"] == "main" and p["head"]["ref"] == "develop"
-                         and (p["head"].get("repo") or {}).get("full_name") == self.repo and not p["draft"] for p in opened)
-            if frozen and not authorized_label(self.api, self.repo, current, "flow:correction"):
+            if promotion_open(opened, self.repo) and not authorized_label(self.api, self.repo, current, "flow:correction"):
                 return False
         return (current["state"] == "open" and not current["draft"]
                 and current["head"]["sha"] == pr["head"]["sha"]
                 and refs == {"main": main, "develop": develop})
+
+    def remaining(self):
+        return None if self.deadline is None else self.deadline - self.clock()
 
     def writer_locked(self, policy):
         # A PR check alone cannot serialize merges. Verify the actual update
@@ -306,16 +408,29 @@ class Controller:
             self.api.request("POST", f"repos/{self.repo}/issues/{pr['number']}/comments", {
                 "body": command + "\n\n" + marker})
 
+    @contextlib.contextmanager
+    def candidate_directory(self):
+        """The run's bare repository, or a throwaway one outside run()."""
+        if self.workdir:
+            yield self.workdir
+            return
+        with tempfile.TemporaryDirectory(prefix="flow-candidate-", ignore_cleanup_errors=True) as directory:
+            yield directory
+
     def evaluate(self, pr, open_prs, policy):
         context = "flow-promotion" if pr["base"]["ref"] == "main" else "flow-admission"
         head = pr["head"]["sha"]
-        if pr["draft"] or pr.get("mergeable") is not True:
+        # develop: the merge-tree against develop's current tip below decides
+        # conflicts. GitHub's mergeable is computed lazily against the base the
+        # PR last saw, so null or stale there must not hold a feature back.
+        if pr["draft"] or (pr["base"]["ref"] == "main" and pr.get("mergeable") is not True):
             return context, Verdict(False, "draft-conflicting-or-mergeability-pending"), None
         data, policy_blob = contents(self.api, self.repo, ".github/flow-policy.json", "main")
         # Read the policy from the protected base branch, never the PR head.
         if json.loads(data) != policy:
             raise ValueError("policy changed during evaluation")
         maintenance = authorized_label(self.api, self.repo, pr, "flow:policy", admin_only=True)
+        used = self.authorizations[pr["number"]] = {"flow:policy"} if maintenance else set()
         for path, expected in {**policy["managed_files"], ".github/flow-policy.json": policy_blob}.items():
             try:
                 _, actual = contents(self.api, self.repo, path, head)
@@ -325,22 +440,32 @@ class Controller:
                 return context, Verdict(False, "managed-policy-file-invalid", (path,)), None
             if actual != expected and not maintenance:
                 return context, Verdict(False, "managed-policy-file-changed", (path,)), None
-        with tempfile.TemporaryDirectory(prefix="flow-candidate-") as directory:
-            checkout_objects(directory, self.repo, pr["number"], self.token)
+        with self.candidate_directory() as directory:
+            remaining = self.remaining()
+            checkout_objects(directory, self.repo, pr["number"], self.token,
+                             timeout=300 if remaining is None else max(1.0, min(300.0, remaining)))
             git = Repository(directory)
             main, develop = git.commit("main"), git.commit("develop")
-            if pr["base"]["sha"] != (main if pr["base"]["ref"] == "main" else develop):
+            # Only a promotion is bound to the base it was validated on. A
+            # feature is simulated against develop's current tip, whatever
+            # base its branch was cut from.
+            if pr["base"]["ref"] == "main" and pr["base"]["sha"] != main:
                 return context, Verdict(False, "base-changed"), None
             if git.commit("candidate") != head:
                 return context, Verdict(False, "candidate-changed"), None
             providers = {name: item["exclude"] for name, item in policy["reviewers"].items()}
             caps = limits(policy)
             if pr["base"]["ref"] == "develop":
-                frozen = any(p["base"]["ref"] == "main" and p["head"]["ref"] == "develop"
-                             and (p["head"].get("repo") or {}).get("full_name") == self.repo and not p["draft"] for p in open_prs)
-                snapshot = git.simulate(main, develop, head, providers)
+                correction = authorized_label(self.api, self.repo, pr, "flow:correction")
+                if correction:
+                    used.add("flow:correction")
+                try:
+                    snapshot = git.simulate(main, develop, head, providers)
+                except MergeConflict:
+                    return context, admit_integration({}, {}, caps, promotion_open=False,
+                                                      correction_authorized=False, conflicts=True), None
                 verdict = admit_integration(snapshot.before, snapshot.after, caps,
-                    promotion_open=frozen, correction_authorized=authorized_label(self.api, self.repo, pr, "flow:correction"))
+                    promotion_open=promotion_open(open_prs, self.repo), correction_authorized=correction)
             else:
                 if pr["head"]["ref"] != "develop" or (pr["head"].get("repo") or {}).get("full_name") != self.repo or head != develop:
                     return context, Verdict(False, "invalid-promotion-source"), None
