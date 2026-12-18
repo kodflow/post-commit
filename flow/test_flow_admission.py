@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from flow_api import APIError
 from flow_controller import Controller, checkout_objects, required_state
 from flow_core import Verdict, Volume
 from flow_git import GitError, MergeConflict, Snapshot
@@ -182,6 +183,101 @@ class CheckoutTests(unittest.TestCase):
                 patch("flow_controller.Path.exists", return_value=True):
             with self.assertRaises(GitError):
                 checkout_objects("/x", "a/b", 1, None, timeout=1)
+
+
+class MergeRefusalTests(unittest.TestCase):
+    """A develop PR whose merge GitHub refuses must not stop the repository."""
+
+    def run_with(self, refusal):
+        prs = [feature(1), feature(2)]
+        merged = []
+        class Merges:
+            def pages(self, endpoint, **kwargs):
+                return prs
+            def request(self, method, endpoint, payload=None):
+                number = int(endpoint.split("/pulls/")[1].split("/")[0])
+                if method == "PUT":
+                    if number == 1:
+                        raise refusal
+                    merged.append(number)
+                    return {"merged": True}
+                return prs[number - 1]
+        controller = Controller(Merges(), "a/b", apply=True)
+        with patch("flow_controller.contents", return_value=(json.dumps(POLICY).encode(), "blob")), \
+                patch.object(controller, "writer_locked", return_value=True), \
+                patch.object(controller, "evaluate", return_value=("flow-admission", Verdict(True, "within-budget"), ("m", "d"))), \
+                patch.object(controller, "status") as status, patch.object(controller, "fresh", return_value=True), \
+                patch("flow_controller.authorized_label", return_value=True):
+            return controller.run(), merged, status
+
+    def test_refused_merge_is_a_verdict_and_the_next_pr_is_merged(self):
+        for code in (405, 409, 422):
+            results, merged, status = self.run_with(APIError("repos/a/b/pulls/1/merge", code))
+            self.assertEqual([(r["pr"], r["reason"], r["merged"]) for r in results],
+                             [(1, f"merge-refused-{code}", False), (2, "within-budget", True)])
+            self.assertFalse(results[0]["allowed"])
+            self.assertEqual(merged, [2])
+            status.assert_any_call("h1", "flow-admission", "pending", f"merge-refused-{code}")
+
+    def test_other_merge_errors_still_stop_the_repository(self):
+        for refusal in (APIError("repos/a/b/pulls/1/merge", 502), OSError("connection reset")):
+            with self.assertRaises(type(refusal)):
+                self.run_with(refusal)
+
+    def test_promotion_merge_refusal_still_stops_the_repository(self):
+        promotion = feature(1, base="main") | {"head": {"sha": "h1", "ref": "develop", "repo": {"full_name": "a/b"}}}
+        class Refuses:
+            def pages(self, endpoint, **kwargs):
+                return [promotion]
+            def request(self, method, endpoint, payload=None):
+                if method == "PUT":
+                    raise APIError(endpoint, 405)
+                return promotion
+        controller = Controller(Refuses(), "a/b", apply=True)
+        with patch("flow_controller.contents", return_value=(json.dumps(POLICY).encode(), "blob")), \
+                patch.object(controller, "writer_locked", return_value=True), \
+                patch.object(controller, "evaluate", return_value=("flow-promotion", Verdict(True, "qualified"), ("m", "d"))), \
+                patch.object(controller, "status"), patch.object(controller, "fresh", return_value=True), \
+                patch("flow_controller.authorized_label", return_value=True):
+            with self.assertRaises(APIError):
+                controller.run()
+
+
+class BudgetTests(unittest.TestCase):
+    def evaluate(self, remaining):
+        api = SimpleNamespace(pages=lambda *a, **k: [], request=MagicMock())
+        controller = Controller(api, "a/b", deadline=100.0, clock=lambda: 100.0 - remaining)
+        with patch("flow_controller.contents", return_value=(json.dumps(POLICY).encode(), "blob")), \
+                patch("flow_controller.authorized_label", return_value=False), \
+                patch("flow_controller.checkout_objects") as checkout, \
+                patch("flow_controller.Repository", FakeSimulation):
+            FakeSimulation.conflict = False
+            _, verdict, refs = controller.evaluate(feature(1), [], POLICY)
+        if not checkout.called:
+            return verdict, refs, checkout
+        return checkout.call_args.kwargs["timeout"], refs, checkout
+
+    def test_exhausted_budget_never_starts_a_checkout(self):
+        for remaining in (0.0, -0.25):
+            verdict, refs, checkout = self.evaluate(remaining)
+            self.assertEqual(verdict, Verdict(False, "budget-exhausted"), remaining)
+            self.assertIsNone(refs)
+            checkout.assert_not_called()
+
+    def test_timeout_never_exceeds_the_remaining_budget(self):
+        self.assertEqual(self.evaluate(0.25)[0], 0.25)
+        self.assertEqual(self.evaluate(42.0)[0], 42.0)
+        self.assertEqual(self.evaluate(1000.0)[0], 300.0)
+
+    def test_no_deadline_keeps_the_default_timeout(self):
+        api = SimpleNamespace(pages=lambda *a, **k: [], request=MagicMock())
+        with patch("flow_controller.contents", return_value=(json.dumps(POLICY).encode(), "blob")), \
+                patch("flow_controller.authorized_label", return_value=False), \
+                patch("flow_controller.checkout_objects") as checkout, \
+                patch("flow_controller.Repository", FakeSimulation):
+            FakeSimulation.conflict = False
+            Controller(api, "a/b").evaluate(feature(1), [], POLICY)
+        self.assertEqual(checkout.call_args.kwargs["timeout"], 300)
 
 
 if __name__ == "__main__":
