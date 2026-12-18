@@ -4,7 +4,6 @@ PyYAML is used only by deployment tooling. Runtime admission needs stdlib only.
 """
 
 import copy
-import json
 import re
 
 import yaml
@@ -230,60 +229,11 @@ def migrate_workflow(text, spec):
     return dump_workflow(full), dump_workflow(advisory)
 
 
-def configure_reviewers(coderabbit_text, qodo_text):
-    """Preserve authored instructions while limiting automatic reviews to main."""
-    import tomllib
+def configure_reviewers(coderabbit_text):
+    """Preserve authored CodeRabbit instructions while disabling automatic reviews."""
     coderabbit = yaml.load(coderabbit_text or "{}", Loader=WorkflowLoader) or {}
     auto = coderabbit.setdefault("reviews", {}).setdefault("auto_review", {})
     # Request reviews centrally once full CI is green, never on every push.
     auto.update({"enabled": False, "drafts": False, "base_branches": [], "labels": [],
                  "auto_incremental_review": False})
-    qodo = tomllib.loads(qodo_text or "")
-    ignored = [pattern for pattern in qodo.get("config", {}).get("ignore_pr_target_branches", [])
-               if not re.search(pattern, "main")]
-    if "^(?!main$).*" not in ignored:
-        ignored.append("^(?!main$).*")
-    sources = [pattern for pattern in qodo.get("config", {}).get("ignore_pr_source_branches", [])
-               if not re.search(pattern, "develop")]
-    if "^(?!develop$).*" not in sources:
-        sources.append("^(?!develop$).*")
-    # Preserve prompts and unrelated settings, refusing ambiguous multiline edits.
-    lines = (qodo_text or "").splitlines()
-    def outside_multiline(index):
-        try:
-            tomllib.loads("\n".join(lines[:index]))
-        except tomllib.TOMLDecodeError:
-            return False
-        return True
-
-    def assign(section, key, value):
-        nonlocal lines
-        start = next((i for i, line in enumerate(lines) if re.match(r"^\s*\[" + re.escape(section) + r"\]\s*(?:#.*)?$", line) and outside_multiline(i)), None)
-        assignment = key + " = " + json.dumps(value)
-        if start is None:
-            lines += ["", "[" + section + "]", assignment]
-        else:
-            end = next((i for i in range(start + 1, len(lines)) if re.match(r"^\s*\[[A-Za-z0-9_.-]+\]\s*(?:#.*)?$", lines[i]) and outside_multiline(i)), len(lines))
-            matches = [i for i in range(start + 1, end) if re.match(r"\s*" + re.escape(key) + r"\s*=", lines[i]) and outside_multiline(i)]
-            if matches:
-                index = matches[0]
-                for stop in range(index + 1, end + 1):
-                    try:
-                        tomllib.loads("\n".join(lines[index:stop]))
-                    except tomllib.TOMLDecodeError:
-                        continue
-                    lines[index:stop] = [assignment]
-                    break
-                else:
-                    raise ValueError("cannot locate the end of the Qodo assignment safely")
-            else:
-                lines.insert(start + 1, assignment)
-    assign("config", "ignore_pr_target_branches", ignored)
-    assign("config", "ignore_pr_source_branches", sources)
-    assign("github_app", "pr_commands", [])
-    assign("github_app", "push_commands", [])
-    assign("github_app", "handle_push_trigger", False)
-    assign("review_agent", "enable_incremental_review", False)
-    output = "\n".join(lines).strip() + "\n"
-    tomllib.loads(output)
-    return dump_workflow(coderabbit), output
+    return dump_workflow(coderabbit)
