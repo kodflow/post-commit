@@ -506,8 +506,12 @@ class Controller:
             runs = self.api.pages(f"repos/{self.repo}/commits/{pr['head']['sha']}/check-runs", "check_runs")
             statuses = self.api.pages(f"repos/{self.repo}/commits/{pr['head']['sha']}/statuses")
         except APIError as error:
+            # The kodflow-ci installation does not grant Checks: read
+            # (measured 18/12/2026: requesting it makes the token step fail).
+            # Unreadable is not a verdict: GitHub enforces the same rules on
+            # the merge itself, and its refusal becomes merge-refused-405.
             if error.status == 403:
-                return "required-checks-unreadable"
+                return "unreadable"
             raise
         return required_state(rules, runs, statuses)
 
@@ -554,14 +558,23 @@ class Controller:
             return {"pr": pr["number"], "allowed": False, "reason": "error:" + type(error).__name__,
                     "merged": False}, True
         requested = self.apply and verdict.allowed and refs and authorized_label(self.api, self.repo, pr, "flow:merge")
+        unreadable = False
         if requested and pr["base"]["ref"] == "develop":
             # Read before the status is posted: a PR waiting on post-commit
             # keeps one pending status instead of flipping it every run.
-            waiting = self.required_checks(pr)
-            if waiting:
+            try:
+                waiting = self.required_checks(pr)
+            except (APIError, OSError) as error:
+                return {"pr": pr["number"], "allowed": False, "reason": "error:" + type(error).__name__,
+                        "merged": False}, True
+            if waiting == "unreadable":
+                unreadable = True
+            elif waiting:
                 verdict, requested = Verdict(False, waiting), False
         self.status(pr["head"]["sha"], context, "success" if verdict.allowed else "pending", verdict.reason)
         result = {"pr": pr["number"], **asdict(verdict), "merged": False}
+        if unreadable:
+            result["required_checks"] = "unreadable"
         if not requested:
             return result, True
         if not self.writer_locked(policy):

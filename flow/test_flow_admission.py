@@ -188,11 +188,22 @@ class AdmissionRunTests(unittest.TestCase):
         by_pr, _ = RunHarness(self, api, {}).run()
         self.assertEqual(by_pr[1]["reason"], "required-checks-failed")
 
-    def test_unreadable_required_checks_hold_the_merge(self):
-        api = FleetAPI([feature(1), feature(2)],
-                       check_runs=APIError("repos/a/b/commits/h1/check-runs", 403))
+    def test_unreadable_required_checks_leave_the_decision_to_github(self):
+        # Without Checks: read the pre-check is skipped, never a block:
+        # GitHub applies the same rules to the merge and states its refusal.
+        unreadable = APIError("repos/a/b/commits/h1/check-runs", 403)
+        api = FleetAPI([feature(1), feature(2)], check_runs=unreadable,
+                       put={2: APIError("repos/a/b/pulls/2/merge", 405)})
         by_pr, _ = RunHarness(self, api, {}).run()
-        self.assertEqual(by_pr[1]["reason"], "required-checks-unreadable")
+        self.assertEqual(api.merged, [1])
+        self.assertEqual(by_pr[1]["required_checks"], "unreadable")
+        self.assertEqual(by_pr[2]["reason"], "merge-refused-405")
+
+    def test_other_errors_reading_required_checks_are_the_pr_own(self):
+        api = FleetAPI([feature(1), feature(2)], check_runs=APIError("repos/a/b/commits/h1/check-runs", 502))
+        by_pr, _ = RunHarness(self, api, {}).run()
+        self.assertEqual(by_pr[1]["reason"], "error:APIError")
+        self.assertEqual(by_pr[2]["reason"], "error:APIError")
         self.assertEqual(api.merged, [])
 
     def test_promotion_then_features_in_the_same_run(self):

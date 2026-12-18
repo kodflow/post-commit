@@ -49,9 +49,14 @@ printed even when a repository aborts later.
 - **Required checks**: before asking to merge into develop, the controller
   reads develop's rules and the head's check runs (contexts pinned to an App
   match that App's check runs only) and holds the PR with
-  `required-checks-pending` or `required-checks-failed`. A 403 there, for
-  example an installation that does not grant Checks: read, is
-  `required-checks-unreadable`: nothing merges, nothing breaks.
+  `required-checks-pending` or `required-checks-failed`. The kodflow-ci
+  installation does not grant Checks: read (measured on 18/12/2026: asking
+  the token for it makes token creation fail, so flow-control does not ask).
+  Where check runs are unreadable (403), the pre-check is skipped and noted
+  `"required_checks": "unreadable"`: GitHub applies the same rules to the
+  merge, and its refusal is the verdict `merge-refused-405`. Granting
+  Checks: read to the installation, then adding `permission-checks: read` to
+  flow-control's token steps, turns the pre-check on everywhere.
 
 | Verdict | Meaning | Run |
 |---|---|---|

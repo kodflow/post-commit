@@ -34,7 +34,6 @@ jobs:
         permission-pull-requests: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
         permission-statuses: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
         permission-actions: read
-        permission-checks: read
         permission-administration: read
     - name: token for kodmain
       id: token-kodmain
@@ -47,7 +46,6 @@ jobs:
         permission-pull-requests: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
         permission-statuses: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
         permission-actions: read
-        permission-checks: read
         permission-administration: read
     - name: token for kitsunium
       id: token-kitsunium
@@ -60,7 +58,6 @@ jobs:
         permission-pull-requests: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
         permission-statuses: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
         permission-actions: read
-        permission-checks: read
         permission-administration: read
     - name: token for supervizio
       id: token-supervizio
@@ -73,7 +70,6 @@ jobs:
         permission-pull-requests: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
         permission-statuses: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
         permission-actions: read
-        permission-checks: read
         permission-administration: read
     - name: Reconcile admissions serially
       env:
