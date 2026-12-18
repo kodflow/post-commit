@@ -58,7 +58,7 @@ The generated wrapper graph is guarded by managed-file hashes and migration test
 Validator source drift blocks rollout until the pinned profile is reviewed.
 
 After all CI succeeds and the diff fits hard limits, the controller requests
-one full CodeRabbit review and one Qodo review per head/base pair. Vendor push
+one full CodeRabbit review per head/base pair. Vendor push
 triggers are disabled. Polling does not repeat requests or enable paid overflow.
 
 A project may ask for that review earlier by naming, in its
@@ -83,15 +83,13 @@ head/base marker, so the end of CI never posts a second one.
 Silence and green commit statuses do not prove a review. Adapters bind completion
 to the current head, require reported file coverage and reject quota, partial,
 error and unresolved-findings results. Unknown formats stay pending. CodeRabbit's
-format was checked against real reviews. Qodo's documented current-commit and
-zero-findings format has fixtures but still needs a positive live validation
-after its credits return.
+format was checked against real reviews.
 
 ktn-linter PR 861 exposed CodeRabbit success with description "Review rate
-limited", no submitted review, and Qodo billing-blocked. This is covered by tests.
-After quota/billing recovery, an operator may request a review manually using
-`@coderabbitai full review` or `/agentic_review`; the controller does not retry
-paid reviews continuously.
+limited" and no submitted review. This is covered by tests.
+After quota recovery, an operator may request a review manually using
+`@coderabbitai full review`; the controller does not retry paid reviews
+continuously.
 
 ## Deployment
 

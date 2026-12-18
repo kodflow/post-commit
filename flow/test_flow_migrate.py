@@ -133,39 +133,12 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(full["on"]["push"], {"tags": ["v*"]})
 
     def test_coderabbit_preserves_authored_rules(self):
-        cr, qodo = configure_reviewers("reviews:\n  path_instructions:\n    - path: src/**\n      instructions: Keep layers\n  auto_review:\n    base_branches: ['.*']\n", "")
+        cr = configure_reviewers("reviews:\n  path_instructions:\n    - path: src/**\n      instructions: Keep layers\n  auto_review:\n    base_branches: ['.*']\n")
         import yaml
         parsed = yaml.safe_load(cr)
         self.assertEqual(parsed["reviews"]["auto_review"]["base_branches"], [])
         self.assertEqual(parsed["reviews"]["path_instructions"][0]["instructions"], "Keep layers")
-        self.assertIn('"^(?!main$).*"', qodo)
         self.assertFalse(parsed["reviews"]["auto_review"]["enabled"])
-
-    def test_qodo_preserves_unrelated_instructions(self):
-        original = '[config]\nignore_pr_target_branches = ["^qa$"]\n\n[pr_reviewer]\nextra_instructions = "Keep APIs stable"\n'
-        _, qodo = configure_reviewers("", original)
-        import tomllib
-        parsed = tomllib.loads(qodo)
-        self.assertEqual(parsed["config"]["ignore_pr_target_branches"], ["^qa$", "^(?!main$).*"])
-        self.assertEqual(parsed["pr_reviewer"]["extra_instructions"], "Keep APIs stable")
-
-    def test_existing_qodo_exclusion_replaced_by_promotion_only_filter(self):
-        for text in ('[config]\nignore_pr_target_branches = [".*"]',
-                     '[config]\nignore_pr_source_branches = ["develop"]'):
-            import tomllib, re
-            _, output = configure_reviewers("", text)
-            config = tomllib.loads(output)
-            self.assertFalse(any(re.search(p, "main") for p in config["config"]["ignore_pr_target_branches"]))
-            self.assertFalse(any(re.search(p, "develop") for p in config["config"]["ignore_pr_source_branches"]))
-            self.assertEqual(config["github_app"]["pr_commands"], [])
-
-    def test_multiline_qodo_lists_do_not_drop_following_prompts(self):
-        import tomllib
-        source = '[github_app] # existing settings\npr_commands = [\n  "/agentic_review",\n  "/agentic_describe",\n]\n\n[pr_reviewer]\nextra_instructions = "Preserve API compatibility"\n'
-        _, output = configure_reviewers("", source)
-        result = tomllib.loads(output)
-        self.assertEqual(result["github_app"]["pr_commands"], [])
-        self.assertEqual(result["pr_reviewer"]["extra_instructions"], "Preserve API compatibility")
 
 
 if __name__ == "__main__":
