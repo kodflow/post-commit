@@ -16,9 +16,10 @@ develop; conflicts must be resolved. Promotions use merge commits.
 ## Admission and correction reserve
 
 Apply `flow:merge` to request a merge. Its latest application must be by an
-account with write/maintain/admin permission. The central controller polls the
-enrolled fleet every five minutes or runs on demand through flow-control.
-GitHub schedules can be delayed; this is not a five-minute SLA.
+account with write/maintain/admin permission. flow-control is woken by the
+central heartbeat (below) within about three minutes of a change; its
+five-minute cron stays as a safety net, but GitHub delays schedules (about
+nine hours observed on 18/12/2026), so the cron alone is no SLA.
 
 Only the kodflow-ci App can merge through flow-writer. Its bypass applies only
 to that update restriction, never the separate CI/PR rules. The controller
@@ -164,6 +165,63 @@ Globs of the control plane. A feature or promotion whose diff (from its fork
 point, renames as delete plus add) touches one is held as
 `protected-path-changed` unless an administrator applied `flow:policy`, the
 same authorization as a managed-file change, rechecked right before the merge.
+
+## Wake-up: flow-heartbeat
+
+`.github/workflows/flow-heartbeat.yml` runs `flow/flow_heartbeat.py run`. Its
+job token asks for `actions: write` only; it reads the fleet with read-only
+installation tokens (contents, pull requests, statuses) and reads its own
+code anonymously from this public repository.
+
+- A run first dispatches its successor, which waits under the concurrency
+  group `flow-heartbeat` (never cancelled, at most one waiting), then watches
+  for 50 minutes: installation tokens expire after one hour, so a run never
+  outlives its tokens, and the successor starts when it ends.
+- Every 3 minutes, one GraphQL query per owner reads main and develop SHAs
+  and, per open PR, its head, labels, last update and statuses. One
+  fleet-wide `flow-control` run (`apply=true`, `source=heartbeat`) is
+  dispatched when that fingerprint changed, when a PR held as `review-wait`
+  has waited out `review_wait_minutes` (default 20), or after 20 minutes
+  without a dispatch. A workflow_dispatch created with the job's
+  GITHUB_TOKEN does start a run.
+- A last step, `if: always()`, makes sure a successor is queued (three
+  attempts). If the run failed, it opens or updates the issue "flow-heartbeat
+  failure", provided the installation grants Issues: write (not verified;
+  otherwise the run simply stays red).
+- Every flow-control run is the heartbeat's watchdog: when no heartbeat run
+  is queued or running, it dispatches one. Its job summary lists, per
+  repository, the verdicts and the REST requests left, the watchdog state,
+  the end of the last heartbeat run, and how many flow-control runs a person
+  dispatched in the last 7 days (the heartbeat's own come from
+  github-actions[bot]; the target is 0).
+- Below 1500 REST requests left on an owner's token, a repository is
+  evaluated read-only (`apply-suspended` in the summary).
+- `FLOW_HEARTBEAT=on-demand` (repository variable) stops the chain and the
+  watchdog; the cron remains.
+
+Writing flow-control runs (cron, heartbeat, dispatch with apply) share the
+concurrency group `flow-control-apply`; a dry run gets `flow-control-dry-<run
+id>` and never evicts them. Accepted risk: a targeted writing run can evict a
+waiting fleet run; the heartbeat dispatches again within 3 minutes.
+
+## Runbook: the controller misbehaves at 3 a.m.
+
+1. **Stop writing.** Set the repository variable `FLOW_PAUSE=true`
+   (`gh variable set FLOW_PAUSE --body true -R kodflow/post-commit`). Every
+   flow-control run reads it before minting any token and then runs
+   read-only. Its summary says `apply=false`.
+2. **Stop the run in flight**, which read the variable before you set it:
+   `gh run list -R kodflow/post-commit -w flow-control.yml -s in_progress`,
+   then `gh run cancel <id> -R kodflow/post-commit`.
+3. **Roll back.** Once `flow-good-*` tags exist (cut from main only after the
+   heartbeat is live), set `FLOW_CONTROLLER_REF=refs/tags/flow-good-<date>`:
+   flow-control, still run from main, checks out that tag. Any other value is
+   ignored. Before the first such tag, roll back by reverting the promotion
+   that brought the fault, with `FLOW_PAUSE` still set.
+4. **Resume.** Remove `FLOW_PAUSE` (`gh variable delete FLOW_PAUSE`), then
+   `FLOW_CONTROLLER_REF` once main is fixed. A stopped heartbeat chain is
+   relaunched by the next flow-control run, or by hand:
+   `gh workflow run flow-heartbeat.yml -R kodflow/post-commit`.
 
 ## Deployment
 

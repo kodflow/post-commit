@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
 
@@ -14,6 +15,39 @@ from flow_git import GitError
 # minutes; the budget leaves room for setup and for the last repository's
 # in-flight request. Pinned against the workflow by a test.
 FLEET_BUDGET_SECONDS = 20 * 60
+# Below this many REST requests left on an owner's installation token, a
+# repository is evaluated read-only: the heartbeat and the next cron run
+# must still be able to see the fleet.
+RATE_FLOOR = 1500
+
+
+def rate_remaining():
+    """REST requests left for the current GH_TOKEN, or None when unknown."""
+    try:
+        process = subprocess.run(["gh", "api", "rate_limit", "--jq", ".resources.core.remaining"],
+                                 capture_output=True, text=True, timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    value = process.stdout.strip()
+    return int(value) if process.returncode == 0 and value.isdigit() else None
+
+
+def summarize(rows):
+    """One table row per repository in the job summary: verdicts and quota."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    lines = ["## flow-control", "", "| Repository | Requests left | Results |", "|---|---|---|"]
+    for repo, remaining, outcome in rows:
+        lines.append(f"| {repo} | {'?' if remaining is None else remaining} | {outcome} |")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+
+
+def outcome(results):
+    return ", ".join(
+        (f"#{r['pr']} " if "pr" in r else "") + r.get("reason", "") + (" merged" if r.get("merged") else "")
+        for r in results) or "nothing open"
 
 
 def partial(repo, controller, error):
@@ -36,6 +70,7 @@ def main(argv=None):
         offset = args.cursor % len(targets)
         targets = targets[offset:] + targets[:offset]
     start = time.monotonic()
+    rows = []
     original = os.environ.get("GH_TOKEN")
     errors = []
     for index, repo in enumerate(targets):
@@ -56,24 +91,31 @@ def main(argv=None):
         try:
             api = GitHub()
             api.request("GET", f"repos/{repo}")  # A 404 here is missing access, not an absent migration.
-            controller = Controller(api, repo, apply=args.apply, token=token,
+            remaining = rate_remaining()
+            apply = args.apply and (remaining is None or remaining >= RATE_FLOOR)
+            controller = Controller(api, repo, apply=apply, token=token,
                                     deadline=deadline, cursor=args.cursor)
             results = controller.run()
             print(json.dumps({"repository": repo, "results": results}))
+            rows.append((repo, remaining, ("apply-suspended: " if args.apply and not apply else "") + outcome(results)))
         except APIError as error:
             if error.status == 404 and error.endpoint.split("?")[0].endswith("/.github/flow-policy.json"):
                 print(json.dumps({"repository": repo, "state": "migration-not-installed"}))
+                rows.append((repo, None, "migration-not-installed"))
             else:
                 partial(repo, controller, error)
                 errors.append({"repository": repo, "error": str(error)})
+                rows.append((repo, None, "error: " + str(error)))
         except (ValueError, KeyError, TypeError, OSError, GitError) as error:
             partial(repo, controller, error)
             errors.append({"repository": repo, "error": str(error)})
+            rows.append((repo, None, "error: " + str(error)))
         finally:
             if original is None:
                 os.environ.pop("GH_TOKEN", None)
             else:
                 os.environ["GH_TOKEN"] = original
+    summarize(rows)
     for error in errors:
         print(json.dumps(error))
     return int(bool(errors))

@@ -1,0 +1,108 @@
+name: flow-heartbeat
+# The central wake-up of flow-control (flow/flow_heartbeat.py). A run first
+# queues its successor, then watches the fleet for 50 minutes: the App
+# installation tokens it reads with expire after one hour. The successor
+# starts as soon as this run ends, so the chain needs no schedule; the
+# flow-control watchdog relaunches it if it ever breaks. FLOW_HEARTBEAT=on-demand
+# stops the chain (the five-minute cron of flow-control stays).
+'on':
+  workflow_dispatch: {}
+permissions:
+  actions: write
+concurrency:
+  group: flow-heartbeat
+  cancel-in-progress: false
+jobs:
+  beat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+    - name: dispatch the successor
+      if: vars.FLOW_HEARTBEAT != 'on-demand'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh workflow run flow-heartbeat.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME"
+    # A public repository read anonymously: the job token needs no contents scope.
+    - name: fetch the controller
+      run: |
+        git init -q flow-src
+        git -C flow-src fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+        git -C flow-src checkout -q FETCH_HEAD
+    - name: token for kodflow
+      id: token-kodflow
+      uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+      with:
+        client-id: ${{ vars.CI_APP_CLIENT_ID }}
+        private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+        owner: kodflow
+        permission-contents: read
+        permission-pull-requests: read
+        permission-statuses: read
+    - name: token for kodmain
+      id: token-kodmain
+      uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+      with:
+        client-id: ${{ vars.CI_APP_CLIENT_ID }}
+        private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+        owner: kodmain
+        permission-contents: read
+        permission-pull-requests: read
+        permission-statuses: read
+    - name: token for kitsunium
+      id: token-kitsunium
+      uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+      with:
+        client-id: ${{ vars.CI_APP_CLIENT_ID }}
+        private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+        owner: kitsunium
+        permission-contents: read
+        permission-pull-requests: read
+        permission-statuses: read
+    - name: token for supervizio
+      id: token-supervizio
+      uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+      with:
+        client-id: ${{ vars.CI_APP_CLIENT_ID }}
+        private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+        owner: supervizio
+        permission-contents: read
+        permission-pull-requests: read
+        permission-statuses: read
+    - name: watch the fleet
+      env:
+        FLEET_TOKEN_KODFLOW: ${{ steps.token-kodflow.outputs.token }}
+        FLEET_TOKEN_KODMAIN: ${{ steps.token-kodmain.outputs.token }}
+        FLEET_TOKEN_KITSUNIUM: ${{ steps.token-kitsunium.outputs.token }}
+        FLEET_TOKEN_SUPERVIZIO: ${{ steps.token-supervizio.outputs.token }}
+        GH_TOKEN: ${{ github.token }}
+      run: python3 flow-src/flow/flow_heartbeat.py run --repository "$GITHUB_REPOSITORY" --registry flow-src/flow/projects.json --deadline 3000
+    - name: make sure a successor is queued
+      if: always() && vars.FLOW_HEARTBEAT != 'on-demand'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: python3 flow-src/flow/flow_heartbeat.py watchdog --repository "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" --exclude-run "$GITHUB_RUN_ID"
+    # Issues: write is not known to be granted to the installation: when it is
+    # not, the token step fails here, the run stays red, and nothing else changes.
+    - name: token for the failure issue
+      id: token-issue
+      if: failure()
+      continue-on-error: true
+      uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+      with:
+        client-id: ${{ vars.CI_APP_CLIENT_ID }}
+        private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+        owner: kodflow
+        repositories: post-commit
+        permission-issues: write
+    - name: open or update the failure issue
+      if: failure() && steps.token-issue.outputs.token != ''
+      env:
+        GH_TOKEN: ${{ steps.token-issue.outputs.token }}
+      run: |
+        body="flow-heartbeat failed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        number=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search 'in:title "flow-heartbeat failure"' --json number --jq '.[0].number // empty')
+        if [ -n "$number" ]; then
+          gh issue comment "$number" --repo "$GITHUB_REPOSITORY" --body "$body"
+        else
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "flow-heartbeat failure" --body "$body"
+        fi

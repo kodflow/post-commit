@@ -12,17 +12,41 @@ name: flow-control
         description: Publish admission results and merge authorized PRs
         type: boolean
         default: false
+      source:
+        description: Who asked for the run (heartbeat), empty for a person
+        type: string
+        default: ''
 permissions:
   contents: read
+  actions: write
+# Writing runs (cron, heartbeat, dispatch with apply) queue in one group; a
+# dry run gets a group of its own, so it never evicts a pending apply run.
 concurrency:
-  group: flow-control
+  group: ${{ (github.event_name == 'schedule' || inputs.apply) && 'flow-control-apply' || format('flow-control-dry-{0}', github.run_id) }}
   cancel-in-progress: false
 jobs:
   control:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+    # FLOW_PAUSE=true is read here, before any token exists: a paused run
+    # never mints a write token.
+    - name: mode
+      id: mode
+      env:
+        FLOW_PAUSE: ${{ vars.FLOW_PAUSE }}
+        FLOW_REQUESTED: ${{ github.event_name == 'schedule' || inputs.apply }}
+        FLOW_SOURCE: ${{ inputs.source }}
+      run: |
+        apply=false
+        if [ "$FLOW_REQUESTED" = true ] && [ "$FLOW_PAUSE" != true ]; then apply=true; fi
+        echo "apply=$apply" >> "$GITHUB_OUTPUT"
+        echo "mode: apply=$apply, source=${FLOW_SOURCE:-$GITHUB_EVENT_NAME}, FLOW_PAUSE=${FLOW_PAUSE:-unset}" >> "$GITHUB_STEP_SUMMARY"
+    # Rollback lever: FLOW_CONTROLLER_REF may name a flow-good-* tag, nothing else.
     - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+      with:
+        ref: ${{ startsWith(vars.FLOW_CONTROLLER_REF, 'refs/tags/flow-good-') && vars.FLOW_CONTROLLER_REF || github.sha }}
+        persist-credentials: false
     - name: token for kodflow
       id: token-kodflow
       uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
@@ -30,9 +54,9 @@ jobs:
         client-id: ${{ vars.CI_APP_CLIENT_ID }}
         private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
         owner: kodflow
-        permission-contents: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
-        permission-pull-requests: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
-        permission-statuses: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
+        permission-contents: ${{ steps.mode.outputs.apply == 'true' && 'write' || 'read' }}
+        permission-pull-requests: ${{ steps.mode.outputs.apply == 'true' && 'write' || 'read' }}
+        permission-statuses: ${{ steps.mode.outputs.apply == 'true' && 'write' || 'read' }}
         permission-actions: read
         permission-administration: read
     - name: token for kodmain
@@ -42,9 +66,9 @@ jobs:
         client-id: ${{ vars.CI_APP_CLIENT_ID }}
         private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
         owner: kodmain
-        permission-contents: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
-        permission-pull-requests: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
-        permission-statuses: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
+        permission-contents: ${{ steps.mode.outputs.apply == 'true' && 'write' || 'read' }}
+        permission-pull-requests: ${{ steps.mode.outputs.apply == 'true' && 'write' || 'read' }}
+        permission-statuses: ${{ steps.mode.outputs.apply == 'true' && 'write' || 'read' }}
         permission-actions: read
         permission-administration: read
     - name: token for kitsunium
@@ -54,9 +78,9 @@ jobs:
         client-id: ${{ vars.CI_APP_CLIENT_ID }}
         private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
         owner: kitsunium
-        permission-contents: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
-        permission-pull-requests: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
-        permission-statuses: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
+        permission-contents: ${{ steps.mode.outputs.apply == 'true' && 'write' || 'read' }}
+        permission-pull-requests: ${{ steps.mode.outputs.apply == 'true' && 'write' || 'read' }}
+        permission-statuses: ${{ steps.mode.outputs.apply == 'true' && 'write' || 'read' }}
         permission-actions: read
         permission-administration: read
     - name: token for supervizio
@@ -66,9 +90,9 @@ jobs:
         client-id: ${{ vars.CI_APP_CLIENT_ID }}
         private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
         owner: supervizio
-        permission-contents: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
-        permission-pull-requests: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
-        permission-statuses: ${{ (github.event_name == 'schedule' || inputs.apply) && 'write' || 'read' }}
+        permission-contents: ${{ steps.mode.outputs.apply == 'true' && 'write' || 'read' }}
+        permission-pull-requests: ${{ steps.mode.outputs.apply == 'true' && 'write' || 'read' }}
+        permission-statuses: ${{ steps.mode.outputs.apply == 'true' && 'write' || 'read' }}
         permission-actions: read
         permission-administration: read
     - name: Reconcile admissions serially
@@ -77,7 +101,7 @@ jobs:
         FLEET_TOKEN_KODMAIN: ${{ steps.token-kodmain.outputs.token }}
         FLEET_TOKEN_KITSUNIUM: ${{ steps.token-kitsunium.outputs.token }}
         FLEET_TOKEN_SUPERVIZIO: ${{ steps.token-supervizio.outputs.token }}
-        FLOW_APPLY: ${{ github.event_name == 'schedule' || inputs.apply }}
+        FLOW_APPLY: ${{ steps.mode.outputs.apply }}
         FLOW_TARGETS: ${{ inputs.targets }}
       run: 'flow_args=()
 
@@ -88,3 +112,12 @@ jobs:
         python3 flow/flow_fleet.py "${flow_args[@]}" -- "${flow_targets[@]}"
 
         '
+    # Watchdog: every run relaunches flow-heartbeat when none is queued or
+    # running. It never fails the admissions it follows.
+    - name: heartbeat watchdog
+      if: always()
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+        FLOW_HEARTBEAT: ${{ vars.FLOW_HEARTBEAT }}
+      run: python3 flow/flow_heartbeat.py watchdog --repository "$GITHUB_REPOSITORY" --ref main

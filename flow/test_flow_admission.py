@@ -438,6 +438,7 @@ class FleetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, \
                 patch("flow_fleet.Controller", Recorder), patch("flow_fleet.GitHub") as github, \
                 patch("flow_fleet.time.monotonic", return_value=1000.0), \
+                patch("flow_fleet.rate_remaining", return_value=None), \
                 patch.dict("os.environ", {"GH_TOKEN": "t"}), patch("builtins.print"):
             github.return_value.request.return_value = {}
             flow_fleet.main(["--registry", self.registry(directory, ["o/a", "o/b", "o/c"]), "--cursor", "4"])
@@ -455,6 +456,7 @@ class FleetTests(unittest.TestCase):
         printed = []
         with tempfile.TemporaryDirectory() as directory, \
                 patch("flow_fleet.Controller", Aborts), patch("flow_fleet.GitHub") as github, \
+                patch("flow_fleet.rate_remaining", return_value=None), \
                 patch.dict("os.environ", {"GH_TOKEN": "t"}), \
                 patch("builtins.print", side_effect=lambda line: printed.append(json.loads(line))):
             github.return_value.request.return_value = {}
