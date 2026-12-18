@@ -1,6 +1,8 @@
+import json
 import unittest
+from pathlib import Path
 
-from flow_reviews import evidence
+from flow_reviews import coderabbit_files, evidence
 
 
 class ReviewAdapterTests(unittest.TestCase):
@@ -126,6 +128,54 @@ class ReviewAdapterTests(unittest.TestCase):
         comment = {"user": {"login": "qodo-code-review[bot]"}, "updated_at": "2026-10-21T11:00:00Z",
                    "body": "Current review has findings\n`src/a.py`\n<summary>Previous reviews</summary>\nNo findings detected\nReview updated until commit " + "a" * 40}
         self.assertFalse(evidence("qodo", **(self.args() | {"comments": [comment]})).completed)
+
+
+class CleanReviewTests(unittest.TestCase):
+    """Promotion #53 of this repository: a clean CodeRabbit re-review left no
+    review of its own, then an empty approval and an empty comment followed.
+    testdata/coderabbit_pr53.json keeps the real payloads, trimmed."""
+
+    PR53 = json.loads((Path(__file__).parent / "testdata/coderabbit_pr53.json").read_text())
+    EXPECTED = [".pr_agent.toml", "README.md", "flow/README.md", "flow/flow_controller.py", "flow/flow_migrate.py",
+                "flow/flow_rollout.py", "flow/test_flow_admission.py", "flow/test_flow_migrate.py"]
+
+    def evidence(self, reviews=None, comments=None):
+        data = self.PR53
+        return evidence("coderabbit", head=data["head"], base="b" * 40, anchor_time=data["anchor"],
+                        expected_paths=self.EXPECTED, reviews=data["reviews"] if reviews is None else reviews,
+                        comments=data["comments"] if comments is None else comments, statuses=[], unresolved=[],
+                        paths_since=lambda old, new: ["flow/flow_controller.py", "flow/test_flow_admission.py"])
+
+    def test_summary_file_list_is_read_in_its_strong_layout(self):
+        self.assertEqual(coderabbit_files(self.PR53["comments"][0]["body"]), (set(self.EXPECTED), set()))
+
+    def test_empty_comment_after_the_approval_does_not_replace_it(self):
+        result = self.evidence()
+        self.assertEqual((result.completed, result.complete_coverage, result.blocking_findings, result.error),
+                         (True, True, 0, ""))
+
+    def test_empty_comment_without_approval_stays_unknown(self):
+        reviews = [r for r in self.PR53["reviews"] if r["state"] != "APPROVED"]
+        self.assertEqual(self.evidence(reviews=reviews).error, "unknown-review-format")
+
+    def test_later_changes_requested_still_wins(self):
+        later = dict(self.PR53["reviews"][-1], state="CHANGES_REQUESTED", submitted_at="2026-12-18T17:30:00Z")
+        self.assertEqual(self.evidence(reviews=self.PR53["reviews"] + [later]).error, "changes-requested")
+
+    def test_summary_bound_to_another_head_covers_nothing(self):
+        comments = [dict(c, body=c["body"].replace(self.PR53["head"], "d" * 40)) for c in self.PR53["comments"]]
+        self.assertEqual(self.evidence(comments=comments).error, "unknown-review-format")
+
+    def test_summary_with_an_actionable_finding_never_counts(self):
+        for finding in ("**2 actionable comments**", "**Actionable comments posted: 1**"):
+            comments = [dict(c, body=c["body"] + "\n" + finding) if i == 0 else c
+                        for i, c in enumerate(self.PR53["comments"])]
+            self.assertEqual(self.evidence(comments=comments).error, "unknown-review-format", finding)
+
+    def test_summary_older_than_the_anchor_covers_nothing(self):
+        comments = [dict(c, updated_at="2026-12-18T17:00:00Z") if i == 0 else c
+                    for i, c in enumerate(self.PR53["comments"])]
+        self.assertEqual(self.evidence(comments=comments).error, "unknown-review-format")
 
 
 if __name__ == "__main__":
