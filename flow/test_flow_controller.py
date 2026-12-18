@@ -129,38 +129,13 @@ class ControllerTests(unittest.TestCase):
                 raise AssertionError("unexpected write")
         Controller(NoWrites(), "a/b").request_reviews(self.pr(), [], ("coderabbit", "qodo"))
 
-    def test_only_one_merge_per_snapshot_then_fleet_state_is_refetched(self):
-        policy = example_policy() | {"managed_files": {}, "qualification_workflow": ".github/workflows/ci.yml"}
-        first, second = self.pr(1), self.pr(2)
-        class Merges:
-            def __init__(self):
-                self.merged = []
-            def pages(self, endpoint, **kwargs):
-                return [first, second]
-            def request(self, method, endpoint, payload=None):
-                if method == "PUT":
-                    self.merged.append(endpoint)
-                    return {"merged": True}
-                return first if endpoint.endswith("/1") else second
-        api = Merges()
-        controller = Controller(api, "a/b", apply=True)
-        with patch("flow_controller.contents", return_value=(json.dumps(policy).encode(), "blob")), \
-                patch.object(controller, "writer_locked", return_value=True), \
-                patch.object(controller, "evaluate", return_value=("flow-admission", Verdict(True, "within-budget"), ("m", "d"))) as evaluate, \
-                patch.object(controller, "status"), patch.object(controller, "fresh", return_value=True), \
-                patch("flow_controller.authorized_label", return_value=True):
-            result = controller.run()
-        self.assertEqual(len(api.merged), 1)
-        self.assertEqual(evaluate.call_count, 1)
-        self.assertTrue(result[0]["merged"])
-
     def test_promotion_merge_keeps_develop_feature_merge_does_not_touch_it(self):
         policy = example_policy() | {"managed_files": {}, "qualification_workflow": ".github/workflows/ci.yml"}
         promotion = self.pr(1, base="main") | {"head": {"sha": "h", "ref": "develop", "repo": {"full_name": "a/b"}}}
         for pr, kept in ((promotion, True), (self.pr(2), False)):
             class Merges:
-                def pages(self, endpoint, **kwargs):
-                    return [pr]
+                def pages(self, endpoint, field=None, **kwargs):
+                    return [pr] if endpoint.endswith("/pulls") else []
                 def request(self, method, endpoint, payload=None):
                     return {"merged": True} if method == "PUT" else pr
             controller = Controller(Merges(), "a/b", apply=True)

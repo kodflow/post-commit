@@ -22,9 +22,43 @@ GitHub schedules can be delayed; this is not a five-minute SLA.
 
 Only the kodflow-ci App can merge through flow-writer. Its bypass applies only
 to that update restriction, never the separate CI/PR rules. The controller
-rechecks live SHA values, merge intent and freeze before merging, pins the
-requested head SHA in the API, and stops before admitting a second PR from the
-same snapshot.
+rechecks live SHA values, merge intent, freeze and every exception label the
+evaluation relied on (`flow:policy` for an administrator, `flow:correction`)
+before merging, and pins the requested head SHA in the API.
+
+### One run, several merges
+
+A run takes one snapshot of the open pull requests: promotions first, then
+features, rotated by a cursor (the run number) so that a cut-off never starves
+the same tail. Every evaluation fetches main and develop again into one bare
+repository per repository and run (incremental fetches, no gc), so a feature
+is always simulated against develop's current tip. After a merge only the
+open list is read again, because it decides the freeze. A run merges at most
+10 pull requests per repository; the fleet shares a 20-minute wall-clock
+budget (below the job's 30-minute timeout), split across repositories, each
+repository receiving what the earlier ones left. Results already acquired are
+printed even when a repository aborts later.
+
+- **develop**: GitHub's `mergeable` is ignored (it is computed lazily against
+  the base the PR last saw); the merge-tree against develop's tip decides. An
+  old base is not `base-changed`. A conflict is the verdict `merge-conflict`.
+- **main**: a promotion keeps `mergeable` and `base-changed`. After it merges,
+  develop is restored if the merge deleted it (`develop_restored`; if not, the
+  repository stops), then main's policy, gate identity and writer lock are read
+  again before any feature.
+- **Required checks**: before asking to merge into develop, the controller
+  reads develop's rules and the head's check runs (contexts pinned to an App
+  match that App's check runs only) and holds the PR with
+  `required-checks-pending` or `required-checks-failed`. A 403 there, for
+  example an installation that does not grant Checks: read, is
+  `required-checks-unreadable`: nothing merges, nothing breaks.
+
+| Verdict | Meaning | Run |
+|---|---|---|
+| `error:<type>` | Git, API or OS error while evaluating this PR | goes on |
+| `merge-refused-405/409/422` | GitHub refused the merge | goes on |
+| `merge-outcome-unknown` | the merge request failed in transport and the PR is still unmerged when read again | repository stops |
+| `budget-exhausted`, `merge-cap-reached` | the rest waits for the next run (`not_evaluated` lists it) | repository stops |
 
 A ready develop → main promotion freezes feature admission. A writer may label
 a repair `flow:correction`. Corrections can use the reserve between soft and hard
