@@ -234,19 +234,22 @@ def required_state(rules, jobs, statuses, own=("flow-admission",)):
 
     The kodflow-ci App does not hold Checks: read, so check runs are read the
     two ways its token can: a context pinned to GitHub Actions (integration
-    15368) through the Actions jobs of the head's runs, matched by job name
-    as validation_receipt does; an unpinned context through the commit
-    statuses, then the jobs. A context pinned to another App cannot be read
-    that way: "required-checks-unreadable", and nothing is merged. The latest
+    15368) through the Actions jobs of the head's pull_request runs, matched
+    by job name (two workflows reporting it: unreadable); an unpinned context
+    through the commit statuses, then the jobs. A context pinned to another
+    App cannot be read that way: "required-checks-unreadable", and nothing is merged. The latest
     report decides. The controller's own context is excluded: it is posted
     just before the merge. "" means every required check passed.
     """
     pending = failed = unreadable = False
     def from_jobs(context):
-        nonlocal pending, failed
+        nonlocal pending, failed, unreadable
         matching = [job for job in jobs if job.get("name") == context]
         if not matching:
             return False
+        if len({job.get("path") for job in matching}) > 1:
+            unreadable = True
+            return True
         latest = max(matching, key=lambda job: job.get("id", 0))
         if latest.get("status") != "completed":
             pending = True
@@ -301,6 +304,8 @@ class Controller:
         # checks them again right before the merge.
         self.authorizations = {}
         self.workdir = None
+        # Merge commits this run made, per base: a later fetch must contain them.
+        self.landed = {}
 
     def status(self, sha, context, state, reason):
         if not self.apply:
@@ -456,6 +461,9 @@ class Controller:
                 return context, Verdict(False, "base-changed"), None
             if git.commit("candidate") != head:
                 return context, Verdict(False, "candidate-changed"), None
+            fetched = {"main": main, "develop": develop}
+            if any(not git.is_ancestor(sha, fetched[base]) for base, sha in self.landed.items()):
+                return context, Verdict(False, "merge-not-visible"), None
             providers = {name: item["exclude"] for name, item in policy["reviewers"].items()}
             caps = limits(policy)
             if pr["base"]["ref"] == "develop":
@@ -503,65 +511,165 @@ class Controller:
                     reviews=receipts, checks=checks, required_checks=tuple(policy["promotion_checks"]))
             return context, verdict, (main, develop)
 
-    def run(self):
+    def main_policy(self):
         raw, _ = contents(self.api, self.repo, ".github/flow-policy.json", "main")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "policy.json"
             path.write_bytes(raw)
             policy = load_policy(path)
         self.bot_login = policy.get("gate_bot_login", "kodflow-ci[bot]")
+        return policy
+
+    def queue(self, open_prs):
+        """Promotions first, by number; then features, rotated by the cursor so
+        that a budget cut-off never starves the same tail run after run."""
+        promotions = sorted((p for p in open_prs if p["base"]["ref"] == "main"), key=lambda p: p["number"])
+        features = sorted((p for p in open_prs if p["base"]["ref"] == "develop"), key=lambda p: p["number"])
+        if features:
+            offset = self.cursor % len(features)
+            features = features[offset:] + features[:offset]
+        return promotions + features
+
+    def required_checks(self, pr, policy):
+        """develop's required checks on the head. The qualification workflow
+        never counts: off a promotion its jobs are skipped, which reads as passing."""
+        sha = pr["head"]["sha"]
+        try:
+            rules = self.api.pages(f"repos/{self.repo}/rules/branches/develop")
+            statuses = self.api.pages(f"repos/{self.repo}/commits/{sha}/statuses")
+            jobs = []
+            for run in self.api.pages(f"repos/{self.repo}/actions/runs", "workflow_runs",
+                                      {"head_sha": sha, "event": "pull_request"}):
+                path = run.get("path", "").split("@")[0]
+                if path == policy["qualification_workflow"]:
+                    continue
+                jobs.extend(dict(job, path=path) for job in
+                            self.api.pages(f"repos/{self.repo}/actions/runs/{run['id']}/jobs", "jobs"))
+        except APIError as error:
+            if error.status == 403:
+                return "required-checks-unreadable"
+            raise
+        return required_state(rules, jobs, statuses)
+
+    def merge(self, pr, result):
+        """PUT the merge; False stops the repository. A refusal GitHub states is
+        a verdict; after a transport failure the PR is read again, and only an
+        unknown outcome stops."""
+        try:
+            response = self.api.request("PUT", f"repos/{self.repo}/pulls/{pr['number']}/merge", {
+                "sha": pr["head"]["sha"], "merge_method": "merge"})
+            result["merged"] = response.get("merged") is True
+            if result["merged"] and response.get("sha"):
+                self.landed[pr["base"]["ref"]] = response["sha"]
+            return True
+        except APIError as error:
+            if error.status in (403, 404, 405, 409, 422):
+                result.update(allowed=False, reason=f"merge-refused-{error.status}")
+                return True
+        except OSError:
+            pass
+        try:
+            current = self.api.request("GET", f"repos/{self.repo}/pulls/{pr['number']}")
+        except (APIError, OSError):
+            current = {}
+        if current.get("merged") is True:
+            result["merged"] = True
+            if current.get("merge_commit_sha"):
+                self.landed[pr["base"]["ref"]] = current["merge_commit_sha"]
+            return True
+        result.update(allowed=False, reason="merge-outcome-unknown")
+        return False
+
+    def admit(self, item, open_prs, policy, result):
+        """Evaluate one PR, merge it when allowed; result is filled in place."""
+        pr = self.api.request("GET", f"repos/{self.repo}/pulls/{item['number']}")
+        if pr["base"]["ref"] == "main" and (pr["head"]["ref"] != "develop" or (pr["head"].get("repo") or {}).get("full_name") != self.repo):
+            if self.apply:
+                self.api.request("PATCH", f"repos/{self.repo}/pulls/{pr['number']}", {"base": "develop"})
+            result["reason"] = "retargeted-to-develop" if self.apply else "would-retarget-to-develop"
+            return True
+        context, verdict, refs = self.evaluate(pr, open_prs, policy)
+        requested = self.apply and verdict.allowed and refs and authorized_label(self.api, self.repo, pr, "flow:merge")
+        # Read before the status (one pending status while post-commit runs),
+        # and in a dry run too.
+        if (requested or (not self.apply and verdict.allowed and refs)) and pr["base"]["ref"] == "develop":
+            waiting = self.required_checks(pr, policy)
+            if waiting:
+                verdict, requested = Verdict(False, waiting), False
+        result.update(asdict(verdict))
+        self.status(pr["head"]["sha"], context, "success" if verdict.allowed else "pending", verdict.reason)
+        if not requested:
+            return True
+        # Whatever stops short of a merge withdraws the success status.
+        try:
+            return self.land(pr, refs, policy, result)
+        except (GitError, APIError, OSError) as error:
+            result.update(allowed=False, reason="error:" + type(error).__name__)
+            raise
+        finally:
+            if not result["merged"]:
+                result["allowed"] = False
+                self.status(pr["head"]["sha"], context, "pending", result["reason"])
+
+    def land(self, pr, refs, policy, result):
+        if not self.writer_locked(policy):
+            result.update(allowed=False, reason="exclusive-writer-rules-missing")
+            return False
+        if not self.fresh(pr, *refs):
+            result.update(allowed=False, reason="base-or-head-changed")
+            return True
+        go_on = self.merge(pr, result)
+        if result["merged"] and pr["base"]["ref"] == "main":
+            result["develop_restored"] = self.keep_develop(pr["head"]["sha"])
+            go_on = go_on and result["develop_restored"]
+        return go_on
+
+    def run(self):
+        self.results, self.landed = [], {}
+        policy = self.main_policy()
         if self.apply and not self.writer_locked(policy):
-            return [{"allowed": False, "reason": "exclusive-writer-rules-missing", "merged": False}]
+            self.results.append({"allowed": False, "reason": "exclusive-writer-rules-missing", "merged": False})
+            return self.results
+        # One snapshot to iterate; after a merge only the open list (the
+        # freeze) is read again: each evaluation fetches main and develop.
         open_prs = self.api.pages(f"repos/{self.repo}/pulls", parameters={"state": "open"})
-        results = []
-        # After a merge, stop this invocation. The next queued event refetches
-        # everything. A second admission never uses the first one's old base.
-        for item in sorted(open_prs, key=lambda p: (p["base"]["ref"] != "main", p["number"])):
-            if item["base"]["ref"] not in {"main", "develop"}:
-                continue
-            pr = self.api.request("GET", f"repos/{self.repo}/pulls/{item['number']}")
-            if pr["base"]["ref"] == "main" and (pr["head"]["ref"] != "develop" or (pr["head"].get("repo") or {}).get("full_name") != self.repo):
-                if self.apply:
-                    self.api.request("PATCH", f"repos/{self.repo}/pulls/{pr['number']}", {"base": "develop"})
-                results.append({"pr": pr["number"], "allowed": False,
-                                "reason": "retargeted-to-develop" if self.apply else "would-retarget-to-develop", "merged": False})
-                continue
-            context, verdict, refs = self.evaluate(pr, open_prs, policy)
-            self.status(pr["head"]["sha"], context, "success" if verdict.allowed else "pending", verdict.reason)
-            result = {"pr": pr["number"], **asdict(verdict), "merged": False}
-            if (self.apply and verdict.allowed and refs and authorized_label(self.api, self.repo, pr, "flow:merge")):
-                if not self.writer_locked(policy):
-                    self.status(pr["head"]["sha"], context, "pending", "exclusive-writer-rules-missing")
-                    result["allowed"] = False
-                    result["reason"] = "exclusive-writer-rules-missing"
-                elif not self.fresh(pr, *refs):
-                    self.status(pr["head"]["sha"], context, "pending", "base-or-head-changed")
-                    result["allowed"] = False
-                    result["reason"] = "base-or-head-changed"
-                else:
+        queue = self.queue(open_prs)
+        merges = 0
+        with tempfile.TemporaryDirectory(prefix="flow-candidate-", ignore_cleanup_errors=True) as directory:
+            self.workdir = directory
+            try:
+                for position, item in enumerate(queue):
+                    remaining = self.remaining()
+                    stop = ("budget-exhausted" if remaining is not None and remaining <= 0
+                            else "merge-cap-reached" if merges >= MAX_MERGES else "")
+                    if stop:
+                        self.results.append({"allowed": False, "reason": stop, "merged": False,
+                                             "not_evaluated": [p["number"] for p in queue[position:]]})
+                        break
+                    result = {"pr": item["number"], "allowed": False, "reason": "", "merged": False}
+                    self.results.append(result)
                     try:
-                        response = self.api.request("PUT", f"repos/{self.repo}/pulls/{pr['number']}/merge", {
-                            "sha": pr["head"]["sha"], "merge_method": "merge"})
-                    except APIError as error:
-                        # A develop PR GitHub refuses to merge (a required
-                        # check failed, a conflict, a stale head) is its own
-                        # verdict: the next PR is still evaluated. Any other
-                        # error, and a refused promotion, still stop the run.
-                        if pr["base"]["ref"] != "develop" or error.status not in (405, 409, 422):
-                            raise
-                        reason = f"merge-refused-{error.status}"
-                        self.status(pr["head"]["sha"], context, "pending", reason)
-                        result["allowed"] = False
-                        result["reason"] = reason
-                        results.append(result)
-                        continue
-                    result["merged"] = response.get("merged") is True
-                    if result["merged"] and pr["base"]["ref"] == "main":
-                        result["develop_restored"] = self.keep_develop(pr["head"]["sha"])
-                    results.append(result)
-                    break
-            results.append(result)
-        return results
+                        go_on = self.admit(item, open_prs, policy, result)
+                    except (GitError, APIError, OSError) as error:
+                        result.update(allowed=False, reason="error:" + type(error).__name__)
+                        # After a merge the branch state is unknown: stop.
+                        go_on = not result["merged"]
+                    if not go_on:
+                        break
+                    if result["merged"]:
+                        merges += 1
+                        if item["base"]["ref"] == "main":
+                            # main moved: its policy, gate identity and writer
+                            # lock are read and checked again before features.
+                            policy = self.main_policy()
+                            if self.apply and not self.writer_locked(policy):
+                                self.results.append({"allowed": False, "reason": "exclusive-writer-rules-missing",
+                                                     "merged": False})
+                                break
+                        open_prs = self.api.pages(f"repos/{self.repo}/pulls", parameters={"state": "open"})
+            finally:
+                self.workdir = None
+        return self.results
 
 
 def main(argv=None):
@@ -569,12 +677,13 @@ def main(argv=None):
     parser.add_argument("--repository", required=True)
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
+    controller = None
     try:
-        print(json.dumps(Controller(GitHub(), args.repository, apply=args.apply,
-                                    token=os.environ.get("GH_TOKEN")).run(), indent=2))
+        controller = Controller(GitHub(), args.repository, apply=args.apply, token=os.environ.get("GH_TOKEN"))
+        print(json.dumps(controller.run(), indent=2))
         return 0
     except (ValueError, KeyError, TypeError, APIError, GitError, OSError) as error:
-        print(json.dumps({"error": str(error)}))
+        print(json.dumps({"error": str(error), "results": controller.results if controller else []}))
         return 1
 
 

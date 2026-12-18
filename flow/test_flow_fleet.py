@@ -1,0 +1,82 @@
+"""The fleet run: one wall-clock budget shared by the repositories, rotating start."""
+
+import json
+import re
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import flow_fleet
+from flow_git import GitError
+
+
+class FleetTests(unittest.TestCase):
+    def registry(self, directory, names):
+        path = Path(directory) / "projects.json"
+        path.write_text(json.dumps({"projects": {name: {} for name in names}}))
+        return str(path)
+
+    def test_budget_is_below_the_workflow_timeout(self):
+        workflow = (Path(__file__).parent.parent / ".github/workflows/flow-control.yml").read_text()
+        timeout = int(re.search(r"timeout-minutes: (\d+)", workflow)[1])
+        self.assertLess(flow_fleet.FLEET_BUDGET_SECONDS, timeout * 60)
+        self.assertLessEqual(flow_fleet.FLEET_BUDGET_SECONDS, 20 * 60)
+
+    def test_budget_is_shared_and_start_rotates(self):
+        seen = []
+        class Recorder:
+            def __init__(self, api, repo, *, apply, token, deadline, cursor):
+                seen.append((repo, deadline, cursor))
+                self.results = []
+            def run(self):
+                return []
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("flow_fleet.Controller", Recorder), patch("flow_fleet.GitHub") as github, \
+                patch("flow_fleet.time.monotonic", return_value=1000.0), \
+                patch.dict("os.environ", {"GH_TOKEN": "t"}), patch("builtins.print"):
+            github.return_value.request.return_value = {}
+            flow_fleet.main(["--registry", self.registry(directory, ["o/a", "o/b", "o/c"]), "--cursor", "4"])
+        self.assertEqual([repo for repo, _, _ in seen], ["o/b", "o/c", "o/a"])
+        self.assertEqual(seen[0][1], 1000.0 + flow_fleet.FLEET_BUDGET_SECONDS / 3)
+        self.assertTrue(all(cursor == 4 for _, _, cursor in seen))
+
+    def test_partial_results_are_printed_when_a_repository_aborts(self):
+        class Aborts:
+            def __init__(self, *args, **kwargs):
+                self.results = [{"pr": 1, "merged": True}]
+            def run(self):
+                raise GitError("later failure")
+        printed = []
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("flow_fleet.Controller", Aborts), patch("flow_fleet.GitHub") as github, \
+                patch.dict("os.environ", {"GH_TOKEN": "t"}), \
+                patch("builtins.print", side_effect=lambda line: printed.append(json.loads(line))):
+            github.return_value.request.return_value = {}
+            status = flow_fleet.main(["--registry", self.registry(directory, ["o/a"])])
+        self.assertEqual(status, 1)
+        self.assertIn({"repository": "o/a", "results": [{"pr": 1, "merged": True}], "error": "later failure"}, printed)
+
+    def test_policy_gone_after_a_merge_is_an_error_with_the_merges(self):
+        # main_policy() is read again after a promotion: its 404 then is not
+        # an absent migration, and the merge already made must be reported.
+        from flow_api import APIError
+        class Aborts:
+            def __init__(self, *args, **kwargs):
+                self.results = [{"pr": 1, "merged": True}]
+            def run(self):
+                raise APIError("repos/o/a/contents/.github/flow-policy.json?ref=main", 404)
+        printed = []
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("flow_fleet.Controller", Aborts), patch("flow_fleet.GitHub") as github, \
+                patch.dict("os.environ", {"GH_TOKEN": "t"}), \
+                patch("builtins.print", side_effect=lambda line: printed.append(json.loads(line))):
+            github.return_value.request.return_value = {}
+            status = flow_fleet.main(["--registry", self.registry(directory, ["o/a"])])
+        self.assertEqual(status, 1)
+        self.assertEqual(printed[0]["results"], [{"pr": 1, "merged": True}])
+        self.assertNotIn({"repository": "o/a", "state": "migration-not-installed"}, printed)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -22,9 +22,36 @@ GitHub schedules can be delayed; this is not a five-minute SLA.
 
 Only the kodflow-ci App can merge through flow-writer. Its bypass applies only
 to that update restriction, never the separate CI/PR rules. The controller
-rechecks live SHA values, merge intent and freeze before merging, pins the
-requested head SHA in the API, and stops before admitting a second PR from the
-same snapshot.
+rechecks live SHA values, merge intent, freeze and every exception label the
+evaluation relied on (`flow:policy` for an administrator, `flow:correction`)
+before merging, and pins the requested head SHA in the API.
+
+### One run, several merges
+
+A run snapshots the open pull requests: promotions first, then features
+rotated by the run number. Each evaluation fetches main and develop again into
+one bare repository per run, so a feature is simulated against develop's
+current tip, and a merge this run made must be in that fetch
+(`merge-not-visible` otherwise). At most 10 merges per repository; the fleet
+shares a 20-minute budget. A result is recorded before its PR is evaluated, so
+a merge is reported even when a later step fails.
+
+- **develop**: `mergeable` is ignored; the merge-tree against develop decides.
+  Required checks are read from statuses and from the Actions jobs of the
+  head's `pull_request` runs (the App has no Checks: read), the qualification
+  workflow excluded. A job name two workflows report, a context pinned to
+  another App, or a 403 is `required-checks-unreadable`: nothing is merged.
+- **main**: a promotion keeps `mergeable` and `base-changed`; afterwards
+  develop is restored if deleted, and main's policy is read again.
+
+| Verdict | Run |
+|---|---|
+| `error:<type>` on one PR, before any merge of it | goes on |
+| `merge-refused-<403/404/405/409/422>` | goes on |
+| `merge-outcome-unknown`, or an error after a merge | repository stops |
+| `budget-exhausted`, `merge-cap-reached` (`not_evaluated`) | repository stops |
+
+Whatever stops a PR short of its merge sets its status back to pending.
 
 A ready develop → main promotion freezes feature admission. A writer may label
 a repair `flow:correction`. Corrections can use the reserve between soft and hard
