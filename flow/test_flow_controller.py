@@ -85,19 +85,34 @@ class ControllerTests(unittest.TestCase):
         api = Requests()
         controller = Controller(api, "a/b", apply=True)
         pr = self.pr()
-        controller.request_reviews(pr, [])
+        both = ("qodo", "coderabbit")
+        controller.request_reviews(pr, [], both)
         self.assertEqual(len(api.comments), 2)
-        controller.request_reviews(pr, api.comments)
+        controller.request_reviews(pr, api.comments, both)
         self.assertEqual(len(api.comments), 2)
         pr["head"]["sha"] = "new-head"
-        controller.request_reviews(pr, api.comments)
+        controller.request_reviews(pr, api.comments, both)
         self.assertEqual(len(api.comments), 4)
+
+    def test_only_declared_reviewers_are_requested(self):
+        class Requests:
+            def __init__(self):
+                self.comments = []
+            def request(self, method, endpoint, payload=None):
+                self.comments.append({"user": {"login": "kodflow-ci[bot]"}, "body": payload["body"]})
+        api = Requests()
+        controller = Controller(api, "a/b", apply=True)
+        controller.request_reviews(self.pr(), [], ("coderabbit",))
+        self.assertEqual(len(api.comments), 1)
+        self.assertIn("@coderabbitai full review", api.comments[0]["body"])
+        self.assertNotIn("qodo", api.comments[0]["body"])
+        self.assertNotIn("/agentic_review", api.comments[0]["body"])
 
     def test_dry_run_never_posts_review_commands(self):
         class NoWrites:
             def request(self, *args, **kwargs):
                 raise AssertionError("unexpected write")
-        Controller(NoWrites(), "a/b").request_reviews(self.pr(), [])
+        Controller(NoWrites(), "a/b").request_reviews(self.pr(), [], ("coderabbit", "qodo"))
 
     def test_only_one_merge_per_snapshot_then_fleet_state_is_refetched(self):
         policy = example_policy() | {"managed_files": {}, "qualification_workflow": ".github/workflows/ci.yml"}

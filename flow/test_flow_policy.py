@@ -4,10 +4,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from flow_policy import load_policy, rulesets
+from flow_policy import limits, load_policy, rulesets
 
 
-def example_policy():
+def example_policy(reviewers=("qodo", "coderabbit")):
     return {
         "version": 1, "gate_app_id": 100, "merger_app_id": 200,
         "promotion_checks": ["ci-lint", "ci-unit", "ci-heavy"],
@@ -16,7 +16,7 @@ def example_policy():
             "soft": {"files": 80, "lines": 8000, "patch_bytes": 32000, "largest_patch_bytes": 8000},
             "hard": {"files": 100, "lines": 10000, "patch_bytes": 40000, "largest_patch_bytes": 10000},
             "exclude": [],
-        } for name in ("qodo", "coderabbit")},
+        } for name in reviewers},
     }
 
 
@@ -37,9 +37,27 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.parse(policy)
 
-    def test_missing_provider_cannot_silently_disable_review(self):
+    def test_emptied_reviewers_cannot_silently_disable_review(self):
         policy = example_policy()
-        del policy["reviewers"]["qodo"]
+        policy["reviewers"].clear()
+        with self.assertRaises(ValueError):
+            self.parse(policy)
+
+    def test_single_declared_reviewer_is_accepted(self):
+        policy = example_policy(("coderabbit",))
+        self.assertEqual(self.parse(policy), policy)
+        self.assertEqual(set(limits(policy)), {"coderabbit"})
+
+    def test_either_known_reviewer_alone_is_accepted(self):
+        for name in ("qodo", "coderabbit"):
+            self.assertEqual(set(self.parse(example_policy((name,)))["reviewers"]), {name})
+
+    def test_no_reviewer_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.parse(example_policy(()))
+
+    def test_unknown_reviewer_is_rejected(self):
+        policy = example_policy(("coderabbit", "unknown"))
         with self.assertRaises(ValueError):
             self.parse(policy)
 

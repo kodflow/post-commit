@@ -271,10 +271,12 @@ class Controller:
         item = self.status(pr["head"]["sha"], "flow-anchor", "success", description)
         return item["created_at"] if item else None
 
-    def request_reviews(self, pr, comments):
+    def request_reviews(self, pr, comments, reviewers):
         if not self.apply:
             return
         for provider, command in (("coderabbit", "@coderabbitai full review"), ("qodo", "/agentic_review")):
+            if provider not in reviewers:
+                continue
             marker = f"<!-- flow-review-request {provider} head={pr['head']['sha']} base={pr['base']['sha']} -->"
             if any((comment.get("user") or {}).get("login") == self.bot_login and marker in comment.get("body", "") for comment in comments):
                 continue
@@ -333,7 +335,7 @@ class Controller:
                 if not anchor:
                     return context, Verdict(False, "review-anchor-not-created-in-dry-run"), None
                 comments = self.api.pages(f"repos/{self.repo}/issues/{pr['number']}/comments")
-                self.request_reviews(pr, comments)
+                self.request_reviews(pr, comments, tuple(policy["reviewers"]))
                 reviews = self.api.pages(f"repos/{self.repo}/pulls/{pr['number']}/reviews")
                 threads = unresolved_threads(self.api, self.repo, pr["number"])
                 all_paths = [os.fsdecode(p) for p in git.git("diff", "--name-only", "-z", "--no-renames", merge_base, head).stdout.split(b"\0") if p]

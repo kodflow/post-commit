@@ -12,6 +12,8 @@ from flow_core import Limits, Volume
 
 
 METRICS = {"files", "lines", "patch_bytes", "largest_patch_bytes"}
+# Every reviewer the controller knows how to read and to ask. A policy declares
+# a nonempty subset: the projects that do not use one are not made to wait for it.
 REVIEWERS = {"qodo", "coderabbit"}
 
 
@@ -28,8 +30,9 @@ def load_policy(path):
 def validate_policy(policy):
     if type(policy.get("version")) is not int or policy.get("version") != 1:
         raise ValueError("policy version must be 1")
-    if set(policy.get("reviewers", {})) != REVIEWERS:
-        raise ValueError("qodo and coderabbit reviewer policies are required")
+    declared = set(policy.get("reviewers", {}))
+    if not declared or not declared <= REVIEWERS:
+        raise ValueError("reviewers must declare at least one of: " + ", ".join(sorted(REVIEWERS)))
     for name, reviewer in policy["reviewers"].items():
         if set(reviewer) != {"soft", "hard", "exclude"}:
             raise ValueError(f"{name}: expected soft, hard and exclude")
