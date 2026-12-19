@@ -289,6 +289,11 @@ def required_state(rules, jobs, statuses, own=("flow-admission",)):
     return "required-checks-pending" if pending else ""
 
 
+def description(text):
+    """GitHub caps a status description at 140 characters: cut, and say so."""
+    return text if len(text) <= 140 else text[:139] + "…"
+
+
 class Controller:
     def __init__(self, api, repo, *, apply=False, token=None, deadline=None, cursor=0, clock=time.monotonic):
         self.api, self.repo, self.apply = api, repository_name(repo), apply
@@ -310,15 +315,16 @@ class Controller:
     def status(self, sha, context, state, reason):
         if not self.apply:
             return None
+        reason = description(reason)
         if sha not in self.status_cache:
             self.status_cache[sha] = self.api.pages(f"repos/{self.repo}/commits/{sha}/statuses")
         for previous in self.status_cache[sha]:
             if previous["context"] == context and (previous.get("creator") or {}).get("login") == self.bot_login:
-                if previous["state"] == state and previous["description"] == reason[:140]:
+                if previous["state"] == state and previous["description"] == reason:
                     return previous
                 break
         result = self.api.request("POST", f"repos/{self.repo}/statuses/{sha}", {
-            "context": context, "state": state, "description": reason[:140],
+            "context": context, "state": state, "description": reason,
         })
         self.status_cache[sha].insert(0, result)
         return result
@@ -564,7 +570,9 @@ class Controller:
             return True
         except APIError as error:
             if error.status in (403, 404, 405, 409, 422):
-                result.update(allowed=False, reason=f"merge-refused-{error.status}")
+                # GitHub's own words, logged with the result: why it refused.
+                result.update(allowed=False, reason=f"merge-refused-{error.status}",
+                              github_message=error.message, github_body=error.body)
                 return True
         except OSError:
             pass
@@ -609,7 +617,8 @@ class Controller:
         finally:
             if not result["merged"]:
                 result["allowed"] = False
-                self.status(pr["head"]["sha"], context, "pending", result["reason"])
+                self.status(pr["head"]["sha"], context, "pending", description(result["reason"] + (
+                    ": " + result["github_message"] if result.get("github_message") else "")))
 
     def land(self, pr, refs, policy, result):
         if not self.writer_locked(policy):
