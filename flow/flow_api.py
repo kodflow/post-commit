@@ -7,9 +7,11 @@ from urllib.parse import urlencode
 
 
 class APIError(RuntimeError):
-    def __init__(self, endpoint, status=None):
+    def __init__(self, endpoint, status=None, *, body="", message=""):
         self.endpoint = endpoint
         self.status = status
+        # What GitHub answered, bounded: body for the log, message for a status.
+        self.body, self.message = body[:1000], message
         super().__init__(f"GitHub request failed: {endpoint.split('?')[0]} (HTTP {status or 'unknown'})")
 
 
@@ -25,7 +27,13 @@ class GitHub:
         result = subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         if result.returncode:
             match = re.search(rb"HTTP (\d{3})", result.stderr)
-            raise APIError(endpoint, int(match[1]) if match else None)
+            body = result.stdout.decode("utf-8", "replace")
+            try:
+                message = json.loads(body).get("message", "")
+            except (ValueError, AttributeError):
+                message = ""
+            raise APIError(endpoint, int(match[1]) if match else None, body=body,
+                           message=message if isinstance(message, str) else "")
         if raw:
             return result.stdout
         return json.loads(result.stdout) if result.stdout else None
