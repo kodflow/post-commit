@@ -172,7 +172,7 @@ class GuaranteeTests(unittest.TestCase):
 class FollowUpTests(unittest.TestCase):
     def test_label_differing_only_in_case_is_not_recreated(self):
         repo = FakeRepo()
-        repo.labels = ["Flow:Merge", "FLOW:CORRECTION", "flow:policy"]
+        repo.labels = ["Flow:Merge", "FLOW:CORRECTION", "flow:policy", "Flow:Volume"]
         result = guarantee(repo, "a/b", apply=True)
         self.assertFalse([d for d in result["drift"] if d.startswith("label-missing")])
         self.assertFalse([m for m in repo.mutations if m[1].endswith("/labels")])

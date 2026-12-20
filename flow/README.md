@@ -23,8 +23,8 @@ GitHub schedules can be delayed; this is not a five-minute SLA.
 Only the kodflow-ci App can merge through flow-writer. Its bypass applies only
 to that update restriction, never the separate CI/PR rules. The controller
 rechecks live SHA values, merge intent, freeze and every exception label the
-evaluation relied on (`flow:policy` for an administrator, `flow:correction`)
-before merging, and pins the requested head SHA in the API.
+evaluation relied on (`flow:policy` and `flow:volume` for an administrator,
+`flow:correction`) before merging, and pins the requested head SHA in the API.
 
 ### One run, several merges
 
@@ -60,6 +60,26 @@ equal/decreasing-volume changes remain possible after that boundary. An already
 oversized branch may recover without increasing any dimension, but cannot be
 promoted above a hard limit.
 
+### Volume exception for one pull request
+
+`flow:volume` lifts the volume ceilings of the pull request that carries it:
+soft, hard and the no-growth rule of an oversized develop, and the hard limit of
+a promotion. Its latest application must be by an administrator; applied by
+anyone else it has no effect. It is checked again right before the merge, so
+removing it stops the merge.
+
+It lifts nothing else. Managed files, conflicts, the promotion freeze, required
+checks, promotion CI, current review evidence and `flow:merge` still decide.
+During a freeze the pull request also needs `flow:correction`.
+
+It does not propagate. The promotion that carries such a change needs its own
+`flow:volume` when it exceeds a hard limit, and until develop is back below the
+hard limits, other pull requests that grow a measure are refused. An exception
+that was needed reads `volume-exception`, with the exceeded measures in the
+run's result. When the volume fits, the label is ignored and the verdict is the
+ordinary one. Like `flow:policy`, the label covers the pull request, not one
+head: commits pushed after it was applied are covered too.
+
 Limits cover files, added plus removed lines, total patch bytes and largest
 per-file patch. Binary changes count actual blob bytes. Metrics use simulated
 merges and PR merge-base semantics, not summed PR statistics. Each reviewer gets
@@ -84,7 +104,8 @@ Agent's project graph validator reads the preserved authored workflow under
 The generated wrapper graph is guarded by managed-file hashes and migration tests.
 Validator source drift blocks rollout until the pinned profile is reviewed.
 
-After all CI succeeds and the diff fits hard limits, the controller requests
+After all CI succeeds and the diff fits hard limits (or an administrator's
+`flow:volume` lifts them), the controller requests
 one full CodeRabbit review per head/base pair. Vendor push
 triggers are disabled. Polling does not repeat requests or enable paid overflow.
 
@@ -99,7 +120,7 @@ The list is optional, nonempty, unique and a subset of `promotion_checks`.
 Absent, nothing changes. Present, the controller reads the qualification run
 while it is still running: once the candidate receipt matches the current
 head, base and merge, and every named summary has completed with success,
-the review is requested, provided the diff fits the hard limits. Any other
+the review is requested, under the same volume condition. Any other
 receipt error (stale, missing, invalid) still requests nothing. The option
 moves only the request. The promotion stays `validation-running` or
 `validation-incomplete`, and so unmergeable, until the run has completed and
