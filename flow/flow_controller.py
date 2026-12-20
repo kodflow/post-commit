@@ -20,7 +20,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from flow_api import APIError, GitHub, authorized_label, repository_name
-from flow_core import Verdict, admit_integration, admit_promotion
+from flow_core import VOLUME_EXCEPTION, Verdict, admit_integration, admit_promotion
 from flow_evidence import PROVIDERS
 from flow_git import GitError, MergeConflict, Repository
 from flow_policy import limits, load_policy
@@ -289,6 +289,10 @@ def required_state(rules, jobs, statuses, own=("flow-admission",)):
     return "required-checks-pending" if pending else ""
 
 
+# Exception labels that count only when an administrator applied them.
+ADMIN_LABELS = {"flow:policy", "flow:volume"}
+
+
 def description(text):
     """GitHub caps a status description at 140 characters: cut, and say so."""
     return text if len(text) <= 140 else text[:139] + "…"
@@ -306,7 +310,8 @@ class Controller:
         # Results acquired so far: a caller still prints them when run() raises.
         self.results = []
         # Labels whose authorization an evaluation saw, per PR number: fresh()
-        # checks them again right before the merge.
+        # checks them again right before the merge. flow:volume is listed only
+        # when a volume ceiling was exceeded and the label lifted it.
         self.authorizations = {}
         self.workdir = None
         # Merge commits this run made, per base: a later fetch must contain them.
@@ -336,9 +341,10 @@ class Controller:
         if not authorized_label(self.api, self.repo, current, "flow:merge"):
             return False
         # An exception the evaluation relied on must still hold: a revoked
-        # flow:policy or flow:correction stops the merge here, not next run.
+        # flow:policy, flow:volume or flow:correction stops the merge here, not
+        # next run.
         for label in sorted(self.authorizations.get(pr["number"], ())):
-            if label == "flow:policy":
+            if label in ADMIN_LABELS:
                 if not authorized_label(self.api, self.repo, current, label, admin_only=True):
                     return False
             elif not authorized_label(self.api, self.repo, current, label):
@@ -442,6 +448,9 @@ class Controller:
             raise ValueError("policy changed during evaluation")
         maintenance = authorized_label(self.api, self.repo, pr, "flow:policy", admin_only=True)
         used = self.authorizations[pr["number"]] = {"flow:policy"} if maintenance else set()
+        # Read on this PR only: a promotion never inherits the exception of a
+        # pull request it carries.
+        oversize = authorized_label(self.api, self.repo, pr, "flow:volume", admin_only=True)
         for path, expected in {**policy["managed_files"], ".github/flow-policy.json": policy_blob}.items():
             try:
                 _, actual = contents(self.api, self.repo, path, head)
@@ -482,7 +491,10 @@ class Controller:
                     return context, admit_integration({}, {}, caps, promotion_open=False,
                                                       correction_authorized=False, conflicts=True), None
                 verdict = admit_integration(snapshot.before, snapshot.after, caps,
-                    promotion_open=promotion_open(open_prs, self.repo), correction_authorized=correction)
+                    promotion_open=promotion_open(open_prs, self.repo), correction_authorized=correction,
+                    volume_authorized=oversize)
+                if verdict.reason == VOLUME_EXCEPTION:
+                    used.add("flow:volume")
             else:
                 if pr["head"]["ref"] != "develop" or (pr["head"].get("repo") or {}).get("full_name") != self.repo or head != develop:
                     return context, Verdict(False, "invalid-promotion-source"), None
@@ -490,7 +502,9 @@ class Controller:
                 merge_base = git.git("merge-base", main, head).stdout.decode().strip()
                 volumes = {name: git.metrics(merge_base, head, patterns) for name, patterns in providers.items()}
                 if any(volumes[name].exceeds(caps[name].hard) for name in caps):
-                    return context, Verdict(False, "hard-limit"), None
+                    if not oversize:
+                        return context, Verdict(False, "hard-limit"), None
+                    used.add("flow:volume")
                 checks, validation_error = validation_receipt(self.api, self.repo, pr, policy)
                 review_ready, merge_block = review_gate(policy, checks, validation_error)
                 if not review_ready:
@@ -514,7 +528,8 @@ class Controller:
                     for name, patterns in providers.items()}
                 verdict = admit_promotion(head=head, base=main, source_repository=self.repo,
                     repository=self.repo, source_branch="develop", volumes=volumes, limits=caps,
-                    reviews=receipts, checks=checks, required_checks=tuple(policy["promotion_checks"]))
+                    reviews=receipts, checks=checks, required_checks=tuple(policy["promotion_checks"]),
+                    volume_authorized=oversize)
             return context, verdict, (main, develop)
 
     def main_policy(self):
