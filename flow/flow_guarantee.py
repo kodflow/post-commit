@@ -12,7 +12,7 @@ policy is on main) it reads the installed state and makes sure that:
 - develop and main carry flow-branch-guard: no deletion, no force push, no
   bypass. It needs no producer, so it never waits on one;
 - merge commits are allowed (promotions merge with merge_method=merge);
-- the flow:merge / flow:correction / flow:policy labels exist;
+- the flow:merge / flow:correction / flow:policy / flow:volume labels exist;
 - the producer-dependent rulesets (flow-develop, flow-main, flow-writer) are
   reconciled once the managed files pinned in the installed policy match on
   both branches. A required check is still never installed before its producer.
@@ -38,6 +38,7 @@ LABELS = {
     "flow:merge": "Request serialized admission and merge",
     "flow:correction": "Authorize use of the correction reserve during promotion",
     "flow:policy": "Administrator-approved update of managed CI policy files",
+    "flow:volume": "Administrator-approved volume exception for this pull request only",
 }
 
 

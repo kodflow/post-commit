@@ -37,6 +37,11 @@ class Limits:
             raise ValueError("hard limits must be positive")
 
 
+# The reason of a verdict that a volume ceiling would have refused, and that an
+# administrator's flow:volume let through. The violations name the measures.
+VOLUME_EXCEPTION = "volume-exception"
+
+
 @dataclass(frozen=True)
 class Verdict:
     allowed: bool
@@ -51,6 +56,7 @@ def admit_integration(
     *,
     promotion_open: bool,
     correction_authorized: bool,
+    volume_authorized: bool = False,
     conflicts: bool = False,
     governance_passed: bool = True,
 ) -> Verdict:
@@ -58,6 +64,11 @@ def admit_integration(
 
     A correction is authorized by trusted repository state, never by a title,
     a branch name or configuration supplied by the pull request itself.
+
+    volume_authorized lifts the volume ceilings of this one candidate, soft,
+    hard and recovery, and nothing else: volume is decided last, so every
+    other refusal has already been returned. A refusal added to this function
+    belongs before the volume rules.
     """
     if not governance_passed:
         return Verdict(False, "governance-failed")
@@ -68,9 +79,19 @@ def admit_integration(
     if promotion_open and not correction_authorized:
         return Verdict(False, "promotion-frozen")
 
+    def over_volume(reason, violations=()):
+        if not volume_authorized:
+            return Verdict(False, reason, violations)
+        # Above soft includes above hard. A develop already above hard is the
+        # excess the recovery rule protects, even where this change reduces it.
+        return Verdict(True, VOLUME_EXCEPTION, tuple(
+            f"{reviewer}.{dimension}" for reviewer, cap in limits.items()
+            for dimension in asdict(cap.hard)
+            if dimension in after[reviewer].exceeds(cap.soft) + before[reviewer].exceeds(cap.hard)))
+
     existing_hard_excess = any(before[key].exceeds(limits[key].hard) for key in limits)
     if existing_hard_excess and any(after[key].exceeds(before[key]) for key in limits):
-        return Verdict(False, "hard-limit-recovery-must-not-grow")
+        return over_volume("hard-limit-recovery-must-not-grow")
 
     # A legacy oversized develop can accept non-growing repairs, but cannot be
     # promoted until it is back below every hard limit. Equality permits fixes
@@ -90,12 +111,12 @@ def admit_integration(
             for dimension in after[reviewer].exceeds(cap.soft)
         )
     if hard_failures:
-        return Verdict(False, "hard-limit", tuple(hard_failures))
+        return over_volume("hard-limit", tuple(hard_failures))
     if soft_failures and not correction_authorized:
         # Same-volume and reducing changes remain admissible even after the
         # feature budget is exhausted, except while a promotion is frozen.
         if any(after[key].exceeds(before[key]) for key in limits):
-            return Verdict(False, "soft-limit", tuple(soft_failures))
+            return over_volume("soft-limit", tuple(soft_failures))
     return Verdict(True, "recovering" if recovering else "within-budget")
 
 
@@ -131,11 +152,13 @@ def admit_promotion(
     required_checks: tuple[str, ...],
     conflicts: bool = False,
     draft: bool = False,
+    volume_authorized: bool = False,
 ) -> Verdict:
     """Checks are results for this exact head/base candidate, fetched by caller.
 
     Missing, neutral, skipped, pending and cancelled checks all fail closed.
     The controller supplies independent lint/unit and heavy check names.
+    volume_authorized lifts the hard limit only: checks and reviews still decide.
     """
     if not head or not base or head == base:
         return Verdict(False, "invalid-candidate")
@@ -150,7 +173,7 @@ def admit_promotion(
         for reviewer, cap in limits.items()
         for dimension in volumes[reviewer].exceeds(cap.hard)
     )
-    if violations:
+    if violations and not volume_authorized:
         return Verdict(False, "hard-limit", violations)
     if not required_checks or len(set(required_checks)) != len(required_checks):
         raise ValueError("required checks must be nonempty and unique")
@@ -163,4 +186,6 @@ def admit_promotion(
         if (review.error or not review.completed or not review.complete_coverage
                 or review.blocking_findings):
             return Verdict(False, "review-incomplete", (reviewer,))
+    if violations:
+        return Verdict(True, VOLUME_EXCEPTION, violations)
     return Verdict(True, "qualified")
