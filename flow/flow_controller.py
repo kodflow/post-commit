@@ -23,7 +23,7 @@ from flow_api import APIError, GitHub, authorized_label, repository_name
 from flow_core import VOLUME_EXCEPTION, Verdict, admit_integration, admit_promotion
 from flow_evidence import PROVIDERS
 from flow_git import GitError, MergeConflict, Repository
-from flow_policy import limits, load_policy
+from flow_policy import limits, load_policy, promotion_review
 from flow_paths import excluded
 from flow_reviews import evidence
 from flow_evidence import timestamp
@@ -112,8 +112,8 @@ def validation_receipt(api, repo, pr, policy):
     running = run["status"] != "completed"
     # A running run is read only for a policy that asks for the review after
     # some checks; its partial results always come with validation-running,
-    # which nothing may merge on.
-    if running and not policy.get("review_after_checks"):
+    # which nothing may merge on. No review to ask for: nothing to read early.
+    if running and not (promotion_review(policy) and policy.get("review_after_checks")):
         return {}, "validation-running"
     attempt = run.get("run_attempt", 1)
     artifacts = api.pages(f"repos/{repo}/actions/runs/{run['id']}/artifacts", "artifacts")
@@ -448,9 +448,12 @@ class Controller:
             raise ValueError("policy changed during evaluation")
         maintenance = authorized_label(self.api, self.repo, pr, "flow:policy", admin_only=True)
         used = self.authorizations[pr["number"]] = {"flow:policy"} if maintenance else set()
+        # False: the CI alone qualifies a promotion. Volumes only keep a promotion
+        # readable by its reviewer, so nothing is measured on either target.
+        reviewed = promotion_review(policy)
         # Read on this PR only: a promotion never inherits the exception of a
-        # pull request it carries.
-        oversize = authorized_label(self.api, self.repo, pr, "flow:volume", admin_only=True)
+        # pull request it carries. Without ceilings it has nothing to lift.
+        oversize = reviewed and authorized_label(self.api, self.repo, pr, "flow:volume", admin_only=True)
         for path, expected in {**policy["managed_files"], ".github/flow-policy.json": policy_blob}.items():
             try:
                 _, actual = contents(self.api, self.repo, path, head)
@@ -486,18 +489,28 @@ class Controller:
                 if correction:
                     used.add("flow:correction")
                 try:
-                    snapshot = git.simulate(main, develop, head, providers)
+                    snapshot = (git.simulate(main, develop, head, providers) if reviewed
+                                else git.simulate(main, develop, head, providers, measure=False))
                 except MergeConflict:
                     return context, admit_integration({}, {}, caps, promotion_open=False,
                                                       correction_authorized=False, conflicts=True), None
                 verdict = admit_integration(snapshot.before, snapshot.after, caps,
                     promotion_open=promotion_open(open_prs, self.repo), correction_authorized=correction,
-                    volume_authorized=oversize)
+                    volume_authorized=oversize, volume_ceiling=reviewed)
                 if verdict.reason == VOLUME_EXCEPTION:
                     used.add("flow:volume")
             else:
                 if pr["head"]["ref"] != "develop" or (pr["head"].get("repo") or {}).get("full_name") != self.repo or head != develop:
                     return context, Verdict(False, "invalid-promotion-source"), None
+                if not reviewed:
+                    checks, validation_error = validation_receipt(self.api, self.repo, pr, policy)
+                    _, merge_block = review_gate(policy, checks, validation_error)
+                    if merge_block:
+                        return context, Verdict(False, merge_block), None
+                    return context, admit_promotion(head=head, base=main, source_repository=self.repo,
+                        repository=self.repo, source_branch="develop", volumes={}, limits=caps, reviews={},
+                        checks=checks, required_checks=tuple(policy["promotion_checks"]),
+                        review_required=False), (main, develop)
                 statuses = self.api.pages(f"repos/{self.repo}/commits/{head}/statuses")
                 merge_base = git.git("merge-base", main, head).stdout.decode().strip()
                 volumes = {name: git.metrics(merge_base, head, patterns) for name, patterns in providers.items()}

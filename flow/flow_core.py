@@ -57,6 +57,7 @@ def admit_integration(
     promotion_open: bool,
     correction_authorized: bool,
     volume_authorized: bool = False,
+    volume_ceiling: bool = True,
     conflicts: bool = False,
     governance_passed: bool = True,
 ) -> Verdict:
@@ -68,16 +69,19 @@ def admit_integration(
     volume_authorized lifts the volume ceilings of this one candidate, soft,
     hard and recovery, and nothing else: volume is decided last, so every
     other refusal has already been returned. A refusal added to this function
-    belongs before the volume rules.
+    belongs before the volume rules. Without volume_ceiling (a policy whose
+    promotions need no review) nothing was measured and those rules are skipped.
     """
     if not governance_passed:
         return Verdict(False, "governance-failed")
     if conflicts:
         return Verdict(False, "merge-conflict")
-    if not limits or set(before) != set(limits) or set(after) != set(limits):
+    if volume_ceiling and (not limits or set(before) != set(limits) or set(after) != set(limits)):
         raise ValueError("every configured reviewer requires before/after metrics")
     if promotion_open and not correction_authorized:
         return Verdict(False, "promotion-frozen")
+    if not volume_ceiling:
+        return Verdict(True, "no-volume-ceiling")
 
     def over_volume(reason, violations=()):
         if not volume_authorized:
@@ -153,12 +157,15 @@ def admit_promotion(
     conflicts: bool = False,
     draft: bool = False,
     volume_authorized: bool = False,
+    review_required: bool = True,
 ) -> Verdict:
     """Checks are results for this exact head/base candidate, fetched by caller.
 
     Missing, neutral, skipped, pending and cancelled checks all fail closed.
     The controller supplies independent lint/unit and heavy check names.
     volume_authorized lifts the hard limit only: checks and reviews still decide.
+    Without review_required the checks decide alone: volumes and reviews are
+    neither supplied nor read.
     """
     if not head or not base or head == base:
         return Verdict(False, "invalid-candidate")
@@ -166,11 +173,11 @@ def admit_promotion(
         return Verdict(False, "invalid-promotion-source")
     if conflicts or draft:
         return Verdict(False, "candidate-not-ready")
-    if not limits or set(volumes) != set(limits) or set(reviews) != set(limits):
+    if review_required and (not limits or set(volumes) != set(limits) or set(reviews) != set(limits)):
         return Verdict(False, "missing-review-evidence")
     violations = tuple(
         f"{reviewer}.{dimension}"
-        for reviewer, cap in limits.items()
+        for reviewer, cap in limits.items() if review_required
         for dimension in volumes[reviewer].exceeds(cap.hard)
     )
     if violations and not volume_authorized:
@@ -180,6 +187,8 @@ def admit_promotion(
     failures = tuple(name for name in required_checks if checks.get(name) != "success")
     if failures:
         return Verdict(False, "validation-incomplete", failures)
+    if not review_required:
+        return Verdict(True, "qualified-by-ci")
     for reviewer, review in reviews.items():
         if review.head != head or review.base != base:
             return Verdict(False, "stale-review", (reviewer,))

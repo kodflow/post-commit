@@ -7,7 +7,7 @@ project's actual CI commands, runners, matrices and dependencies.
 | Target | Validation | Admission |
 |---|---|---|
 | develop | Selected lint/unit jobs report real results | Red lint/unit is allowed; governance, conflicts, review budget and promotion freeze still block |
-| main | Complete existing CI, including lint/unit and heavy tests | Only same-repository develop promotions, successful CI and current review evidence |
+| main | Complete existing CI, including lint/unit and heavy tests | Only same-repository develop promotions, successful CI and, unless `promotion_review` is `false`, current review evidence |
 
 The GitHub default branch stays main. Feature PRs mistakenly targeting main are
 retargeted to develop. No rebase or up-to-date-base requirement is imposed on
@@ -79,6 +79,35 @@ that was needed reads `volume-exception`, with the exceeded measures in the
 run's result. When the volume fits, the label is ignored and the verdict is the
 ordinary one. Like `flow:policy`, the label covers the pull request, not one
 head: commits pushed after it was applied are covered too.
+
+### Promotions qualified by the CI alone
+
+A project may decide that a promotion needs no review, in its
+`.github/flow-policy.json`:
+
+```json
+"promotion_review": false
+```
+
+The key is an optional boolean; absent means `true`, and nothing changes. The
+volume ceilings exist only to keep a promotion readable by its reviewer, so
+`false` removes both, and no volume is measured.
+
+- **main**: no review is requested, no review evidence is read and no
+  `flow-anchor` status is posted. Managed files, source, base, head,
+  mergeability, the CI receipt, every name of `promotion_checks` at success
+  and `flow:merge` still decide. The verdict reads `qualified-by-ci`.
+- **develop**: no soft, hard or recovery limit. Managed files, conflicts, the
+  promotion freeze, required checks and `flow:merge` still decide. The verdict
+  reads `no-volume-ceiling`.
+
+`flow:volume` then has nothing to lift and is not read. `review_after_checks` is
+accepted and ignored: there is no request to move. `reviewers` stays required,
+because other tools read it. `flow_cli.py simulate` follows the same key.
+`flow_rollout.py` rebuilds a policy from `projects.json`, which has no
+per-project value for this key: where its profile still matches the repository,
+the daily run proposes a pull request that drops the key. It cannot merge
+without `flow:merge` and `flow:policy`.
 
 Limits cover files, added plus removed lines, total patch bytes and largest
 per-file patch. Binary changes count actual blob bytes. Metrics use simulated
