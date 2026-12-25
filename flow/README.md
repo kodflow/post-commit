@@ -122,6 +122,14 @@ CI uploads a tiny candidate artifact identifying PR, head, base, merge SHA, run
 and attempt. Stale metadata, missing/duplicate summaries, and failed, cancelled,
 neutral or skipped required jobs cannot qualify a promotion.
 
+"Re-run failed jobs" raises the attempt without running the candidate job again.
+The controller then reads the receipt of the highest attempt up to the current
+one, `flow-candidate-<n>`. Exactly one artifact must have that name, and the
+receipt must name the same attempt, run, PR, head, base and merge. Job results
+always come from the current attempt, which lists the jobs carried over. With
+`external_e2e`, a partial re-run is refused unless the dispatch job runs again:
+re-run all jobs.
+
 For agent, the controller also waits for the trusted `e2e/runner-template`
 aggregate on the exact merge SHA. It verifies the external workflow run and
 its freshness against the current CI attempt. Dispatch acceptance is insufficient.

@@ -117,7 +117,12 @@ def validation_receipt(api, repo, pr, policy):
         return {}, "validation-running"
     attempt = run.get("run_attempt", 1)
     artifacts = api.pages(f"repos/{repo}/actions/runs/{run['id']}/artifacts", "artifacts")
-    artifacts = [a for a in artifacts if a["name"] == f"flow-candidate-{attempt}" and not a.get("expired")]
+    # A partial re-run raises run_attempt without running flow-candidate again:
+    # the last receipt written up to this attempt is still this candidate's.
+    written = [(int(match[1]), a) for a in artifacts if not a.get("expired")
+               and (match := re.fullmatch(r"flow-candidate-([1-9][0-9]*)", a["name"])) and int(match[1]) <= attempt]
+    receipt_attempt = max((number for number, _ in written), default=0)
+    artifacts = [a for number, a in written if number == receipt_attempt]
     if len(artifacts) != 1 or artifacts[0].get("size_in_bytes", 0) > 65536:
         return {}, "validation-running" if running and not artifacts else "candidate-receipt-missing"
     raw = api.request("GET", f"repos/{repo}/actions/artifacts/{artifacts[0]['id']}/zip", raw=True)
@@ -132,7 +137,7 @@ def validation_receipt(api, repo, pr, policy):
         return {}, "candidate-receipt-invalid"
     expected = {"version": 1, "pr": pr["number"], "head": pr["head"]["sha"],
                 "base": pr["base"]["sha"], "merge": pr["merge_commit_sha"],
-                "run_id": run["id"], "attempt": attempt}
+                "run_id": run["id"], "attempt": receipt_attempt}
     if receipt != expected:
         return {}, "stale-validation"
     jobs = api.pages(f"repos/{repo}/actions/runs/{run['id']}/attempts/{attempt}/jobs", "jobs")
