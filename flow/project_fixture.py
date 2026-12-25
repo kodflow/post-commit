@@ -27,16 +27,16 @@ TINY = {"files": 1, "lines": 1, "patch_bytes": 1, "largest_patch_bytes": 1}
 class Project:
     """A real repository: main, develop (one file ahead) and lots cut from develop."""
 
-    def __init__(self, test, **options):
+    def __init__(self, test, ceiling=TINY, pinned="pinned\n", **options):
         directory = tempfile.TemporaryDirectory()
         test.addCleanup(directory.cleanup)
         self.path = Path(directory.name)
         self.git("init", "-q", "-b", "main")
-        # Every change is above these ceilings.
+        # Every change is above the TINY ceilings.
         self.policy = example_policy(("coderabbit",)) | {
-            "managed_files": {MANAGED: blob_sha("pinned\n")}, "qualification_workflow": MANAGED} | options
-        self.policy["reviewers"]["coderabbit"].update(soft=TINY, hard=TINY)
-        self.commit("main", {POLICY_PATH: json.dumps(self.policy), MANAGED: "pinned\n", "seed": "seed\n"})
+            "managed_files": {MANAGED: blob_sha(pinned)}, "qualification_workflow": MANAGED} | options
+        self.policy["reviewers"]["coderabbit"].update(soft=ceiling, hard=ceiling)
+        self.commit("main", {POLICY_PATH: json.dumps(self.policy), MANAGED: pinned, "seed": "seed\n"})
         self.git("branch", "develop")
         self.commit("develop", {"work": "one\ntwo\n"})
 

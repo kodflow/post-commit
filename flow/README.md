@@ -236,6 +236,17 @@ Managed policy/CI changes after enrollment require administrator authorization
 through `flow:policy` on their integration PR and promotion. Ordinary feature PRs
 cannot silently remove required producers or change review exclusions.
 
+Without the label, a pull request to develop must leave every managed file as
+develop has it: in the simulated merge, same mode and content, or absent on both
+sides. Develop may hold a newer version than main, authorized by an earlier
+`flow:policy`; putting back main's version, or an intermediate one, is refused.
+A pull request in conflict reads `merge-conflict`: its managed files are judged
+once it merges cleanly. A promotion is compared with the hashes pinned in main's
+policy, and needs the label for any file that differs.
+
+With a valid `flow:policy`, a managed file may be deleted, on both targets.
+`.github/flow-policy.json` itself may not. An API error other than a 404 refuses.
+
 ## Checks
 
 ```sh

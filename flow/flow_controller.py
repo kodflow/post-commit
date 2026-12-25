@@ -459,15 +459,29 @@ class Controller:
         # Read on this PR only: a promotion never inherits the exception of a
         # pull request it carries. Without ceilings it has nothing to lift.
         oversize = reviewed and authorized_label(self.api, self.repo, pr, "flow:volume", admin_only=True)
+        # A lot answers for what it changes, and its head alone does not say it:
+        # develop may be ahead of main's pins, and a head at the pin may undo
+        # that. Every path is judged on the simulated merge below. A promotion
+        # is compared with the pins here.
+        lot, unproven = pr["base"]["ref"] == "develop", []
         for path, expected in {**policy["managed_files"], ".github/flow-policy.json": policy_blob}.items():
             try:
                 _, actual = contents(self.api, self.repo, path, head)
-            except APIError:
-                return context, Verdict(False, "managed-policy-file-missing", (path,)), None
+            except APIError as error:
+                refusal = Verdict(False, "managed-policy-file-missing", (path,))
+                # Only a 404 says the file is gone. The policy itself never may be.
+                if error.status != 404 or path == ".github/flow-policy.json" or not (maintenance or lot):
+                    return context, refusal, None
+                if not maintenance:
+                    unproven.append(refusal)
+                continue
             except (ValueError, TypeError, KeyError):
                 return context, Verdict(False, "managed-policy-file-invalid", (path,)), None
-            if actual != expected and not maintenance:
-                return context, Verdict(False, "managed-policy-file-changed", (path,)), None
+            if not maintenance and (lot or actual != expected):
+                refusal = Verdict(False, "managed-policy-file-changed", (path,))
+                if not lot:
+                    return context, refusal, None
+                unproven.append(refusal)
         with self.candidate_directory() as directory:
             remaining = self.remaining()
             # An exhausted budget starts no fetch; a positive one bounds it.
@@ -499,6 +513,12 @@ class Controller:
                 except MergeConflict:
                     return context, admit_integration({}, {}, caps, promotion_open=False,
                                                       correction_authorized=False, conflicts=True), None
+                for refusal in unproven:
+                    # Empty only when the merge keeps develop's mode and blob, or
+                    # its absence. fresh() stops the merge if develop moves.
+                    if git.git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", develop,
+                               snapshot.merged_tree, "--", ":(literal)" + refusal.violations[0]).stdout:
+                        return context, refusal, None
                 verdict = admit_integration(snapshot.before, snapshot.after, caps,
                     promotion_open=promotion_open(open_prs, self.repo), correction_authorized=correction,
                     volume_authorized=oversize, volume_ceiling=reviewed)

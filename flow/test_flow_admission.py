@@ -51,6 +51,9 @@ class FakeSimulation:
         volume = {name: Volume(1, 1, 1, 1) for name in providers}
         return Snapshot(main, develop, head, "tree", volume, volume)
 
+    def git(self, *args):
+        return SimpleNamespace(stdout=b"")
+
 class EvaluateTests(unittest.TestCase):
     def evaluate(self, pr, conflict=False):
         FakeSimulation.conflict = conflict
