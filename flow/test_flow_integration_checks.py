@@ -23,6 +23,8 @@ class API(ProjectAPI):
     def __init__(self, project):
         super().__init__(project)
         self.runs, self.job_queries = {(1, ".github/workflows/post-commit.yml"): GREEN}, []
+        # The attempt a run said it was at, when a re-run comes between two readings.
+        self.stated = {}
 
     @staticmethod
     def attempt(jobs):
@@ -32,7 +34,7 @@ class API(ProjectAPI):
         if endpoint == "repos/a/b/rules/branches/develop":
             return rulesets(self.project.policy)[0]["rules"]
         if endpoint == "repos/a/b/actions/runs":
-            return [{"id": number, "path": path, "run_attempt": self.attempt(jobs)}
+            return [{"id": number, "path": path, "run_attempt": self.stated.get(number, self.attempt(jobs))}
                     for (number, path), jobs in self.runs.items()]
         for (number, _), jobs in self.runs.items():
             if endpoint == f"repos/a/b/actions/runs/{number}/jobs":
@@ -121,6 +123,24 @@ class ControllerTests(unittest.TestCase):
                     api.runs[(1, ".github/workflows/post-commit.yml")] = jobs
                     result = play(api)[0][1]
                     self.assertEqual((result["reason"], result["merged"]), expected)
+
+    def rerun_between_readings(self, stated, *conclusions):
+        api = self.lot([lint(5, "success")], **LINT)
+        api.runs[(1, ".github/workflows/post-commit.yml")] = [
+            dict(GREEN[0], id=number, conclusion=conclusion, run_attempt=number)
+            for number, conclusion in enumerate(conclusions, 1)]
+        api.stated[1] = stated
+        result = play(api)[0][1]
+        return result["reason"], result["merged"]
+
+    def test_a_rerun_between_the_two_readings_lifts_the_old_red(self):
+        self.assertEqual(self.rerun_between_readings(1, "failure", "success"), self.MERGED)
+
+    def test_a_rerun_between_the_two_readings_outdates_the_old_green(self):
+        self.assertEqual(self.rerun_between_readings(1, "success", "failure"), self.FAILED)
+
+    def test_an_attempt_that_lists_no_job_yet_is_waited_for(self):
+        self.assertEqual(self.rerun_between_readings(2, "success"), self.PENDING)
 
     def test_every_attempt_is_only_asked_for_with_the_key(self):
         for options, query in (({}, None), (LINT, {"filter": "all"})):
