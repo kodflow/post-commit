@@ -173,6 +173,18 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.verdict([lint(10, "success")], rerun, **LINT), self.FAILED)
         self.assertEqual(self.verdict(rerun, **LINT), self.FAILED)
 
+    def test_a_green_copied_by_a_partial_rerun_does_not_hide_a_later_red(self):
+        # Re-running the failed jobs copies the others: new id, old started_at.
+        created, before, after = ("2026-12-26T08:50:23Z", "2026-12-26T07:59:43Z", "2026-12-26T08:51:05Z")
+        for expected, started in ((self.FAILED, before), (self.MERGED, after), (self.MERGED, created),
+                                  (self.MERGED, None)):
+            again = lint(30, "success", attempt=2) | {"created_at": created, "started_at": started}
+            with self.subTest(started=started):
+                self.assertEqual(self.verdict([lint(10, "success"), again], [lint(20, "failure")], **LINT), expected)
+        # A job without a start is read, and waited for.
+        waiting = lint(30, None, "queued", attempt=2) | {"created_at": created, "started_at": None}
+        self.assertEqual(self.verdict([lint(10, "success"), waiting], **LINT), self.PENDING)
+
     def test_other_names_only_read_the_last_attempt(self):
         def post_commit(number, conclusion, attempt):
             return dict(GREEN[0], id=number, conclusion=conclusion, run_attempt=attempt)

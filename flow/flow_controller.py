@@ -294,6 +294,13 @@ def required_state(rules, jobs, statuses, own=("flow-admission",), single=()):
     return "required-checks-pending" if pending else ""
 
 
+def copied(job):
+    """Whether a partial re-run copied this job from an earlier attempt: it gets
+    a new id and created_at, and keeps the started_at of the original."""
+    started, created = job.get("started_at"), job.get("created_at")
+    return bool(started and created and started < created)
+
+
 # Exception labels that count only when an administrator applied them.
 ADMIN_LABELS = {"flow:policy", "flow:volume"}
 
@@ -595,7 +602,8 @@ class Controller:
         For the same reason a skipped job never reports an integration check: a
         title edit may start a run that skips them all, after a red one. A new
         attempt may skip it too, and GitHub then lists the red no more: with the
-        key every attempt is read, and other names keep the last one only."""
+        key every attempt is read, and other names keep the last one only. A
+        copied job is left out: its new id would pass it off as the latest."""
         sha = pr["head"]["sha"]
         declared = policy.get("integration_checks", {})
         try:
@@ -611,7 +619,7 @@ class Controller:
                                         *([{"filter": "all"}] if declared else []))
                 if declared:
                     listed = [job for job in listed if (
-                        job.get("conclusion") != "skipped" if job.get("name") in declared
+                        job.get("conclusion") != "skipped" and not copied(job) if job.get("name") in declared
                         else job.get("run_attempt") == run.get("run_attempt"))]
                 jobs.extend(dict(job, path=path) for job in listed)
         except APIError as error:

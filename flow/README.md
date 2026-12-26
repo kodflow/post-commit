@@ -130,7 +130,7 @@ Actions (15368): the controller cannot read a check pinned to another one.
   neutral. Red reads `required-checks-failed`; absent or running,
   `required-checks-pending`. A skipped job is ignored, in a new run as in a new
   attempt, so it neither hides an earlier red nor counts as a green: GitHub alone
-  would accept it.
+  would accept it. A job copied by a partial re-run keeps its original place.
 - **Which job**: one that a `pull_request` run reports on every pull request to
   develop. It must be the only job of that name, in a single workflow
   (`required-checks-unreadable` otherwise). List that workflow in
