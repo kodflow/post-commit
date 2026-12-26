@@ -28,9 +28,9 @@ concurrency:
 
 jobs:
   native-tests:
-    uses: kodflow/runner-template/.github/workflows/reusable-native-tests.yml@f095f97884453e9e3f1f65028c4a7121442fa98e
+    uses: kodflow/runner-template/.github/workflows/reusable-native-tests.yml@83a3c1893fa7725ba1a4e4eb037b35656b56b29f
     with:
-      ref: f095f97884453e9e3f1f65028c4a7121442fa98e
+      ref: 83a3c1893fa7725ba1a4e4eb037b35656b56b29f
       payload: ${{ toJSON(github.event.client_payload) }}
       source_repo: kodflow/ktn-linter
       report_prefix: ktn-native-
@@ -38,9 +38,11 @@ jobs:
       # same binary on an Intel kernel; windows-amd64: the licence package and
       # the daemon's Windows instance-lock tests (`-run Windows`). On every
       # leg, the worker processes' memory ceiling (kodflow/ktn-linter#789):
-      # the `Darwin` / `Windows` tests of pkg/workerpool.
+      # the `Darwin` / `Windows` tests of pkg/workerpool. Both macOS legs also
+      # run pkg/orchestrator's `GoPrivate` test, which runs the go command:
+      # hence `go`, which puts it on the PATH.
       legs: >-
-        [{"leg":"macos-arm64","runner":"macos-latest","artifact":"license-tests-darwin","dir":"darwin-arm64","specs":"license.test workerpool.test:Darwin"},{"leg":"macos-amd64","runner":"macos-15-intel","artifact":"license-tests-darwin","dir":"darwin-amd64","specs":"license.test workerpool.test:Darwin"},{"leg":"windows-amd64","runner":"windows-latest","artifact":"license-tests-windows","dir":"windows-amd64","specs":"license.test.exe serve.test.exe:Windows workerpool.test.exe:Windows"}]
+        [{"leg":"macos-arm64","runner":"macos-latest","artifact":"license-tests-darwin","dir":"darwin-arm64","specs":"license.test workerpool.test:Darwin orchestrator.test:GoPrivate","go":"1.27"},{"leg":"macos-amd64","runner":"macos-15-intel","artifact":"license-tests-darwin","dir":"darwin-amd64","specs":"license.test workerpool.test:Darwin orchestrator.test:GoPrivate","go":"1.27"},{"leg":"windows-amd64","runner":"windows-latest","artifact":"license-tests-windows","dir":"windows-amd64","specs":"license.test.exe serve.test.exe:Windows workerpool.test.exe:Windows"}]
     # By name, or the called workflow cannot read it (inherit does not cross
     # owners). Empty here: the key lives only in the private-source
     # environment, which the called jobs name and GitHub reads it from.
