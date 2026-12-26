@@ -6,7 +6,7 @@ project's actual CI commands, runners, matrices and dependencies.
 
 | Target | Validation | Admission |
 |---|---|---|
-| develop | Selected lint/unit jobs report real results | Red lint/unit is allowed; governance, conflicts, review budget and promotion freeze still block |
+| develop | Selected lint/unit jobs report real results | Red lint/unit is allowed, unless `integration_checks` names the job; governance, conflicts, review budget and promotion freeze still block |
 | main | Complete existing CI, including lint/unit and heavy tests | Only same-repository develop promotions, successful CI and, unless `promotion_review` is `false`, current review evidence |
 
 The GitHub default branch stays main. Feature PRs mistakenly targeting main are
@@ -108,6 +108,48 @@ because other tools read it. `flow_cli.py simulate` follows the same key.
 per-project value for this key: where its profile still matches the repository,
 the daily run proposes a pull request that drops the key. It cannot merge
 without `flow:merge` and `flow:policy`.
+
+### More checks required on develop
+
+By default develop requires two contexts, `post-commit` and `flow-admission`. A
+project may require more, in its `.github/flow-policy.json`:
+
+```json
+"integration_checks": {"[lint]": 15368}
+```
+
+The key is optional; absent, nothing changes. Each entry is the job name GitHub
+shows and the App that reports it. The names join the required checks of
+`flow-develop`; `flow-main` and `flow-writer` do not change, and a promotion does
+not read them. Refused: an empty object, the contexts the flow sets itself
+(`post-commit`, `flow-admission`, `flow-promotion`), and any App but GitHub Actions
+(15368), because the controller reads nothing else.
+
+- **What passes**: the latest job of that name on the head, at success. Red reads
+  `required-checks-failed`; absent or running, `required-checks-pending`. A
+  skipped job is ignored, so it neither hides an earlier red nor counts as a
+  green: GitHub alone would accept it.
+- **Which job**: one that a `pull_request` run reports on every pull request to
+  develop, from a single workflow, and not the qualification workflow, which is
+  never read there. Behind a `paths` filter, the others would wait forever.
+  Nothing checks that the job exists: see it green on develop first.
+- **Before merging it**: a refused value on `main` stops the controller for that
+  project, repairs included. Run
+  `python flow/flow_cli.py rulesets --policy .github/flow-policy.json` first.
+- **When**: the policy is read on the project's `main`. Once the key is there and
+  the managed files match on both branches, the daily `enforce.yml` run installs
+  the rule by itself: approve the key before promoting it.
+- **Going back**: remove the key and promote. The next daily run, or
+  `flow_guarantee.py --apply`, restores the two contexts. That pull request needs
+  the check too: if it can no longer pass, an administrator first removes it from
+  the `flow-develop` ruleset, and promotes the removal before the next daily run
+  puts it back.
+- **Organizations**: an organization ruleset is shared between repositories, so
+  the key is refused there and that repository's rules are left as they are, with
+  an error in the run. Repository rulesets, the fallback, accept it.
+
+As with `promotion_review`, `projects.json` has no value for this key: where its
+profile still matches, the daily run proposes a pull request that drops it.
 
 Limits cover files, added plus removed lines, total patch bytes and largest
 per-file patch. Binary changes count actual blob bytes. Metrics use simulated

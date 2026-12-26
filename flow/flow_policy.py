@@ -15,6 +15,10 @@ METRICS = {"files", "lines", "patch_bytes", "largest_patch_bytes"}
 # Every reviewer the controller knows how to read and to ask. A policy declares
 # a nonempty subset: the projects that do not use one are not made to wait for it.
 REVIEWERS = {"qodo", "coderabbit"}
+# The GitHub Actions App: a check it reports is a job of a workflow run.
+ACTIONS_APP_ID = 15368
+# What the rulesets below already require of develop or main.
+OWN_CONTEXTS = {"post-commit", "flow-admission", "flow-promotion"}
 
 
 def positive_integer(value, label):
@@ -64,6 +68,8 @@ def validate_policy(policy):
             raise ValueError("review_after_checks must be a nonempty unique subset of promotion_checks")
     if type(promotion_review(policy)) is not bool:
         raise ValueError("promotion_review must be true or false")
+    if "integration_checks" in policy:
+        validate_integration_checks(policy["integration_checks"])
     for kind, context in policy.get("check_sources", {}).items():
         if kind not in checks:
             raise ValueError(f"unknown check source: {kind}")
@@ -82,6 +88,24 @@ def validate_policy(policy):
         if not re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", spec["workflow"]):
             raise ValueError("invalid external E2E workflow")
     return policy
+
+
+def validate_integration_checks(checks):
+    # An empty object would read as a requirement and require nothing.
+    if not isinstance(checks, dict) or not checks:
+        raise ValueError("integration_checks must be a nonempty object of check names and App IDs; "
+                         "to require nothing more, remove the key")
+    for name, app in checks.items():
+        if not name or name != name.strip():
+            raise ValueError(f"integration_checks: {name!r} must be a nonempty name without leading or trailing space")
+        if name in OWN_CONTEXTS:
+            raise ValueError(f"integration_checks: {name} is already set by the flow; remove it")
+        positive_integer(app, f"integration_checks.{name}")
+        # The controller has no Checks: read. A check of another App would read
+        # "required-checks-unreadable" on every pull request, for ever.
+        if app != ACTIONS_APP_ID:
+            raise ValueError(f"integration_checks.{name}: the controller only reads GitHub Actions jobs; "
+                             f"the source must be {ACTIONS_APP_ID}, not {app}")
 
 
 def promotion_review(policy):
@@ -116,6 +140,11 @@ def rulesets(policy, repository_names=None):
         if not repository_names or any(not re.fullmatch(r"[A-Za-z0-9_.-]+", n)
                                        for n in repository_names):
             raise ValueError("organization rules require explicit migrated repository names")
+        # One organization rule covers every enrolled repository: the key of one
+        # would bind its neighbours, and their next run would take it away.
+        if "integration_checks" in policy:
+            raise ValueError("integration_checks cannot go in an organization ruleset shared between repositories; "
+                             "remove the key from this repository's policy")
     def make(name, branches, rules, bypass=()):
         conditions = {"ref_name": {"include": ["refs/heads/" + b for b in branches], "exclude": []}}
         if repository_names is not None:
@@ -134,11 +163,12 @@ def rulesets(policy, repository_names=None):
                   "required_review_thread_resolution": False,
               }}]
     gate_app = policy["gate_app_id"]
-    develop_contexts = ("post-commit", "flow-admission")
+    integration = policy.get("integration_checks", {})
+    develop_contexts = ("post-commit", "flow-admission", *sorted(integration))
     main_contexts = ("post-commit", "flow-promotion", *policy["promotion_checks"])
     return [
         make("flow-develop", ["develop"], common + [required_checks(
-            develop_contexts, {"post-commit": 15368, "flow-admission": gate_app})]),
+            develop_contexts, {"post-commit": ACTIONS_APP_ID, "flow-admission": gate_app, **integration})]),
         make("flow-main", ["main"], common + [required_checks(
             main_contexts, {"post-commit": 15368, "flow-promotion": gate_app,
                             **policy["check_sources"]})]),

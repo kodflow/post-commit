@@ -23,7 +23,7 @@ from flow_api import APIError, GitHub, authorized_label, repository_name
 from flow_core import VOLUME_EXCEPTION, Verdict, admit_integration, admit_promotion
 from flow_evidence import PROVIDERS
 from flow_git import GitError, MergeConflict, Repository
-from flow_policy import limits, load_policy, promotion_review
+from flow_policy import ACTIONS_APP_ID, limits, load_policy, promotion_review
 from flow_paths import excluded
 from flow_reviews import evidence
 from flow_evidence import timestamp
@@ -230,10 +230,6 @@ def promotion_open(open_prs, repo):
 MAX_MERGES = 10
 PASSING = {"success", "skipped", "neutral"}
 WAITING = {"queued", "in_progress", "waiting", "requested", "pending"}
-
-
-# The GitHub Actions App: a check it reports is a job of a workflow run.
-ACTIONS_APP_ID = 15368
 
 
 def required_state(rules, jobs, statuses, own=("flow-admission",)):
@@ -593,8 +589,11 @@ class Controller:
 
     def required_checks(self, pr, policy):
         """develop's required checks on the head. The qualification workflow
-        never counts: off a promotion its jobs are skipped, which reads as passing."""
+        never counts: off a promotion its jobs are skipped, which reads as passing.
+        For the same reason a skipped job never reports an integration check: a
+        title edit may start a run that skips them all, after a red one."""
         sha = pr["head"]["sha"]
+        declared = policy.get("integration_checks", {})
         try:
             rules = self.api.pages(f"repos/{self.repo}/rules/branches/develop")
             statuses = self.api.pages(f"repos/{self.repo}/commits/{sha}/statuses")
@@ -605,7 +604,8 @@ class Controller:
                 if path == policy["qualification_workflow"]:
                     continue
                 jobs.extend(dict(job, path=path) for job in
-                            self.api.pages(f"repos/{self.repo}/actions/runs/{run['id']}/jobs", "jobs"))
+                            self.api.pages(f"repos/{self.repo}/actions/runs/{run['id']}/jobs", "jobs")
+                            if job.get("conclusion") != "skipped" or job.get("name") not in declared)
         except APIError as error:
             if error.status == 403:
                 return "required-checks-unreadable"
