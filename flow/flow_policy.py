@@ -69,7 +69,7 @@ def validate_policy(policy):
     if type(promotion_review(policy)) is not bool:
         raise ValueError("promotion_review must be true or false")
     if "integration_checks" in policy:
-        validate_integration_checks(policy["integration_checks"])
+        validate_integration_checks(policy["integration_checks"], checks)
     for kind, context in policy.get("check_sources", {}).items():
         if kind not in checks:
             raise ValueError(f"unknown check source: {kind}")
@@ -90,7 +90,7 @@ def validate_policy(policy):
     return policy
 
 
-def validate_integration_checks(checks):
+def validate_integration_checks(checks, promotion_checks):
     # An empty object would read as a requirement and require nothing.
     if not isinstance(checks, dict) or not checks:
         raise ValueError("integration_checks must be a nonempty object of check names and App IDs; "
@@ -100,6 +100,14 @@ def validate_integration_checks(checks):
             raise ValueError(f"integration_checks: {name!r} must be a nonempty name without leading or trailing space")
         if name in OWN_CONTEXTS:
             raise ValueError(f"integration_checks: {name} is already set by the flow; remove it")
+        # Neither is ever reported on a pull request to develop: all of them
+        # would wait for ever, the one that removes the key included.
+        if name in promotion_checks:
+            raise ValueError(f"integration_checks: {name} is a promotion check, never read on develop; "
+                             "name the job that runs there")
+        if "${{" in name:
+            raise ValueError(f"integration_checks: {name!r} is the raw name of a matrix; "
+                             "write the name GitHub shows, such as [lint]")
         positive_integer(app, f"integration_checks.{name}")
         # The controller has no Checks: read. A check of another App would read
         # "required-checks-unreadable" on every pull request, for ever.

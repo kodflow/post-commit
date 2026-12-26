@@ -15,7 +15,8 @@ policy is on main) it reads the installed state and makes sure that:
 - the flow:merge / flow:correction / flow:policy / flow:volume labels exist;
 - the producer-dependent rulesets (flow-develop, flow-main, flow-writer) are
   reconciled once the managed files pinned in the installed policy match on
-  both branches. A required check is still never installed before its producer.
+  both branches. Their required checks are never installed before their
+  producer, except integration_checks: nothing proves that those jobs exist.
 
 Default is a dry run that reports drift; --check exits non-zero on drift;
 --apply repairs it. Unrelated rulesets and settings are left alone.

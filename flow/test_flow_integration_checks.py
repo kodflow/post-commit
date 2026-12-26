@@ -54,6 +54,13 @@ class PolicyKeyTests(unittest.TestCase):
         for name in ("post-commit", "flow-admission", "flow-promotion"):
             self.refuse({"[lint]": 15368, name: 15368}, f"integration_checks: {name} is already .*remove it")
 
+    def test_a_name_nothing_reports_on_develop_is_refused(self):
+        # Every pull request would wait for ever, the one removing the key included.
+        for name in ("ci-lint", "ci-unit", "ci-heavy"):
+            self.refuse({"[lint]": 15368, name: 15368}, f"integration_checks: {name} is a promotion check.*name the job")
+        for name in ("[${{ matrix.lane }}]", "${{ matrix.lane }}"):
+            self.refuse({name: 15368}, "integration_checks: .*raw name of a matrix.*GitHub shows")
+
     def test_a_source_is_a_positive_integer(self):
         for value in (0, -1, "15368", 15368.0, True, None, [15368]):
             self.refuse({"[lint]": value}, r"integration_checks\.\[lint\] must be a positive integer")
@@ -87,25 +94,33 @@ class RuleTests(unittest.TestCase):
 
 class API(ProjectAPI):
     """develop carries the rule of the project's policy; runs maps a workflow run
-    (id, path) to its jobs."""
+    (id, path) to its jobs, every attempt included. As GitHub does, a listing
+    returns the last attempt unless filter=all asks for them all."""
 
     def __init__(self, project):
         super().__init__(project)
-        self.runs = {(1, ".github/workflows/post-commit.yml"): GREEN}
+        self.runs, self.job_queries = {(1, ".github/workflows/post-commit.yml"): GREEN}, []
+
+    @staticmethod
+    def attempt(jobs):
+        return max((job.get("run_attempt", 1) for job in jobs), default=1)
 
     def pages(self, endpoint, field=None, parameters=None):
         if endpoint == "repos/a/b/rules/branches/develop":
             return rulesets(self.project.policy)[0]["rules"]
         if endpoint == "repos/a/b/actions/runs":
-            return [{"id": number, "path": path} for number, path in self.runs]
+            return [{"id": number, "path": path, "run_attempt": self.attempt(jobs)}
+                    for (number, path), jobs in self.runs.items()]
         for (number, _), jobs in self.runs.items():
             if endpoint == f"repos/a/b/actions/runs/{number}/jobs":
-                return jobs
+                self.job_queries.append(parameters)
+                return [{"run_id": number, "run_attempt": 1} | job for job in jobs
+                        if parameters == {"filter": "all"} or job.get("run_attempt", 1) == self.attempt(jobs)]
         return super().pages(endpoint, field, parameters)
 
 
-def lint(number, conclusion, status="completed"):
-    return {"id": number, "name": "[lint]", "status": status, "conclusion": conclusion}
+def lint(number, conclusion, status="completed", attempt=1):
+    return {"id": number, "name": "[lint]", "status": status, "conclusion": conclusion, "run_attempt": attempt}
 
 
 class ControllerTests(unittest.TestCase):
@@ -136,9 +151,9 @@ class ControllerTests(unittest.TestCase):
                 (self.PENDING, [lint(5, None, "in_progress")]),
                 (self.PENDING, [lint(5, None, "queued")]),
                 # Another attempt: the latest job decides, in both directions.
-                (self.MERGED, [lint(5, "failure"), lint(6, "success")]),
-                (self.FAILED, [lint(5, "success"), lint(6, "failure")]),
-                (self.PENDING, [lint(5, "failure"), lint(6, None, "in_progress")])):
+                (self.MERGED, [lint(5, "failure"), lint(6, "success", attempt=2)]),
+                (self.FAILED, [lint(5, "success"), lint(6, "failure", attempt=2)]),
+                (self.PENDING, [lint(5, "failure"), lint(6, None, "in_progress", attempt=2)])):
             with self.subTest(jobs=jobs):
                 self.assertEqual(self.verdict(jobs, **LINT), expected)
 
@@ -151,6 +166,49 @@ class ControllerTests(unittest.TestCase):
                                 (self.PENDING, [lint(5, None, "in_progress")])):
             with self.subTest(first=first):
                 self.assertEqual(self.verdict(first, skipped, **LINT), expected)
+
+    def test_a_red_survives_a_new_attempt_that_skips_the_job(self):
+        # GitHub lists the last attempt only, where the red is no longer.
+        rerun = [lint(20, "failure"), lint(30, "skipped", attempt=2)]
+        self.assertEqual(self.verdict([lint(10, "success")], rerun, **LINT), self.FAILED)
+        self.assertEqual(self.verdict(rerun, **LINT), self.FAILED)
+
+    def test_other_names_only_read_the_last_attempt(self):
+        def post_commit(number, conclusion, attempt):
+            return dict(GREEN[0], id=number, conclusion=conclusion, run_attempt=attempt)
+        for expected, jobs in (
+                (self.MERGED, [post_commit(1, "failure", 1), post_commit(2, "success", 2)]),
+                # The new attempt does not list it yet: the old green is not read.
+                (self.PENDING, [post_commit(1, "success", 1), dict(GREEN[0], id=2, name="other", run_attempt=2)])):
+            for options in ({}, LINT):
+                with self.subTest(expected=expected, **options):
+                    api = self.lot([lint(5, "success")], **options)
+                    api.runs[(1, ".github/workflows/post-commit.yml")] = jobs
+                    result = play(api)[0][1]
+                    self.assertEqual((result["reason"], result["merged"]), expected)
+
+    def test_every_attempt_is_only_asked_for_with_the_key(self):
+        for options, query in (({}, None), (LINT, {"filter": "all"})):
+            api = self.lot([lint(5, "success")], **options)
+            play(api)
+            self.assertEqual(api.job_queries, [query, query])
+
+    def test_two_jobs_of_that_name_in_one_attempt_are_unreadable(self):
+        for one, other in (("failure", "success"), ("success", "failure"), ("success", "success")):
+            jobs = [lint(5, one), lint(6, other)]
+            with self.subTest(one=one, other=other):
+                self.assertEqual(self.verdict(jobs, **LINT), self.UNREADABLE)
+                self.assertEqual(self.verdict(jobs), self.MERGED)
+        # Skipped jobs prove nothing, so they do not compete either.
+        self.assertEqual(self.verdict([lint(5, "success"), lint(6, "skipped")], **LINT), self.MERGED)
+        # post-commit keeps today's reading: the latest job decides.
+        api = self.lot([lint(5, "success")], **LINT)
+        api.runs[(1, ".github/workflows/post-commit.yml")] = [dict(GREEN[0], conclusion="failure"), dict(GREEN[0], id=2)]
+        self.assertEqual(play(api)[0][1]["reason"], self.MERGED[0])
+
+    def test_two_runs_of_one_workflow_are_not_two_jobs(self):
+        self.assertEqual(self.verdict([lint(5, "failure")], [lint(6, "success")], **LINT), self.MERGED)
+        self.assertEqual(self.verdict([lint(5, "success")], [lint(6, "failure")], **LINT), self.FAILED)
 
     def test_two_workflows_reporting_it_are_unreadable(self):
         api = self.lot([lint(5, "success")], **LINT)

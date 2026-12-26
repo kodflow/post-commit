@@ -232,7 +232,7 @@ PASSING = {"success", "skipped", "neutral"}
 WAITING = {"queued", "in_progress", "waiting", "requested", "pending"}
 
 
-def required_state(rules, jobs, statuses, own=("flow-admission",)):
+def required_state(rules, jobs, statuses, own=("flow-admission",), single=()):
     """What develop's required checks say about a head, before asking to merge.
 
     The kodflow-ci App does not hold Checks: read, so check runs are read the
@@ -241,7 +241,8 @@ def required_state(rules, jobs, statuses, own=("flow-admission",)):
     by job name (two workflows reporting it: unreadable); an unpinned context
     through the commit statuses, then the jobs. A context pinned to another
     App cannot be read that way: "required-checks-unreadable", and nothing is merged. The latest
-    report decides. The controller's own context is excluded: it is posted
+    report decides. A name in single must be one job per attempt of a run:
+    twice is unreadable. The controller's own context is excluded: it is posted
     just before the merge. "" means every required check passed.
     """
     pending = failed = unreadable = False
@@ -250,7 +251,8 @@ def required_state(rules, jobs, statuses, own=("flow-admission",)):
         matching = [job for job in jobs if job.get("name") == context]
         if not matching:
             return False
-        if len({job.get("path") for job in matching}) > 1:
+        attempts = {(job.get("run_id"), job.get("run_attempt")) for job in matching}
+        if len({job.get("path") for job in matching}) > 1 or (context in single and len(attempts) < len(matching)):
             unreadable = True
             return True
         latest = max(matching, key=lambda job: job.get("id", 0))
@@ -591,7 +593,9 @@ class Controller:
         """develop's required checks on the head. The qualification workflow
         never counts: off a promotion its jobs are skipped, which reads as passing.
         For the same reason a skipped job never reports an integration check: a
-        title edit may start a run that skips them all, after a red one."""
+        title edit may start a run that skips them all, after a red one. A new
+        attempt may skip it too, and GitHub then lists the red no more: with the
+        key every attempt is read, and other names keep the last one only."""
         sha = pr["head"]["sha"]
         declared = policy.get("integration_checks", {})
         try:
@@ -603,14 +607,18 @@ class Controller:
                 path = run.get("path", "").split("@")[0]
                 if path == policy["qualification_workflow"]:
                     continue
-                jobs.extend(dict(job, path=path) for job in
-                            self.api.pages(f"repos/{self.repo}/actions/runs/{run['id']}/jobs", "jobs")
-                            if job.get("conclusion") != "skipped" or job.get("name") not in declared)
+                listed = self.api.pages(f"repos/{self.repo}/actions/runs/{run['id']}/jobs", "jobs",
+                                        *([{"filter": "all"}] if declared else []))
+                if declared:
+                    listed = [job for job in listed if (
+                        job.get("conclusion") != "skipped" if job.get("name") in declared
+                        else job.get("run_attempt") == run.get("run_attempt"))]
+                jobs.extend(dict(job, path=path) for job in listed)
         except APIError as error:
             if error.status == 403:
                 return "required-checks-unreadable"
             raise
-        return required_state(rules, jobs, statuses)
+        return required_state(rules, jobs, statuses, single=declared)
 
     def merge(self, pr, result):
         """PUT the merge; False stops the repository. A refusal GitHub states is

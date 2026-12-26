@@ -122,28 +122,41 @@ The key is optional; absent, nothing changes. Each entry is the job name GitHub
 shows and the App that reports it. The names join the required checks of
 `flow-develop`; `flow-main` and `flow-writer` do not change, and a promotion does
 not read them. Refused: an empty object, the contexts the flow sets itself
-(`post-commit`, `flow-admission`, `flow-promotion`), and any App but GitHub Actions
-(15368), because the controller reads nothing else.
+(`post-commit`, `flow-admission`, `flow-promotion`), the names in
+`promotion_checks`, the raw name of a matrix (`${{ … }}`), and any App but GitHub
+Actions (15368): the controller cannot read a check pinned to another one.
 
-- **What passes**: the latest job of that name on the head, at success. Red reads
-  `required-checks-failed`; absent or running, `required-checks-pending`. A
-  skipped job is ignored, so it neither hides an earlier red nor counts as a
-  green: GitHub alone would accept it.
+- **What passes**: the latest job of that name on the head, at success or
+  neutral. Red reads `required-checks-failed`; absent or running,
+  `required-checks-pending`. A skipped job is ignored, in a new run as in a new
+  attempt, so it neither hides an earlier red nor counts as a green: GitHub alone
+  would accept it.
 - **Which job**: one that a `pull_request` run reports on every pull request to
-  develop, from a single workflow, and not the qualification workflow, which is
-  never read there. Behind a `paths` filter, the others would wait forever.
-  Nothing checks that the job exists: see it green on develop first.
+  develop. It must be the only job of that name, in a single workflow
+  (`required-checks-unreadable` otherwise). List that workflow in
+  `managed_files`, or a pull request may empty it without `flow:policy`. Behind a
+  `paths` filter, the other pull requests would wait forever. Nothing checks that
+  the job exists: see it green on develop first.
+- **Not the qualification workflow**: it is never read for develop. If it has a
+  job of the same name, a pull request opened against main by mistake and
+  retargeted carries both, and GitHub may refuse it until a new commit.
 - **Before merging it**: a refused value on `main` stops the controller for that
   project, repairs included. Run
-  `python flow/flow_cli.py rulesets --policy .github/flow-policy.json` first.
+  `python flow/flow_cli.py rulesets --policy .github/flow-policy.json` first. For
+  a repository of an organization, add `--organization-repositories <name>`,
+  without the owner: only then does the command refuse the key as the daily run
+  would.
 - **When**: the policy is read on the project's `main`. Once the key is there and
   the managed files match on both branches, the daily `enforce.yml` run installs
-  the rule by itself: approve the key before promoting it.
+  the rule by itself: approve the key before promoting it. Until then nothing
+  more is required, and the controller does not say so.
 - **Going back**: remove the key and promote. The next daily run, or
-  `flow_guarantee.py --apply`, restores the two contexts. That pull request needs
-  the check too: if it can no longer pass, an administrator first removes it from
-  the `flow-develop` ruleset, and promotes the removal before the next daily run
-  puts it back.
+  `flow_guarantee.py --apply`, restores the two contexts. The pull request that
+  removes the key needs the check too: if it can no longer pass, an administrator
+  first removes it from the `flow-develop` ruleset, and that pull request must
+  enter develop before the next daily run puts it back. The promotion does not
+  read it; other pull requests to develop wait until the promotion and the daily
+  run after it.
 - **Organizations**: an organization ruleset is shared between repositories, so
   the key is refused there and that repository's rules are left as they are, with
   an error in the run. Repository rulesets, the fallback, accept it.
