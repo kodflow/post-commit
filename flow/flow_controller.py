@@ -618,9 +618,11 @@ class Controller:
                 listed = self.api.pages(f"repos/{self.repo}/actions/runs/{run['id']}/jobs", "jobs",
                                         *([{"filter": "all"}] if declared else []))
                 if declared:
+                    # The run was read first: a re-run since shows in its jobs only.
+                    last = max([run.get("run_attempt", 1), *(job.get("run_attempt", 1) for job in listed)])
                     listed = [job for job in listed if (
                         job.get("conclusion") != "skipped" and not copied(job) if job.get("name") in declared
-                        else job.get("run_attempt") == run.get("run_attempt"))]
+                        else job.get("run_attempt", 1) == last)]
                 jobs.extend(dict(job, path=path) for job in listed)
         except APIError as error:
             if error.status == 403:
