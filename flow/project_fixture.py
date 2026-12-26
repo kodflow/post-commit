@@ -94,8 +94,11 @@ class ProjectAPI(LabelAPI):
         if match := re.fullmatch(r"repos/a/b/contents/([^?]+)\?ref=(\w+)", endpoint):
             if match[1] in self.failures and match[2] != "main":
                 raise APIError(endpoint, self.failures[match[1]])
-            if not self.project.git("ls-tree", match[2], "--", match[1]):
+            entry = self.project.git("ls-tree", match[2], "--", match[1])
+            if not entry:
                 raise APIError(endpoint, 404)
+            if entry.startswith("040000"):
+                return [{"type": "file", "path": match[1] + "/x"}]
             data = subprocess.run(["git", "-C", str(self.project.path), "show", f"{match[2]}:{match[1]}"],
                                   check=True, capture_output=True).stdout
             return {"encoding": "base64", "size": len(data), "content": base64.b64encode(data).decode(),

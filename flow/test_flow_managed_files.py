@@ -163,6 +163,14 @@ class DeletionTests(ManagedCase):
         # Above contents()' size limit, on develop and so in the lot.
         self.refused(self.lot(self.develop("x" * (1024 * 1024 + 1)), {"feature": "x\n"}), INVALID, MANAGED)
 
+    def test_a_file_become_a_directory_refuses_and_the_next_lot_is_evaluated(self):
+        for label in (None, ADMIN):
+            project = self.project()
+            project.commit("next", {"feature": "x\n"}, "develop")
+            api = self.lot(project, {MANAGED: None, MANAGED + "/x": "x\n"}, label=label).propose(2, "next")
+            results, _ = play(api)
+            self.assertEqual((results[1]["reason"], results[1]["violations"], api.merged), (INVALID, (MANAGED,), [2]))
+
 
 class PromotionTests(ManagedCase):
     def promotion(self, files, label=None):

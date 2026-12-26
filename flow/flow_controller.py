@@ -37,6 +37,8 @@ def blob_sha(content):
 
 def contents(api, repo, path, ref):
     result = api.request("GET", f"repos/{repo}/contents/{path}?ref={ref}")
+    if not isinstance(result, dict):
+        raise ValueError("managed configuration path is a directory")
     if result.get("encoding") != "base64" or result.get("size", 0) > 1024 * 1024:
         raise ValueError("managed configuration must be a small base64 text blob")
     data = base64.b64decode(result["content"])
