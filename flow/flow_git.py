@@ -123,7 +123,9 @@ class Repository:
             largest = max(largest, size_bytes)
         return Volume(files, lines, patch_bytes, largest)
 
-    def simulate(self, main, develop, head, providers):
+    def simulate(self, main, develop, head, providers, *, measure=True):
+        """Merge head into develop. Without measure, conflicts are the only answer:
+        metrics starts one git process per changed file, twice per candidate."""
         if not providers:
             raise ValueError("at least one reviewer policy is required")
         if any(not isinstance(patterns, (tuple, list)) or
@@ -132,6 +134,8 @@ class Repository:
             raise ValueError("review exclusions must be lists of nonempty glob patterns")
         main, develop, head = (self.commit(ref) for ref in (main, develop, head))
         merged = self.merge_tree(develop, head)
+        if not measure:
+            return Snapshot(main, develop, head, merged, {}, {})
         # Compute the actual PR merge-base on both sides of the proposed merge.
         # A synthetic commit preserves the ancestry of a feature which already
         # contains a main hotfix. No rebase or base update is required here.

@@ -113,7 +113,8 @@ class Case:
             commit=lambda ref: {"main": "m", "develop": "d", "candidate": self.candidate}[ref],
             is_ancestor=lambda older, newer: True, simulate=simulate,
             metrics=lambda base, head, patterns: self.promotion,
-            git=lambda *args: SimpleNamespace(stdout=b"mb\n" if args[0] == "merge-base" else b"a.go\0"))
+            git=lambda *args: SimpleNamespace(
+                stdout=b"mb\n" if args[0] == "merge-base" else b"" if self.managed == "pinned" else b"a.go\0"))
 
     def run(self):
         controller = self.controller = Controller(self.api, "a/b", apply=True)
