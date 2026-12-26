@@ -7,7 +7,7 @@ from dataclasses import asdict
 
 from flow_core import admit_integration
 from flow_git import GitError, Repository
-from flow_policy import limits, load_policy, rulesets
+from flow_policy import limits, load_policy, promotion_review, rulesets
 
 
 def main(argv=None):
@@ -33,11 +33,13 @@ def main(argv=None):
             return 0
         repository = Repository(args.repo)
         snapshot = repository.simulate(args.main, args.develop, args.head, {
-            name: item["exclude"] for name, item in policy["reviewers"].items()})
+            name: item["exclude"] for name, item in policy["reviewers"].items()},
+            measure=promotion_review(policy))
         verdict = admit_integration(
             snapshot.before, snapshot.after, limits(policy),
             promotion_open=args.promotion_open,
             correction_authorized=args.authorized_correction,
+            volume_ceiling=promotion_review(policy),
         )
         # Catch a local ref moving during simulation. The future merge
         # controller must repeat this check in its serialized transaction.

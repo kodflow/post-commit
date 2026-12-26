@@ -62,6 +62,8 @@ def validate_policy(policy):
                 or any(not isinstance(c, str) or c not in checks for c in early)
                 or len(early) != len(set(early))):
             raise ValueError("review_after_checks must be a nonempty unique subset of promotion_checks")
+    if type(promotion_review(policy)) is not bool:
+        raise ValueError("promotion_review must be true or false")
     for kind, context in policy.get("check_sources", {}).items():
         if kind not in checks:
             raise ValueError(f"unknown check source: {kind}")
@@ -80,6 +82,11 @@ def validate_policy(policy):
         if not re.fullmatch(r"\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml", spec["workflow"]):
             raise ValueError("invalid external E2E workflow")
     return policy
+
+
+def promotion_review(policy):
+    """False: the CI alone qualifies a promotion, and volumes are never measured."""
+    return policy.get("promotion_review", True)
 
 
 def limits(policy):

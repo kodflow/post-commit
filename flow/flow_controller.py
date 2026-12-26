@@ -23,7 +23,7 @@ from flow_api import APIError, GitHub, authorized_label, repository_name
 from flow_core import VOLUME_EXCEPTION, Verdict, admit_integration, admit_promotion
 from flow_evidence import PROVIDERS
 from flow_git import GitError, MergeConflict, Repository
-from flow_policy import limits, load_policy
+from flow_policy import limits, load_policy, promotion_review
 from flow_paths import excluded
 from flow_reviews import evidence
 from flow_evidence import timestamp
@@ -37,6 +37,8 @@ def blob_sha(content):
 
 def contents(api, repo, path, ref):
     result = api.request("GET", f"repos/{repo}/contents/{path}?ref={ref}")
+    if not isinstance(result, dict):
+        raise ValueError("managed configuration path is a directory")
     if result.get("encoding") != "base64" or result.get("size", 0) > 1024 * 1024:
         raise ValueError("managed configuration must be a small base64 text blob")
     data = base64.b64decode(result["content"])
@@ -112,12 +114,17 @@ def validation_receipt(api, repo, pr, policy):
     running = run["status"] != "completed"
     # A running run is read only for a policy that asks for the review after
     # some checks; its partial results always come with validation-running,
-    # which nothing may merge on.
-    if running and not policy.get("review_after_checks"):
+    # which nothing may merge on. No review to ask for: nothing to read early.
+    if running and not (promotion_review(policy) and policy.get("review_after_checks")):
         return {}, "validation-running"
     attempt = run.get("run_attempt", 1)
     artifacts = api.pages(f"repos/{repo}/actions/runs/{run['id']}/artifacts", "artifacts")
-    artifacts = [a for a in artifacts if a["name"] == f"flow-candidate-{attempt}" and not a.get("expired")]
+    # A partial re-run raises run_attempt without running flow-candidate again:
+    # the last receipt written up to this attempt is still this candidate's.
+    written = [(int(match[1]), a) for a in artifacts if not a.get("expired")
+               and (match := re.fullmatch(r"flow-candidate-([1-9][0-9]*)", a["name"])) and int(match[1]) <= attempt]
+    receipt_attempt = max((number for number, _ in written), default=0)
+    artifacts = [a for number, a in written if number == receipt_attempt]
     if len(artifacts) != 1 or artifacts[0].get("size_in_bytes", 0) > 65536:
         return {}, "validation-running" if running and not artifacts else "candidate-receipt-missing"
     raw = api.request("GET", f"repos/{repo}/actions/artifacts/{artifacts[0]['id']}/zip", raw=True)
@@ -132,7 +139,7 @@ def validation_receipt(api, repo, pr, policy):
         return {}, "candidate-receipt-invalid"
     expected = {"version": 1, "pr": pr["number"], "head": pr["head"]["sha"],
                 "base": pr["base"]["sha"], "merge": pr["merge_commit_sha"],
-                "run_id": run["id"], "attempt": attempt}
+                "run_id": run["id"], "attempt": receipt_attempt}
     if receipt != expected:
         return {}, "stale-validation"
     jobs = api.pages(f"repos/{repo}/actions/runs/{run['id']}/attempts/{attempt}/jobs", "jobs")
@@ -448,18 +455,35 @@ class Controller:
             raise ValueError("policy changed during evaluation")
         maintenance = authorized_label(self.api, self.repo, pr, "flow:policy", admin_only=True)
         used = self.authorizations[pr["number"]] = {"flow:policy"} if maintenance else set()
+        # False: the CI alone qualifies a promotion. Volumes only keep a promotion
+        # readable by its reviewer, so nothing is measured on either target.
+        reviewed = promotion_review(policy)
         # Read on this PR only: a promotion never inherits the exception of a
-        # pull request it carries.
-        oversize = authorized_label(self.api, self.repo, pr, "flow:volume", admin_only=True)
+        # pull request it carries. Without ceilings it has nothing to lift.
+        oversize = reviewed and authorized_label(self.api, self.repo, pr, "flow:volume", admin_only=True)
+        # A lot answers for what it changes, and its head alone does not say it:
+        # develop may be ahead of main's pins, and a head at the pin may undo
+        # that. Every path is judged on the simulated merge below. A promotion
+        # is compared with the pins here.
+        lot, unproven = pr["base"]["ref"] == "develop", []
         for path, expected in {**policy["managed_files"], ".github/flow-policy.json": policy_blob}.items():
             try:
                 _, actual = contents(self.api, self.repo, path, head)
-            except APIError:
-                return context, Verdict(False, "managed-policy-file-missing", (path,)), None
+            except APIError as error:
+                refusal = Verdict(False, "managed-policy-file-missing", (path,))
+                # Only a 404 says the file is gone. The policy itself never may be.
+                if error.status != 404 or path == ".github/flow-policy.json" or not (maintenance or lot):
+                    return context, refusal, None
+                if not maintenance:
+                    unproven.append(refusal)
+                continue
             except (ValueError, TypeError, KeyError):
                 return context, Verdict(False, "managed-policy-file-invalid", (path,)), None
-            if actual != expected and not maintenance:
-                return context, Verdict(False, "managed-policy-file-changed", (path,)), None
+            if not maintenance and (lot or actual != expected):
+                refusal = Verdict(False, "managed-policy-file-changed", (path,))
+                if not lot:
+                    return context, refusal, None
+                unproven.append(refusal)
         with self.candidate_directory() as directory:
             remaining = self.remaining()
             # An exhausted budget starts no fetch; a positive one bounds it.
@@ -486,18 +510,34 @@ class Controller:
                 if correction:
                     used.add("flow:correction")
                 try:
-                    snapshot = git.simulate(main, develop, head, providers)
+                    snapshot = (git.simulate(main, develop, head, providers) if reviewed
+                                else git.simulate(main, develop, head, providers, measure=False))
                 except MergeConflict:
                     return context, admit_integration({}, {}, caps, promotion_open=False,
                                                       correction_authorized=False, conflicts=True), None
+                for refusal in unproven:
+                    # Empty only when the merge keeps develop's mode and blob, or
+                    # its absence. fresh() stops the merge if develop moves.
+                    if git.git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", develop,
+                               snapshot.merged_tree, "--", ":(literal)" + refusal.violations[0]).stdout:
+                        return context, refusal, None
                 verdict = admit_integration(snapshot.before, snapshot.after, caps,
                     promotion_open=promotion_open(open_prs, self.repo), correction_authorized=correction,
-                    volume_authorized=oversize)
+                    volume_authorized=oversize, volume_ceiling=reviewed)
                 if verdict.reason == VOLUME_EXCEPTION:
                     used.add("flow:volume")
             else:
                 if pr["head"]["ref"] != "develop" or (pr["head"].get("repo") or {}).get("full_name") != self.repo or head != develop:
                     return context, Verdict(False, "invalid-promotion-source"), None
+                if not reviewed:
+                    checks, validation_error = validation_receipt(self.api, self.repo, pr, policy)
+                    _, merge_block = review_gate(policy, checks, validation_error)
+                    if merge_block:
+                        return context, Verdict(False, merge_block), None
+                    return context, admit_promotion(head=head, base=main, source_repository=self.repo,
+                        repository=self.repo, source_branch="develop", volumes={}, limits=caps, reviews={},
+                        checks=checks, required_checks=tuple(policy["promotion_checks"]),
+                        review_required=False), (main, develop)
                 statuses = self.api.pages(f"repos/{self.repo}/commits/{head}/statuses")
                 merge_base = git.git("merge-base", main, head).stdout.decode().strip()
                 volumes = {name: git.metrics(merge_base, head, patterns) for name, patterns in providers.items()}

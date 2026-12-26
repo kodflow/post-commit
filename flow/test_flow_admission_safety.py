@@ -4,6 +4,7 @@ statut jamais laissé à success sans fusion, fusion visible avant la suivante."
 import json
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from flow_api import APIError
@@ -159,6 +160,8 @@ class EndToEndTests(unittest.TestCase):
                 simulated.append((head, develop))
                 volume = {name: Volume(1, 1, 1, 1) for name in providers}
                 return Snapshot(main, develop, head, "tree", volume, volume)
+            def git(self, *args):
+                return SimpleNamespace(stdout=b"")
         current = [0]
         controller = Controller(api, "a/b", apply=True)
         real_evaluate = controller.evaluate
