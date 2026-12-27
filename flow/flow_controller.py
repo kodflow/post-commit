@@ -102,8 +102,51 @@ def unresolved_threads(api, repo, number):
     raise ValueError("review threads pagination limit reached")
 
 
+COMMIT_ID = re.compile(r"[0-9a-f]{40}")
+
+
+def trial_tree(api, repo, sha, base, head):
+    """Tree of a trial merge commit as GitHub stores it, None on any doubt.
+
+    sha may come from an artifact: only a full commit id reaches the path.
+    GitHub's trial commit has the base as first parent and the head as second;
+    any other shape is not the merge this pull request would make.
+    """
+    if not isinstance(sha, str) or not COMMIT_ID.fullmatch(sha):
+        return None
+    try:
+        commit = api.request("GET", f"repos/{repo}/git/commits/{sha}")
+        found, tree = commit["sha"], commit["tree"]["sha"]
+        parents = [parent["sha"] for parent in commit["parents"]]
+    except (APIError, OSError, ValueError, KeyError, TypeError):
+        return None
+    if found != sha or parents != [base, head] or not isinstance(tree, str) or not COMMIT_ID.fullmatch(tree):
+        return None
+    return tree
+
+
+def same_trial(api, repo, pr, tested):
+    """Whether the commit the CI tested carries what the PR would merge now.
+
+    GitHub recreates the trial commit, under a new SHA, without any change of
+    content. The SHA then says nothing: base, head and tree do.
+    """
+    current = pr.get("merge_commit_sha")
+    if not current:
+        return False
+    if tested == current:
+        return True
+    base, head = pr["base"]["sha"], pr["head"]["sha"]
+    tree = trial_tree(api, repo, tested, base, head)
+    return tree is not None and tree == trial_tree(api, repo, current, base, head)
+
+
 def validation_receipt(api, repo, pr, policy):
-    """Pair current PR SHA/base with immutable metadata from the selected CI run."""
+    """Pair current PR SHA/base with immutable metadata from the selected CI run.
+
+    Every field of the receipt is compared exactly, except the trial merge
+    commit: another SHA stands when same_trial() proves the same tree.
+    """
     workflow = policy["qualification_workflow"]
     runs = api.pages(f"repos/{repo}/actions/runs", "workflow_runs", {
         "head_sha": pr["head"]["sha"], "event": "pull_request"})
@@ -137,10 +180,11 @@ def validation_receipt(api, repo, pr, policy):
             receipt = json.loads(archive.read("flow-candidate.json"))
     except (ValueError, zipfile.BadZipFile, RuntimeError, NotImplementedError):
         return {}, "candidate-receipt-invalid"
+    tested = receipt.get("merge") if isinstance(receipt, dict) else None
     expected = {"version": 1, "pr": pr["number"], "head": pr["head"]["sha"],
-                "base": pr["base"]["sha"], "merge": pr["merge_commit_sha"],
+                "base": pr["base"]["sha"], "merge": tested,
                 "run_id": run["id"], "attempt": receipt_attempt}
-    if receipt != expected:
+    if receipt != expected or not same_trial(api, repo, pr, tested):
         return {}, "stale-validation"
     jobs = api.pages(f"repos/{repo}/actions/runs/{run['id']}/attempts/{attempt}/jobs", "jobs")
     result = {}
@@ -152,7 +196,7 @@ def validation_receipt(api, repo, pr, policy):
     if running:
         return result, "validation-running"
     if policy.get("external_e2e") and all(result.get(c) == "success" for c in policy["promotion_checks"]):
-        error = external_e2e_receipt(api, repo, pr["merge_commit_sha"], run, jobs, policy["external_e2e"])
+        error = external_e2e_receipt(api, repo, tested, run, jobs, policy["external_e2e"])
         if error:
             return {}, error
     return result, ""
