@@ -1867,7 +1867,7 @@ grep '^pr ready' "$fx/calls.log" | cmp -s - <(printf 'pr ready %s --undo\npr rea
 cp "$STUB" "$fx/$S/branch.yml"; : > "$fx/$S/pr_draft"; : > "$fx/$S/ready_fails"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
 [ "$rc" -eq 1 ] && grep -q 'sync not marked ready again' <<< "$EOUT"; eok "...left a draft by a failure of ready: an error" $?
 rm "$fx/$S/ready_fails"; : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"
-[ ! -e "$fx/$S/pr_draft" ] && [ "$(grep '^pr ready' "$fx/calls.log")" = "pr ready $OPEN" ]; eok "...and the next run marks it ready" $?
+! test -e "$fx/$S/pr_draft" && grep '^pr ready' "$fx/calls.log" | cmp -s - <(printf 'pr ready %s\n' "$OPEN"); eok "...and the next run marks it ready" $?
 : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"
 ! grep -qE '^pr ready|-X PATCH' "$fx/calls.log"; eok "...once it is there and current: left as it is" $?
 fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; EOUT="$(erun "$fx" $S)"
