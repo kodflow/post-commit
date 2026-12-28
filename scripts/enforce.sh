@@ -1062,6 +1062,20 @@ PY
     [ "$t_fail" -eq 0 ]; exit $?
 fi
 
+# Whether the flow keeps the rules of a repository: it has a version 1 profile,
+# or its default branch holds a version 2 policy. A failed read is reported and
+# reads as no.
+on_flow() {   # on_flow <registry> <owner/repo> <default-branch>
+    local raw
+    python3 -c 'import json,sys; sys.exit(sys.argv[2] not in json.load(open(sys.argv[1]))["projects"])' "$1" "$2" && return 0
+    if ! raw="$(gh api "repos/$2/contents/.github/flow-policy.json?ref=$3" --jq .content 2>"$WORKDIR/on-flow.err")"; then
+        # The audit reports this one itself, without a private name.
+        $AUDIT || grep -q 'HTTP 404' "$WORKDIR/on-flow.err" || FLEET_ERRORS+=("$2: flow policy unreadable")
+        return 1
+    fi
+    [ "$(printf '%s' "$raw" | base64 -d 2>/dev/null | jq -r '.version' 2>/dev/null)" = 2 ]
+}
+
 report_fleet_errors() {   # -> 1 when part of the fleet was not looked at
     [ "${#FLEET_ERRORS[@]}" -gt 0 ] || return 0
     echo ""
@@ -1136,7 +1150,7 @@ if $AUDIT; then
         [ "$FLOW_STATE" = error:read ] && audit_error "$repo" "flow policy unreadable"
         if $FLOW; then
             flow_registry="$SCRIPT_DIR/../flow/projects.json"
-            if python3 -c 'import json,sys; sys.exit(sys.argv[2] not in json.load(open(sys.argv[1]))["projects"])' "$flow_registry" "$repo"; then
+            if on_flow "$flow_registry" "$repo" "$db"; then
                 flow_report="$(python3 "$SCRIPT_DIR/../flow/flow_guarantee.py" --registry "$flow_registry" --check -- "$repo")" \
                     || audit_error "$repo" "flow guarantee drift"
                 $hidden || printf '%s\n' "$flow_report"
@@ -1227,7 +1241,7 @@ for repo in "${TARGETS[@]}"; do
     fi
     if $FLOW; then
         flow_registry="$SCRIPT_DIR/../flow/projects.json"
-        if python3 -c 'import json,sys; sys.exit(sys.argv[2] not in json.load(open(sys.argv[1]))["projects"])' "$flow_registry" "$repo"; then
+        if on_flow "$flow_registry" "$repo" "$db"; then
             # The guarantee alone. The generator (flow_rollout.py) is run by
             # hand: it compares each repository with a central pin that its
             # own reviewed changes leave behind, so here it was red every day
