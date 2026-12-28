@@ -7,7 +7,8 @@ description: >-
   Mandatory merge gate: every commit authored by an allowed account, no AI
   attribution anywhere in history, no agent session exhaust tracked in the
   tree, conventional commit subjects, no credentials added, no mcp.json
-  committed. Logic lives in kodflow/post-commit —
+  committed, and the lane rule of a repository on a version 2 policy. Logic
+  lives in kodflow/post-commit —
   callers pin @main so a fix there is live everywhere on the next run.
 branding:
   icon: shield
@@ -181,11 +182,28 @@ runs:
         PC_REPOSITORY: ${{ github.repository }}
         PC_FOREIGN_REGISTRY: ${{ github.action_path }}/scripts/foreign-history.txt
         PC_DENY_FILE: ${{ github.action_path }}/scripts/denied-identities.txt
+        # For lanes.sh alone, which stops at once on any other event.
+        LANES_EVENT: ${{ github.event_name }}
+        LANES_ACTION: ${{ github.event.action }}
+        LANES_NUMBER: ${{ github.event.number }}
+        LANES_DRAFT: ${{ github.event.pull_request.draft }}
+        LANES_REPOSITORY: ${{ github.repository }}
+        LANES_BASE: ${{ github.base_ref }}
+        LANES_HEAD: ${{ github.head_ref }}
+        LANES_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+        LANES_HEAD_SHA: ${{ steps.rev.outputs.head }}
+        LANES_RANGE: ${{ steps.rev.outputs.range }}
+        # Set, like the lists above, so that a caller's `env:` cannot.
+        PC_LANES_PYTHON: python3
+        LANES_YAML_DIR: ''
       run: |
         rc=0
         bash "${{ github.action_path }}/scripts/post-commit.sh" \
           "${{ steps.rev.outputs.head }}" "${{ steps.rev.outputs.range }}" || rc=$?
-        if [ "$rc" -eq 0 ]; then echo "passed=true" >> "$GITHUB_OUTPUT"
+        lanes=0
+        LANES_BASE_SHA="${LANES_RANGE%%..*}" \
+          bash "${{ github.action_path }}/scripts/lanes.sh" "$PC_REPORT" || lanes=1
+        if [ "$rc" -eq 0 ] && [ "$lanes" -eq 0 ]; then echo "passed=true" >> "$GITHUB_OUTPUT"
         else echo "passed=false" >> "$GITHUB_OUTPUT"; fi
         # A random delimiter: the report is arbitrary markdown built from commit
         # subjects, so a fixed sentinel is a line an author could write.
@@ -204,5 +222,5 @@ runs:
       shell: bash
       run: |
         [ "${{ steps.gate.outputs.passed }}" = "true" ] && exit 0
-        echo "::error::post-commit refused this history — see the job summary."
+        echo "::error::post-commit refused this change — see the job summary."
         exit 1

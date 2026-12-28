@@ -46,6 +46,9 @@
 #             against the pinned schema and writes the PR body's semantic diff;
 #             what a person must fix is `refused` with a warning, never forced.
 #
+# In a repository whose develop holds a version 2 flow policy, "the default
+# branch" above reads "develop" for 1, 3 and 4: the trunk takes promotions only.
+#
 # All four are idempotent; re-running never duplicates a PR or a ruleset.
 # Re-run after the stub PR merges to put the ruleset on: until then the repo
 # is reported as `deferred:stub-not-merged`.
@@ -660,6 +663,47 @@ ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STAT
     [ -n "$RT_PR" ] && RT_STATE="sync-created(${drift[*]})" || RT_STATE="error:pr"
 }
 
+# The branch a sync starts from, is compared with and goes to. It is develop once
+# develop holds a version 2 policy: the trunk then takes promotions only, and a
+# commit made there would have to be merged back. Everywhere else, the default
+# branch. A failed read is not "no policy": it could send a sync to the trunk.
+sync_branch() {   # sync_branch <owner/repo> <default-branch> -> SYNC_BASE; rc 1 lookup failed
+    local json
+    SYNC_BASE="$2"
+    if json="$(gh api "repos/$1/contents/.github/flow-policy.json?ref=develop" 2>"$WORKDIR/sync-branch.err")"; then
+        if printf '%s' "$json" | jq -r .content | base64 -d 2>/dev/null | jq -e '.version == 2' >/dev/null 2>&1; then
+            SYNC_BASE=develop
+        fi
+        return 0
+    fi
+    grep -q 'HTTP 404' "$WORKDIR/sync-branch.err"
+}
+
+# A sync already open when its repository was enrolled still targets the trunk,
+# and one updated in place is a ready pull request with a new commit. Neither
+# starts the quick CI, so it is moved, then marked ready again.
+settle_sync() {   # settle_sync <owner/repo> <state> <pr-url>
+    local base start=false
+    $APPLY && [ "$SYNC_BASE" != "$db" ] && [ -n "$3" ] || return 0
+    case "$2" in
+        *"updated(0)"*) ;;
+        *updated*) start=true ;;
+        *pr-open*) ;;
+        *) return 0 ;;
+    esac
+    if ! base="$(gh api "repos/$1/pulls/${3##*/}" --jq .base.ref 2>/dev/null)"; then
+        FLEET_ERRORS+=("$1: base of its sync unreadable"); return
+    fi
+    if [ "$base" != "$SYNC_BASE" ]; then
+        gh api "repos/$1/pulls/${3##*/}" -X PATCH -f base="$SYNC_BASE" >/dev/null 2>&1 \
+            || { FLEET_ERRORS+=("$1: sync not moved to $SYNC_BASE"); return; }
+        start=true
+    fi
+    $start || return 0
+    gh pr ready "$3" --undo >/dev/null 2>&1 && gh pr ready "$3" >/dev/null 2>&1 \
+        || FLEET_ERRORS+=("$1: sync not marked ready again")
+}
+
 # --- CodeRabbit ---------------------------------------------------------------
 # One file of the repository on one ref, saved to <outfile>, its blob sha to
 # <outfile>.sha. As for workflow_blob, only a confirmed 404 means absent.
@@ -1216,7 +1260,12 @@ for repo in "${TARGETS[@]}"; do
         fi
         continue
     fi
-    ensure_stub "$repo" "$db"
+    if ! sync_branch "$repo" "$db"; then
+        ROWS+=("$repo"$'\t'"$db"$'\t'"error:policy"$'\t'"-"$'\t'""); echo "$repo: flow policy unreadable, skipped"
+        FLEET_ERRORS+=("$repo: flow policy unreadable"); continue
+    fi
+    ensure_stub "$repo" "$SYNC_BASE"
+    settle_sync "$repo" "$STUB_STATE" "$PR_URL"
     # The ruleset goes on only once the stub is actually on the default
     # branch. Creating it first makes `post-commit` a required status that no
     # workflow reports yet, which blocks EVERY open pull request in the
@@ -1226,13 +1275,14 @@ for repo in "${TARGETS[@]}"; do
         present|present:*|self|stale:*|sync-created) ensure_rule "$repo" ;;
         *)            RULE_STATE="deferred:stub-not-merged" ;;
     esac
-    ROWS+=("$repo"$'\t'"$db"$'\t'"$STUB_STATE${STUB_NOTE:+ ($STUB_NOTE)}"$'\t'"$RULE_STATE"$'\t'"$PR_URL")
+    ROWS+=("$repo"$'\t'"$SYNC_BASE"$'\t'"$STUB_STATE${STUB_NOTE:+ ($STUB_NOTE)}"$'\t'"$RULE_STATE"$'\t'"$PR_URL")
     printf '%-40s stub=%-16s rule=%-20s %s%s\n' "$repo" "$STUB_STATE" "$RULE_STATE" "$PR_URL" "${STUB_NOTE:+ [$STUB_NOTE]}"
     # A repository whose gate could not be read or repaired is a failed run. A
     # plan without rulesets (unavailable:plan) is not: no later run changes it.
     case "$STUB_STATE" in error:*) FLEET_ERRORS+=("$repo: stub $STUB_STATE") ;; esac
     case "$RULE_STATE" in error:*) FLEET_ERRORS+=("$repo: ruleset $RULE_STATE") ;; esac
-    ensure_rt_stubs "$repo" "$db"
+    ensure_rt_stubs "$repo" "$SYNC_BASE"
+    settle_sync "$repo" "$RT_STATE" "$RT_PR"
     if [ -n "$RT_STATE" ]; then
         RT_ROWS+=("$repo"$'\t'"$RT_STATE"$'\t'"$RT_PR")
         printf '%-40s runner-template-stubs=%s %s\n' "$repo" "$RT_STATE" "$RT_PR"
@@ -1255,7 +1305,8 @@ for repo in "${TARGETS[@]}"; do
             printf '%-40s flow=needs-profile\n' "$repo"
         fi
     fi
-    ensure_coderabbit "$repo" "$db"
+    ensure_coderabbit "$repo" "$SYNC_BASE"
+    settle_sync "$repo" "$CR_STATE" "$CR_PR"
     if [ -n "$CR_STATE" ]; then
         CR_ROWS+=("$repo"$'\t'"$CR_STATE"$'\t'"$CR_PR"$'\t'"$CR_NOTE")
         printf '%-40s coderabbit=%s %s%s\n' "$repo" "$CR_STATE" "$CR_PR" "${CR_NOTE:+ [$CR_NOTE]}"

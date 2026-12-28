@@ -12,6 +12,10 @@
 #   visibility      private | public | internal      absent: the lookup fails
 #   workflow.yml    the deployed .github/workflows/post-commit.yml; absent: 404
 #   policy.json     the deployed .github/flow-policy.json; absent: 404
+#   develop/        the same files (workflow.yml, policy.json, rt/, cr/) on the
+#                   develop branch; absent: the branch holds none of them
+#   develop/policy_fails  present: reading develop's policy fails with HTTP 502
+#   pr_base         the base of the open pull requests; absent: main
 #   policy_fails    present: reading it fails with HTTP 502 (not a 404)
 #   view_fails      present: `gh repo view` fails
 #   workflow_fails  present: reading that file fails with HTTP 502 (not a 404)
@@ -46,7 +50,7 @@
 #                          request made with GH_TOKEN=<token>; absent: 401
 #
 # For the test to inspect afterwards: put.b64 (the content of a contents PUT),
-# put.branch (the branch that PUT wrote to),
+# put.branch (the branch that PUT wrote to), pr_base (after a change of base),
 # pr.body (the body of a pull request it was asked to create), rt-put/<file>
 # and rt-pr.body (the same for the runner-template stubs), pr.closed (the pull
 # request it was asked to close), cr-put/<file> (the decoded content of a
@@ -70,20 +74,20 @@ refuse() {   # refuse <status> <message>
 unknown() { RC=97 die "unmocked call: gh $ARGS"; }
 ARGS="$*"
 
-jqf=""; method=GET; endpoint=""; content=""; branch=""; sha=""; repo=""; body=""; head=""; pos2=""
+jqf=""; base=""; method=GET; endpoint=""; content=""; branch=""; sha=""; repo=""; body=""; head=""; pos2=""
 sub="${1:-}"; shift || true
 while [ $# -gt 0 ]; do
     case "$1" in
         --jq) jqf="$2"; shift ;;
         -X) method="$2"; shift ;;
-        -f|-F) case "$2" in content=*) content="${2#content=}" ;; branch=*) branch="${2#branch=}" ;; sha=*) sha="${2#sha=}" ;; esac; shift ;;
+        -f|-F) case "$2" in content=*) content="${2#content=}" ;; branch=*) branch="${2#branch=}" ;; sha=*) sha="${2#sha=}" ;; base=*) base="${2#base=}" ;; esac; shift ;;
         --input) [ "$2" = - ] && cat > /dev/null; shift ;;
         --repo|-R) repo="$2"; shift ;;
         --body) body="$2"; shift ;;
         --body-file) body="$(cat "$2")"; shift ;;
         --head) head="$2"; shift ;;
         --json|--base|--state|--title|--comment) shift ;;
-        --paginate|--delete-branch) ;;
+        --paginate|--delete-branch|--undo) ;;
         -*) unknown ;;
         *) if [ -z "$endpoint" ]; then endpoint="$1"; elif [ -z "$pos2" ]; then pos2="$1"; fi ;;
     esac
@@ -128,6 +132,7 @@ case "$sub" in
                 echo "https://github.com/$repo/pull/4242" ;;
             close)
                 printf '%s' "$pos2" > "$D/$repo/pr.closed" ;;
+            ready) ;;
             *) unknown ;;
         esac ;;
     api)
@@ -139,22 +144,27 @@ case "$sub" in
         case "$endpoint" in *\?*) query="${endpoint#*\?}" ;; esac
         rest="${path#repos/}"; owner="${rest%%/*}"; rest="${rest#*/}"
         name="${rest%%/*}"; tail="${rest#"$name"}"; R="$D/$owner/$name"
+        # develop's files sit in their own folder; every other answer is shared.
+        F="$R"
+        if [ "$query" = ref=develop ]; then F="$R/develop"; query=ref=main; fi
         case "$method $tail" in
+            "GET /pulls/"*) out "$(jq -n --arg b "$(cat "$R/pr_base" 2>/dev/null || echo main)" '{base:{ref:$b}}')" ;;
+            "PATCH /pulls/"*) printf '%s' "$base" > "$R/pr_base"; out '{}' ;;
             "GET ")
                 [ -s "$R/visibility" ] || refuse 502 "visibility lookup failed"
                 out "$(jq -n --arg v "$(cat "$R/visibility")" '{visibility:$v, private:($v=="private")}')" ;;
             "GET /contents/.github/flow-policy.json")
                 [ "$query" = ref=main ] || unknown
-                [ -e "$R/policy_fails" ] && refuse 502 "contents lookup failed"
-                [ -s "$R/policy.json" ] || refuse 404 "Not Found"
-                out "$(file_json "$R/policy.json")" ;;
+                [ -e "$F/policy_fails" ] && refuse 502 "contents lookup failed"
+                [ -s "$F/policy.json" ] || refuse 404 "Not Found"
+                out "$(file_json "$F/policy.json")" ;;
             "GET /contents/.github/workflows/post-commit.yml")
                 case "$query" in
                     ref=main)
                         [ -e "$R/workflow_fails" ] && refuse 502 "contents lookup failed"
-                        [ -s "$R/workflow.yml" ] || refuse 404 "Not Found"
+                        [ -s "$F/workflow.yml" ] || refuse 404 "Not Found"
                         [ "$jqf" = .content ] && [ -e "$R/content_fails" ] && refuse 500 "content download failed"
-                        out "$(file_json "$R/workflow.yml")" ;;
+                        out "$(file_json "$F/workflow.yml")" ;;
                     ref=chore/post-commit)
                         [ -e "$R/branch_fails" ] && refuse 502 "contents lookup failed"
                         [ -s "$R/branch.yml" ] || refuse 404 "Not Found"
@@ -167,7 +177,7 @@ case "$sub" in
             "GET /contents/.github/workflows/"*)
                 f="${tail#/contents/.github/workflows/}"
                 case "$query" in
-                    ref=main) [ -e "$R/rt-fail/$f" ] && refuse 502 "contents lookup failed"; src="$R/rt/$f" ;;
+                    ref=main) [ -e "$R/rt-fail/$f" ] && refuse 502 "contents lookup failed"; src="$F/rt/$f" ;;
                     ref=chore/runner-template) src="$R/rt-branch/$f" ;;
                     *) unknown ;;
                 esac
@@ -179,7 +189,7 @@ case "$sub" in
             "GET /contents/.coderabbit.yaml"|"GET /contents/.coderabbit.local.yaml"|"GET /contents/.coderabbit.yml")
                 f="${tail#/contents/}"
                 case "$query" in
-                    ref=main) [ -e "$R/cr-fail/$f" ] && refuse 502 "contents lookup failed"; src="$R/cr/$f" ;;
+                    ref=main) [ -e "$R/cr-fail/$f" ] && refuse 502 "contents lookup failed"; src="$F/cr/$f" ;;
                     ref=chore/coderabbit) src="$R/cr-branch/$f" ;;
                     *) unknown ;;
                 esac
@@ -193,7 +203,7 @@ case "$sub" in
                 f="${tail#/contents/}"; [ "$branch" = chore/coderabbit ] || die "DELETE on $branch, not chore/coderabbit"
                 mkdir -p "$R/cr-del"; printf '%s' "$sha" > "$R/cr-del/$f"; printf '%s\n' "-$f" >> "$R/cr-put.order"; out '{"commit":{}}' ;;
             "GET /git/refs/heads/chore/coderabbit") out '{"ref":"refs/heads/chore/coderabbit"}' ;;
-            "GET /git/ref/heads/main") out '{"object":{"sha":"0000000000000000000000000000000000000001"}}' ;;
+            "GET /git/ref/heads/main"|"GET /git/ref/heads/develop") out '{"object":{"sha":"0000000000000000000000000000000000000001"}}' ;;
             "POST /git/refs")
                 [ -e "$R/cr-branch-exists" ] && refuse 422 "Reference already exists"
                 out '{"ref":"refs/heads/chore/post-commit"}' ;;
