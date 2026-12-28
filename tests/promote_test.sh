@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# scripts/promote.sh against a fake gh: the real script, only GitHub is fake.
+set -uo pipefail
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+D="$(mktemp -d)"; trap 'rm -rf "$D"' EXIT
+OK=0; BAD=0
+cat > "$D/gh" <<'GH'
+#!/usr/bin/env bash
+# Answers from $D: run (the dispatch), job.<n> (the n-th look), pulls.
+printf '%s\n' "$*" >> "$D/calls"
+jq=""; for a in "$@"; do [ "$prev" = --jq ] && jq="$a"; prev="$a"; done 2>/dev/null
+case "$*" in
+    *"/dispatches "*) [ -s "$D/run" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }; jq -r "$jq" "$D/run" ;;
+    *"/jobs "*) n=$(($(cat "$D/look" 2>/dev/null || echo 0) + 1)); echo "$n" > "$D/look"
+        [ -s "$D/job.$n" ] || exit 1; jq -r "$jq" "$D/job.$n" ;;
+    *"/pulls?"*) jq -r "$jq" "$D/pulls" ;;
+    *) echo "unmocked: $*" >&2; exit 97 ;;
+esac
+GH
+chmod +x "$D/gh"; export D
+fresh() { rm -f "$D"/calls "$D"/look "$D"/job.* "$D"/run "$D"/pulls; echo '{"workflow_run_id":42}' > "$D/run"; echo '[]' > "$D/pulls"; }
+job() { printf '{"jobs":[{"status":"%s","conclusion":%s,"steps":[{"name":"follow the promotion","status":"%s"}]}]}' "$2" "$3" "$4" > "$D/job.$1"; }
+run() { OUT="$(PATH="$D:$PATH" PROMOTE_POLL=0 bash "$ROOT/scripts/promote.sh" "$@" 2>&1)"; RC=$?; }
+is() {   # is <name> <rc> <text the output holds>
+    if [ "$RC" -eq "$2" ] && grep -qF -- "$3" <<< "$OUT"; then OK=$((OK+1)); echo "  ok   $1"
+    else BAD=$((BAD+1)); printf '  FAIL %s (rc %s)\n%s\n' "$1" "$RC" "$OUT"; fi
+}
+
+fresh; echo '{"jobs":[]}' > "$D/job.1"; job 3 in_progress null pending; job 4 in_progress null in_progress
+cat > "$D/pulls" <<'J'
+[{"number":9,"html_url":"https://x/9","user":{"login":"kodflow-ci[bot]"},"head":{"ref":"promote/abc"}},
+ {"number":10,"html_url":"https://x/10","user":{"login":"someone"},"head":{"ref":"promote/abc"}},
+ {"number":11,"html_url":"https://x/11","user":{"login":"kodflow-ci[bot]"},"head":{"ref":"chore/post-commit"}}]
+J
+run a/b
+is "prints the run" 0 "https://github.com/kodflow/post-commit/actions/runs/42"
+is "...then the promotion, through a failed look" 0 "pull request: https://x/9"
+grep -qF -- '-f ref=main -f inputs[target]=a/b' "$D/calls"; RC=$?; is "...started on main" 0 ""
+fresh; job 1 in_progress null in_progress; run a/b --ref fix/promote
+is "nothing open any more" 0 "already merged or closed"
+grep -qF -- '-f ref=fix/promote ' "$D/calls"; RC=$?; is "--ref starts a repair branch" 0 ""
+fresh; job 1 completed '"failure"' skipped; run a/b; is "a refused command is an error" 1 "ended without a merge: failure"
+fresh; job 1 completed '"cancelled"' completed; run a/b; is "a cancelled run too" 1 "cancelled"
+fresh; : > "$D/run"; run a/b; is "a workflow that cannot start" 1 "HTTP 404"
+fresh; echo '{}' > "$D/run"; run a/b; is "a run GitHub does not name" 1 "did not say which run"
+for args in "" "a" "a/b c/d" "a/b --ref" "--other a/b" "a/b;c"; do
+    # shellcheck disable=SC2086
+    run $args; is "usage: '$args'" 2 "usage:"
+done
+echo "passed: $OK  failed: $BAD"
+[ "$BAD" -eq 0 ]

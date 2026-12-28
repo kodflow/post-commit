@@ -750,6 +750,7 @@ scripts/enforce.sh            fleet: stub PR + ruleset + runner-template stubs +
 scripts/coderabbit.py         render, check and migrate .coderabbit.yaml (python3 + PyYAML only)
 scripts/coderabbit_metrics.py weekly CodeRabbit report (stdlib), written to build/coderabbit/reports/
 scripts/bump-runner-template.sh  move every runner-template stub to one kodflow/runner-template commit
+scripts/promote.sh            promote develop to the trunk of one repository (flow/README.md)
 scripts/rewrite-history.sh    history scrub (messages + identities), dry-run by default
 stub/post-commit.yml          the file installed in each repo
 stub/pr-body.md               the PR body enforce.sh uses
@@ -759,11 +760,13 @@ stub/coderabbit/              the central CodeRabbit part, per-owner overlays, d
 coderabbit/                   the Organization Settings (pasted by hand), their baseline, the runbook
 tests/run.sh                  behaviour tests against real throwaway repos
 tests/select_test.sh          the shared selector, run by tests/run.sh
+tests/promote_test.sh         promote.sh against a fake gh, run by tests/run.sh
 tests/coderabbit_test.py      coderabbit.py: YAML, merge, schema (+ jsonschema oracle), migration
 tests/coderabbit_org_test.py  coderabbit/ against the schema, coderabbit_metrics.py parsers and output
 tests/fixtures/coderabbit/    real hand-written files of public repositories, and a ktn-linter excerpt
 .github/workflows/ci.yml      shellcheck + tests + YAML + dogfood (uses: ./)
 .github/workflows/enforce.yml fleet enforcement from GitHub (kodflow-ci app tokens)
+.github/workflows/promote.yml the promotion scripts/promote.sh starts
 ```
 
 ## Adding a rule
@@ -792,3 +795,7 @@ lint/unit, heavy tests and current CodeRabbit evidence.
 A soft/hard review budget reserves room for corrections and a central App
 controller serializes merges without requiring a rebase. See [flow/README.md](flow/README.md)
 for rules, project profiles, dry-run/apply commands and rollout limitations.
+
+A repository on version 2 of the policy is promoted by one command, given by one
+of its administrators: `bash scripts/promote.sh owner/name`. See
+[the command](flow/README.md#the-command).

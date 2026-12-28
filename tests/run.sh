@@ -1586,6 +1586,12 @@ secret; rm "$P/cr/.coderabbit.yaml"; quiet "a CodeRabbit file to write" 0 'coder
 secret; printf 'language: [\n' > "$P/cr/.coderabbit.local.yaml"; quiet "a CodeRabbit file refused" 0 'coderabbit=refused 1' "$S"
 secret; mkdir -p "$P/cr-fail"; : > "$P/cr-fail/.coderabbit.yaml"; quiet "a CodeRabbit file unreadable" 1 'not named: coderabbit error:read' "$S"
 secret; quiet "--flow, not enrolled" 0 'flow=needs-profile 1' --flow "$S"
+# A promotion nobody finished: the real promote.py says it, the name stays out.
+secret; printf '2026-01-01T00:00:00Z' > "$P/promotion"
+quiet "--flow, a promotion open for too long" 1 'not named: a promotion has been open for more than a day$' --flow "$S"
+EOUT="$(erun "$fx" --flow "$S")"; grep -qx "  $S: a promotion has been open for more than a day" <<< "$EOUT"; eok "...by hand it is named" $?
+secret; date -u +%Y-%m-%dT%H:%M:%SZ > "$P/promotion"; quiet "--flow, a promotion of today" 0 'flow=needs-profile 1' --flow "$S"
+secret promotion_fails; quiet "--flow, the promotions unreadable" 1 'not named: open promotions unreadable$' --flow "$S"
 # The real step on the real registry: the fake API refuses its calls, and the
 # error it prints by hand holds the path of the repository.
 SECRET=ktn-linter; S="kodflow/$SECRET"; secret; quiet "--flow, a step that fails" 1 'not named: flow guarantee failed' --flow "$S"
@@ -1958,6 +1964,13 @@ if out="$(bash "$ROOT/tests/select_test.sh" 2>&1)"; then
     PASS=$((PASS+1)); printf '  ok   select_test.sh: %s\n' "$(tail -n 1 <<< "$out")"
 else
     FAIL=$((FAIL+1)); printf '  FAIL select_test.sh\n%s\n' "$(printf '%s' "$out" | sed 's/^/       /')"
+fi
+
+echo "== promote: the command (tests/promote_test.sh) =="
+if out="$(bash "$ROOT/tests/promote_test.sh" 2>&1)"; then
+    PASS=$((PASS+1)); printf '  ok   promote_test.sh: %s\n' "$(tail -n 1 <<< "$out")"
+else
+    FAIL=$((FAIL+1)); printf '  FAIL promote_test.sh\n%s\n' "$(printf '%s' "$out" | sed 's/^/       /')"
 fi
 
 echo ""
