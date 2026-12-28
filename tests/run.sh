@@ -1086,6 +1086,15 @@ hsame "...with no allowed accounts" HEAD PC_AUTHORS=
 hsame "...past the report's cap" HEAD PC_MAX_REPORT=2
 rm -rf "$d" "$HBIN" "$HCOUNT"; unset HCOUNT
 
+# grep -q stops reading at its first match; fed by a pipe, the rest of a long
+# message then died of SIGPIPE and the match was read as none.
+d=$(hrepo)
+{ printf 'feat: long\n\nGenerated with Claude\n'; for i in $(seq 9000); do echo "line $i of a long message"; done; } \
+    | git -C "$d" commit -q --allow-empty -F -
+HOUT="$(cd "$d" && GITHUB_STEP_SUMMARY=/dev/null PC_AUTHORS=kodflow bash "$GATE" HEAD 2>&1)"
+[ "$(grep -c '^::error::AI attribution in ' <<< "$HOUT")" -eq 1 ]; hok "a violation at the top of a very long message is refused" $?
+rm -rf "$d"
+
 echo "== merge_group: the queue's tip commit =="
 # The merge queue asks for the required status on its own gh-readonly-queue/...
 # ref. The action's resolve step is lifted out of action.yml as it stands and

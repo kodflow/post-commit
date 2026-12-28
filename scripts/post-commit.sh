@@ -480,8 +480,8 @@ while IFS= read -r -d $'\x1e' REC; do
     # Foreign-history mode: the deny list above decides who may appear.
     if [ -n "$IDENT_RE" ] && [ "$FOREIGN" != "true" ]; then
         BAD=""
-        printf '%s' "$AE" | grep -qiE -- "$IDENT_RE" || BAD="author $AN <$AE>"
-        if ! printf '%s' "$CE" | grep -qiE -- "$IDENT_RE"; then
+        grep -qiE -- "$IDENT_RE" <<< "$AE" || BAD="author $AN <$AE>"
+        if ! grep -qiE -- "$IDENT_RE" <<< "$CE"; then
             [ -n "$BAD" ] && BAD="$BAD; "
             BAD="${BAD}committer $CN <$CE>"
         fi
@@ -497,8 +497,8 @@ while IFS= read -r -d $'\x1e' REC; do
             [ -n "$TL" ] || continue
             TEMAIL="$(printf '%s' "$TL" | sed -n 's/.*<\([^>]*\)>.*/\1/p')"
             TNAME="$(printf '%s' "$TL" | sed -n 's/^[^:]*:[[:space:]]*\(.*\)<.*/\1/p' | sed 's/[[:space:]]*$//')"
-            printf '%s' "$TNAME" | grep -qiE '\[bot\]$' && continue
-            [ -n "$TEMAIL" ] && printf '%s' "$TEMAIL" | grep -qiE -- "$IDENT_RE" && continue
+            grep -qiE '\[bot\]$' <<< "$TNAME" && continue
+            [ -n "$TEMAIL" ] && grep -qiE -- "$IDENT_RE" <<< "$TEMAIL" && continue
             BADT="${BADT:+$BADT; }$(printf '%s' "$TL" | sed 's/^[[:space:]]*//' | cut -c1-100)"
         done < <(printf '%s' "$BODY" | grep -iE -- "$TRAILER_RE" 2>/dev/null)
         if [ -n "$BADT" ]; then
@@ -508,8 +508,12 @@ while IFS= read -r -d $'\x1e' REC; do
     fi
 
     HAY="$BODY"$'\n'"author: $AN <$AE>"$'\n'"committer: $CN <$CE>"
+    # Here-strings, never `printf | grep -q`: grep stops at its first match, and
+    # a message still being written then dies of SIGPIPE, which pipefail turns
+    # into "no match". A tainted commit passed that way, at random from a few
+    # kilobytes and always past the size of a pipe.
     for pattern in "${PATTERNS[@]}"; do
-        if printf '%s' "$HAY" | grep -qiE -- "$pattern"; then
+        if grep -qiE -- "$pattern" <<< "$HAY"; then
             ATTR_N=$((ATTR_N + 1))
             if [ "$ATTR_N" -le "$MAX_REPORT" ]; then
                 MATCH="$(printf '%s' "$HAY" | grep -iE -- "$pattern" | head -1 | cut -c1-120)"
