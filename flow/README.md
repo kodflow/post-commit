@@ -82,6 +82,21 @@ once the run is over. In a red run, a skipped or missing summary counts as red.
 for the old name: first the workflow reports both names and the policy asks for
 the new one, then the old name goes. The same holds for the path of `full`.
 
+**Where the fleet stands.** `bash scripts/enforce.sh --audit --all` prints one
+state per repository, forks and empty ones included:
+
+| State | Meaning |
+|---|---|
+| `enrolled` | The default branch holds a valid policy, of version 1 or 2 |
+| `not-locked` | The same, but GitHub refuses rules on this repository |
+| `not-enrolled` | No policy there, or one that is refused; the line says why |
+| `empty` | No commit yet |
+| `security-fork` | The private fork of a security advisory, where no CI runs |
+
+`error:*` means the audit could not tell, and it exits 1. Inside GitHub Actions,
+whose logs are public here, it names public repositories only and counts the
+others by state.
+
 # Version 1
 
 The existing post-commit identity, secret and content gate stays mandatory.
