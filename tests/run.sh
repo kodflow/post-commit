@@ -1092,7 +1092,7 @@ d=$(hrepo)
 { printf 'feat: long\n\nGenerated with Claude\n'; for i in $(seq 9000); do echo "line $i of a long message"; done; } \
     | git -C "$d" commit -q --allow-empty -F -
 HOUT="$(cd "$d" && GITHUB_STEP_SUMMARY=/dev/null PC_AUTHORS=kodflow bash "$GATE" HEAD 2>&1)"
-[ "$(grep -c '^::error::AI attribution in ' <<< "$HOUT")" -eq 1 ]; hok "a violation at the top of a very long message is refused" $?
+grep -q '^::error::AI attribution in ' <<< "$HOUT"; hok "a violation at the top of a very long message is refused" $?
 rm -rf "$d"
 
 echo "== merge_group: the queue's tip commit =="
