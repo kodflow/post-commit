@@ -325,6 +325,17 @@ def changed_ci_files(api, repo, trunk_ref, commit):
     return sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
 
 
+def merged_elsewhere(api, repo, pr):
+    """The commit of the trunk a promotion was merged on, when it is not the one
+    it was judged on; None when it is.
+
+    The App alone updates the trunk where GitHub has rules. Elsewhere anybody
+    may push to it between the last look and the merge, and nothing can hold it.
+    """
+    parent = api.request("GET", f"repos/{repo}/git/commits/{pr['merge_commit_sha']}")["parents"][0]["sha"]
+    return None if parent == pr["base"]["sha"] else parent
+
+
 # --- writing ------------------------------------------------------------------
 
 STATES = {READY: "success", WAITING: "pending", RED: "failure", REFUSED: "failure"}
