@@ -82,6 +82,42 @@ once the run is over. In a red run, a skipped or missing summary counts as red.
 for the old name: first the workflow reports both names and the policy asks for
 the new one, then the old name goes. The same holds for the path of `full`.
 
+**Branch rules.** `rules.py` installs three rulesets, always on the repository,
+never on its organization:
+
+| Ruleset | Branch | Holds |
+|---|---|---|
+| `flow-develop` | `develop` | Pull request, `post-commit`, `ci-develop` when the policy names `quick`; no deletion, no force push. GitHub merges |
+| `flow-main` | the trunk | Pull request, merge commits only, `post-commit`, `flow-promotion` from the App, the `promotion_checks`; no deletion, no force push |
+| `flow-writer` | the trunk | Updates by the App alone, through a pull request |
+
+Neither branch asks for an approval, resolved conversations or an up-to-date
+branch. `install` also cuts `develop` from the trunk when it is missing and
+allows merge commits.
+
+It replaces what would hold a promotion back: another required check, squash
+only, required conversations or approvals, an up-to-date branch, signed commits,
+and any rule it does not know. A ruleset for `develop` or the trunk alone is
+disabled; one that also covers other branches keeps them and excludes these two;
+a classic branch protection is deleted. Tags, other branches and whatever does
+not block, the `post-commit` ruleset included, stay as they are. An organization
+ruleset is reported as a blocker: only its administrator can change it.
+
+The former rules are saved first, as JSON in a comment on the enrolment pull
+request, and the first copy is never replaced. Without a pull request to save
+them on, nothing is lifted and the state is `blocked`.
+
+- With a CI, or from version 1, the first promotion installs the rules.
+- Without a CI, once the policy is on the trunk:
+  `python3 flow/rules.py --repository owner/name --saved-on <pull request> --apply`
+- The daily run keeps them once the trunk holds a version 2 policy. A `blocked`
+  repository makes it red; the command above clears it.
+- Where GitHub refuses rules for the plan, the state is `not-locked`.
+- To go back, take the policy off the trunk first, or the daily run undoes it.
+  Then disable the three rulesets, set the former ones of the saved comment back
+  to `active` (or `PUT` the saved copy when their name was `flow-*` or they were
+  excluded from a branch), and `PUT` the saved classic protection.
+
 **Where the fleet stands.** `bash scripts/enforce.sh --audit --all` prints one
 state per repository, forks and empty ones included:
 

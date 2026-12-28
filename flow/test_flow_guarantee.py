@@ -304,14 +304,34 @@ class PromotionKeepsDevelopTests(unittest.TestCase):
 class VersionTwoTests(unittest.TestCase):
     """The version 1 rules are not put back on a repository that has left them."""
 
-    def test_version_2_on_either_branch_is_left_alone(self):
-        for branches in (("develop",), ("main", "develop"), ("main",)):
-            with self.subTest(branches=branches):
-                repo = FakeRepo()
-                for branch in branches:
-                    repo.files[branch][".github/flow-policy.json"] = '{"version": 2}'
-                self.assertEqual(guarantee(repo, "a/b", apply=True), {"state": "version-2"})
-                self.assertEqual(repo.mutations, [])
+    V2 = '{"version": 2}'
+
+    def test_a_repository_being_enrolled_is_left_alone(self):
+        repo = FakeRepo()
+        repo.files["develop"][".github/flow-policy.json"] = self.V2
+        self.assertEqual(guarantee(repo, "a/b", apply=True), {"state": "version-2-enrolling"})
+        self.assertEqual(repo.mutations, [])
+
+    def test_version_2_on_the_trunk_gets_its_own_rules(self):
+        for metadata in ({}, {"fork": True, "default_branch": "master"}):
+            repo = FakeRepo()
+            repo.metadata.update(metadata)
+            repo.files["HEAD"] = {".github/flow-policy.json": self.V2}
+            with patch("flow_guarantee.reconcile", return_value={"state": "conform"}) as reconcile:
+                self.assertEqual(guarantee(repo, "a/b", apply=True), {"state": "conform"})
+            reconcile.assert_called_once_with(repo, "a/b", repo.metadata["default_branch"], apply=True)
+            self.assertEqual(repo.mutations, [])
+
+    def run_main(self, state, version_2=True):
+        with patch("flow_guarantee.on_version_2", return_value=version_2), patch("flow_guarantee.GitHub"), \
+                patch("flow_guarantee.guarantee", return_value={"state": state}) as called, patch("builtins.print"):
+            return main(["--apply", "a/unregistered"]), called.called
+
+    def test_version_2_needs_no_profile_and_blocked_fails_the_run(self):
+        self.assertEqual(self.run_main("repaired"), (0, True))
+        self.assertEqual(self.run_main("not-locked"), (0, True))
+        self.assertEqual(self.run_main("blocked"), (1, True))
+        self.assertEqual(self.run_main("repaired", version_2=False), (1, False))
 
 
 if __name__ == "__main__":
