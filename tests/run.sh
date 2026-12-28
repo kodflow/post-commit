@@ -1286,7 +1286,8 @@ efx() {   # efx <owner/repo> <visibility|-> <deployed-file|-> [flag-file...] -> 
 }
 erun() {  # erun <fixture> [enforce.sh args...]: the real script, the fake API
     local fx="$1"; shift
-    FAKE_GH_DIR="$fx" PATH="$FAKEBIN:$PATH" bash "${ENFORCE:-$ROOT/scripts/enforce.sh}" "$@" 2>&1
+    # CI runs these inside GitHub Actions, where the audit hides private names.
+    GITHUB_ACTIONS="${IN_ACTIONS:-}" FAKE_GH_DIR="$fx" PATH="$FAKEBIN:$PATH" bash "${ENFORCE:-$ROOT/scripts/enforce.sh}" "$@" 2>&1
 }
 # The real list covers whole owners. An entry NAMING a repository behaves
 # differently on a public one — it is an error someone must hear about — so that
@@ -1503,6 +1504,47 @@ EOUT="$(FLEET_OWNERS="kodflow" FLEET_TOKEN_KODFLOW=tk-kodflow erun "$fx" --audit
 grep -qE '^supervizio/b +- +no-token' <<< "$EOUT"; eok "--audit, an owner without a token: a no-token row" $?
 ! grep -q 'supervizio/b' "$fx/tokens.log"; eok "...and no call for it, not one with the wrong token" $?
 grep -qE '^kodflow/a +private' <<< "$EOUT"; eok "...the other owner is still audited" $?
+eok "...and the audit exits 1" $(( rc == 1 ? 0 : 1 ))
+
+# One state per repository, forks and empty ones included.
+audit_state() {   # audit_state <repo> <state> <name>: its line ends with that state
+    grep -qE "^$1 .* $2( \\[|\$)" <<< "$EOUT"; eok "--audit state: $3" $?
+}
+V2='{"version":2}'
+fx="$(efx kodflow/enrolled public "$STUB")"; printf '%s' "$V2" > "$fx/kodflow/enrolled/policy.json"
+for r in v1 locked refused other-trunk bare empty app-ghsa-aaaa-bbbb-cccc; do
+    mkdir -p "$fx/kodflow/$r"; printf private > "$fx/kodflow/$r/visibility"; cp "$STUB" "$fx/kodflow/$r/workflow.yml"
+done
+cp "$ROOT/.github/flow-policy.json" "$fx/kodflow/v1/policy.json"
+printf '%s' "$V2" > "$fx/kodflow/locked/policy.json"; : > "$fx/kodflow/locked/rulesets_plan"
+printf '%s' '{"version":2,"managed_files":{}}' > "$fx/kodflow/refused/policy.json"
+printf '%s' '{"version":2,"trunk":"master"}' > "$fx/kodflow/other-trunk/policy.json"
+: > "$fx/kodflow/bare/rulesets_plan"; : > "$fx/kodflow/empty/empty"
+jq -n '{repositories: [("enrolled","v1","locked","refused","other-trunk","empty","app-ghsa-aaaa-bbbb-cccc") | {full_name: ("kodflow/" + .), archived: false, fork: false}]
+    + [{full_name: "kodflow/bare", archived: false, fork: true}, {full_name: "kodflow/old", archived: true, fork: false}]}' > "$fx/installation.tk"
+EOUT="$(FLEET_OWNERS=kodflow FLEET_TOKEN_KODFLOW=tk erun "$fx" --all --audit)"; rc=$?
+audit_state kodflow/enrolled enrolled "a valid version 2 policy"
+audit_state kodflow/v1 enrolled "a valid version 1 policy"
+audit_state kodflow/locked not-locked "a policy, and rules GitHub refuses"
+audit_state kodflow/refused not-enrolled "a policy that is refused"
+grep -q '\[policy refused: unknown policy key: managed_files\]' <<< "$EOUT"; eok "...and why" $?
+audit_state kodflow/other-trunk not-enrolled "a policy that names another trunk"
+audit_state kodflow/bare not-enrolled "a fork without a policy, on a plan without rules"
+audit_state kodflow/empty empty "no commit yet"
+audit_state kodflow/app-ghsa-aaaa-bbbb-cccc security-fork "the fork of a security advisory"
+! grep -q 'kodflow/old' <<< "$EOUT"; eok "...an archived repository is left out" $?
+grep -qx 'states:   empty 1, enrolled 2, not-enrolled 3, not-locked 1, security-fork 1' <<< "$EOUT"; eok "...and every one is counted" $?
+eok "...no state fails the audit" "$rc"
+EOUT="$(FLEET_OWNERS=kodflow FLEET_TOKEN_KODFLOW=tk erun "$fx" --all)"
+! grep -qE '^kodflow/bare' <<< "$EOUT"; eok "without --audit, a fork is still left alone" $?
+
+# The logs of this repository are public: a private name stays out of them.
+: > "$fx/kodflow/bare/policy_fails"; : > "$fx/kodflow/v1/view_fails"; rm "$fx/kodflow/locked/visibility"
+EOUT="$(IN_ACTIONS=true FLEET_OWNERS=kodflow FLEET_TOKEN_KODFLOW=tk erun "$fx" --all --audit)"; rc=$?
+audit_state kodflow/enrolled enrolled "in Actions, a public repository by its name"
+! grep -qE 'kodflow/(v1|locked|refused|other-trunk|bare|empty|app)' <<< "$EOUT"; eok "SECURITY in Actions, no private name, errors included" $?
+grep -qx 'not named, private or unreadable: empty 1, error:read 2, not-enrolled 2, not-locked 1, security-fork 1' <<< "$EOUT"; eok "...they are counted" $?
+grep -q 'a repository not named: flow policy unreadable' <<< "$EOUT"; eok "...an unreadable policy is an error, not an absence" $?
 eok "...and the audit exits 1" $(( rc == 1 ? 0 : 1 ))
 
 echo "== enforce: runner-template stubs, against a fake gh =="

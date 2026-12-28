@@ -165,6 +165,11 @@ FLEET_ERRORS=()
 
 FLOW=false; APPLY=false; AUDIT=false; SELFTEST=false; REPORT=""; TARGETS=(); ALL=false; LISTED=()
 
+# --all lists as it is read, wherever --audit stands on the line. An audit
+# accounts for every repository, forks and empty ones included; the other runs
+# leave those alone.
+for arg in "$@"; do [ "$arg" = --audit ] && AUDIT=true; done
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --flow) FLOW=true ;;
@@ -184,7 +189,7 @@ while [ $# -gt 0 ]; do
                     # failed listing (401, 403, a 5xx) is an empty list, and
                     # the owner would be skipped without a word.
                     if ! listing="$(gh api --paginate installation/repositories \
-                            --jq '.repositories[] | select(.archived==false and .fork==false) | .full_name')"; then
+                            --jq ".repositories[] | select(.archived==false and (.fork==false or $AUDIT)) | .full_name")"; then
                         echo "::error::cannot list the repositories of the $o installation" >&2
                         FLEET_ERRORS+=("$o: installation repositories unreadable")
                         continue
@@ -200,7 +205,7 @@ while [ $# -gt 0 ]; do
             for o in "$OWNER" "${ORGS[@]}"; do
                 while IFS= read -r r; do TARGETS+=("$r"); done < <(
                     gh repo list "$o" --limit 1000 --json nameWithOwner,isArchived,isFork,defaultBranchRef \
-                        --jq '.[] | select(.isArchived==false and .isFork==false and .defaultBranchRef!=null) | .nameWithOwner')
+                        --jq ".[] | select(.isArchived==false and ($AUDIT or (.isFork==false and .defaultBranchRef!=null))) | .nameWithOwner")
             done ;;
         -*) echo "unknown option: $1" >&2; exit 2 ;;
         *) TARGETS+=("$1") ;;
@@ -1071,36 +1076,80 @@ report_fleet_errors() {   # -> 1 when part of the fleet was not looked at
 # through a red status and the whole thing is advice. And GitHub refuses
 # rulesets outright on a private repository in a Free-plan org, so there the
 # status can run but can never be required. Both cases print here.
+#
+# STATE says where the repository stands with the develop then promotion model:
+#   enrolled       its default branch holds a valid .github/flow-policy.json,
+#                  of version 1 or 2
+#   not-locked     the same, but GitHub refuses rules on it
+#   not-enrolled   no policy there, or one that is refused (the line says why)
+#   empty          no commit yet
+#   security-fork  the private fork of a security advisory: no CI runs there
+#   error:*        this run could not tell; it exits 1
+#
+# This repository's Actions logs are public. There the audit names public
+# repositories only and counts the others, whose visibility is unknown included.
+flow_state() {   # flow_state <owner/repo> <default-branch> -> FLOW_STATE, FLOW_NOTE
+    local raw reason
+    FLOW_NOTE=""
+    if ! raw="$(gh api "repos/$1/contents/.github/flow-policy.json?ref=$2" --jq .content 2>"$WORKDIR/flow-state.err")"; then
+        if grep -q 'HTTP 404' "$WORKDIR/flow-state.err"; then FLOW_STATE="not-enrolled"; else FLOW_STATE="error:read"; fi
+        return
+    fi
+    if ! reason="$(printf '%s' "$raw" | python3 "$SCRIPT_DIR/../flow/promotion.py" check-policy "$2" 2>&1)"; then
+        FLOW_STATE="not-enrolled"; FLOW_NOTE="policy refused: $reason"; return
+    fi
+    FLOW_STATE="enrolled"
+}
+
 if $AUDIT; then
-    printf '%-40s %-8s %-10s %-12s %s\n' REPOSITORY VISIBLE WORKFLOW REQUIRED BYPASS
+    audit_row() {   # audit_row <repo> <visible> <workflow> <required> <bypass> <state> [note]
+        AUDIT_STATES+=("$6")
+        if $hidden; then HIDDEN_STATES+=("$6"); return; fi
+        printf '%-40s %-8s %-10s %-12s %-14s %s%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "${7:+ [$7]}"
+    }
+    audit_error() {   # audit_error <repo> <message>: never the name of a hidden one
+        if $hidden; then FLEET_ERRORS+=("a repository not named: $2"); else FLEET_ERRORS+=("$1: $2"); fi
+    }
+    count_states() { printf '%s\n' "$@" | sort | uniq -c | awk '{ printf "%s%s %s", sep, $2, $1; sep = ", " } END { print "" }'; }
+    AUDIT_STATES=(); HIDDEN_STATES=()
+    printf '%-40s %-8s %-10s %-12s %-14s %s\n' REPOSITORY VISIBLE WORKFLOW REQUIRED BYPASS STATE
     ok=0; advisory=0; total=0
     for repo in "${TARGETS[@]}"; do
+        hidden=false; [ "${GITHUB_ACTIONS:-}" = true ] && hidden=true
         if ! use_owner_token "$repo"; then
-            printf '%-40s %-8s %-10s %-12s %s\n' "$repo" - no-token - -
-            FLEET_ERRORS+=("$repo: no token for its owner"); continue
+            audit_row "$repo" - no-token - - error:no-token
+            audit_error "$repo" "no token for its owner"; continue
         fi
-        db="$(gh repo view "$repo" --json defaultBranchRef --jq '.defaultBranchRef.name // empty' 2>/dev/null)"
+        vis="$(gh api "repos/$repo" --jq 'if .private then "private" else "public" end' 2>/dev/null)" || vis="-"
+        [ "$vis" = public ] && hidden=false
+        case "${repo#*/}" in *-ghsa-*) audit_row "$repo" "$vis" - - - security-fork; continue ;; esac
+        if ! db="$(gh repo view "$repo" --json defaultBranchRef --jq '.defaultBranchRef.name // empty' 2>/dev/null)"; then
+            audit_row "$repo" "$vis" - - - error:read
+            audit_error "$repo" "default branch unreadable"; continue
+        fi
         # An empty repository is listed but not counted: there is no history to
         # gate and no default branch to attach a ruleset to, so scoring it as a
         # gap invents work that does not exist.
-        [ -n "$db" ] || { printf '%-40s %-8s %-10s %-12s %s\n' "$repo" - empty - -; continue; }
+        [ -n "$db" ] || { audit_row "$repo" "$vis" - - - empty; continue; }
         total=$((total + 1))
+        flow_state "$repo" "$db"
+        [ "$FLOW_STATE" = error:read ] && audit_error "$repo" "flow policy unreadable"
         if $FLOW; then
             flow_registry="$SCRIPT_DIR/../flow/projects.json"
             if python3 -c 'import json,sys; sys.exit(sys.argv[2] not in json.load(open(sys.argv[1]))["projects"])' "$flow_registry" "$repo"; then
-                if ! python3 "$SCRIPT_DIR/../flow/flow_guarantee.py" --registry "$flow_registry" --check -- "$repo"; then
-                    FLEET_ERRORS+=("$repo: flow guarantee drift")
-                fi
+                flow_report="$(python3 "$SCRIPT_DIR/../flow/flow_guarantee.py" --registry "$flow_registry" --check -- "$repo")" \
+                    || audit_error "$repo" "flow guarantee drift"
+                $hidden || printf '%s\n' "$flow_report"
             else
-                FLEET_ERRORS+=("$repo: flow profile missing")
+                audit_error "$repo" "flow profile missing"
             fi
         fi
-        vis="$(gh api "repos/$repo" --jq 'if .private then "private" else "public" end' 2>/dev/null)"
         if gh api "repos/$repo/contents/$STUB_PATH?ref=$db" --jq .content >/dev/null 2>&1 \
            || [ "$repo" = "$SELF_REPO" ]; then wf=yes; else wf=NO; fi
         raw="$(gh api "repos/$repo/rulesets" 2>&1)"
-        if printf '%s' "$raw" | grep -q 'Upgrade to GitHub'; then
+        if grep -q 'Upgrade to GitHub' <<< "$raw"; then
             req="unavailable"; byp="-"
+            [ "$FLOW_STATE" = enrolled ] && FLOW_STATE="not-locked"
         else
             id="$(printf '%s' "$raw" | jq -r --arg n "$RULESET_NAME" '.[]|select(.name==$n)|.id' 2>/dev/null | head -1)"
             if [ -z "$id" ]; then req=NO; byp="-"
@@ -1120,9 +1169,11 @@ if $AUDIT; then
         elif [ "$wf" = yes ] && [ "$req" = unavailable ]; then
             advisory=$((advisory + 1))
         fi
-        printf '%-40s %-8s %-10s %-12s %s\n' "$repo" "$vis" "$wf" "$req" "$byp"
+        audit_row "$repo" "$vis" "$wf" "$req" "$byp" "$FLOW_STATE" "$FLOW_NOTE"
     done
     echo ""
+    [ "${#AUDIT_STATES[@]}" -gt 0 ] && echo "states:   $(count_states "${AUDIT_STATES[@]}")"
+    [ "${#HIDDEN_STATES[@]}" -gt 0 ] && echo "not named, private or unreadable: $(count_states "${HIDDEN_STATES[@]}")"
     gaps=$((total - ok - advisory))
     echo "enforced: $ok / $total"
     [ "$advisory" -gt 0 ] && echo "advisory: $advisory (private repo in a Free-plan org — GitHub allows no ruleset; the gate runs and comments, nothing blocks the merge)"

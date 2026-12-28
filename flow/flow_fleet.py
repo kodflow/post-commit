@@ -9,6 +9,7 @@ from pathlib import Path
 from flow_api import APIError, GitHub
 from flow_controller import Controller
 from flow_git import GitError
+from promotion import on_version_2
 
 # The whole fleet's wall-clock budget. flow-control.yml stops the job at 30
 # minutes; the budget leaves room for setup and for the last repository's
@@ -56,6 +57,11 @@ def main(argv=None):
         try:
             api = GitHub()
             api.request("GET", f"repos/{repo}")  # A 404 here is missing access, not an absent migration.
+            # The repository has left the version 1 path: promotion.py judges it.
+            # main may still hold the version 1 policy, so it is not asked.
+            if on_version_2(api, repo):
+                print(json.dumps({"repository": repo, "state": "version-2"}))
+                continue
             controller = Controller(api, repo, apply=args.apply, token=token,
                                     deadline=deadline, cursor=args.cursor)
             results = controller.run()

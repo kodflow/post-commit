@@ -185,3 +185,160 @@ def rulesets(policy, repository_names=None):
             "bypass_mode": "pull_request",
         }]),
     ]
+
+
+# --- version 2 ---------------------------------------------------------------
+# A small declaration, written by hand in each repository. It shares nothing
+# with version 1 above: promotion.py judges it, flow_controller.py never does.
+
+POLICY_PATH = ".github/flow-policy.json"
+STUB_WORKFLOW = ".github/workflows/post-commit.yml"
+WORKFLOW_PATH = re.compile(r"\.github/workflows/[A-Za-z0-9_][A-Za-z0-9_.-]*\.yml")
+BRANCH_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:[./][A-Za-z0-9_-]+)*")
+JOB_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+PROMOTION_PREFIX = "promote/"
+V2_KEYS = {"version", "trunk", "quick", "full", "promotion_checks", "exceptions"}
+# Reported by the centre or by the quick workflow: never the name of a summary
+# of the full one.
+V2_RESERVED_CHECKS = OWN_CONTEXTS | {"ci-develop"}
+# What a quick job may take without an exception, and the most one may ask for.
+QUICK_JOB_MINUTES = 30
+MAX_JOB_MINUTES = 360
+# Each deviation a repository may declare, with the keys it needs besides
+# "rule" and "reason". Whatever is not listed here has no exception.
+EXCEPTION_KEYS = {
+    # A workflow that starts on a pull request without being quick or full.
+    "extra-workflow": {"workflow"},
+    # quick or full starts on other events than the ones of the model.
+    "events": {"workflow"},
+    # The summary of quick or full does not wait for this job.
+    "summary-needs": {"workflow", "job"},
+    # A job of quick may run longer than QUICK_JOB_MINUTES.
+    "timeout": {"job", "minutes"},
+}
+
+
+def _unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("a key is written twice")
+    return result
+
+
+def policy_version(raw):
+    """The version a policy file declares; None when it is absent or unreadable."""
+    if raw is None:
+        return None
+    try:
+        version = json.loads(raw).get("version")
+    except (ValueError, AttributeError):
+        return None
+    return version if type(version) is int else None
+
+
+def parse_policy_v2(raw):
+    """Read and validate the bytes of a version 2 policy; ValueError says what is wrong."""
+    return validate_policy_v2(json.loads(raw, object_pairs_hook=_unique_keys))
+
+
+def validate_policy_v2(policy):
+    if not isinstance(policy, dict):
+        raise ValueError("the policy must be a JSON object")
+    if type(policy.get("version")) is not int or policy["version"] != 2:
+        raise ValueError("policy version must be 2")
+    unknown = sorted(set(policy) - V2_KEYS)
+    if unknown:
+        raise ValueError("unknown policy key: " + ", ".join(unknown))
+    if "trunk" in policy:
+        trunk = policy["trunk"]
+        if not isinstance(trunk, str) or not BRANCH_NAME.fullmatch(trunk):
+            raise ValueError("trunk must be a branch name")
+        if trunk == "develop" or trunk.startswith(PROMOTION_PREFIX):
+            raise ValueError(f"trunk cannot be {trunk}: promotions go from develop to the trunk")
+    if ("quick" in policy) != ("full" in policy):
+        raise ValueError("quick and full go together: name both, or neither when the repository has no CI")
+    for key in ("quick", "full"):
+        if key in policy:
+            _workflow(policy[key], key)
+            if policy[key] == STUB_WORKFLOW:
+                raise ValueError(f"{key} cannot be {STUB_WORKFLOW}, which holds the post-commit check")
+    if "full" in policy and policy["quick"] == policy["full"]:
+        raise ValueError("quick and full must be two different workflows")
+    if ("full" in policy) != ("promotion_checks" in policy):
+        raise ValueError("promotion_checks names the summaries of full: write both or neither")
+    if "full" in policy:
+        _promotion_checks(policy["promotion_checks"])
+    if "exceptions" in policy:
+        _exceptions(policy)
+    return policy
+
+
+def _workflow(value, label):
+    if not isinstance(value, str) or not WORKFLOW_PATH.fullmatch(value):
+        raise ValueError(f"{label} must be a path such as .github/workflows/name.yml")
+
+
+def _promotion_checks(checks):
+    if not isinstance(checks, list) or not checks:
+        raise ValueError("promotion_checks must be a nonempty list")
+    for name in checks:
+        if not isinstance(name, str) or not name or name != name.strip() or not name.isprintable():
+            raise ValueError(f"promotion_checks: {name!r} is not a job name")
+        if "${{" in name:
+            raise ValueError(f"promotion_checks: {name!r} is the raw name of a matrix; write the name GitHub shows")
+        if name in V2_RESERVED_CHECKS:
+            raise ValueError(f"promotion_checks: {name} is not a summary of the full workflow; remove it")
+    if len(checks) != len(set(checks)):
+        raise ValueError("promotion_checks holds a name twice")
+
+
+def _exceptions(policy):
+    if not isinstance(policy["exceptions"], list):
+        raise ValueError("exceptions must be a list")
+    lanes = {policy[key] for key in ("quick", "full") if key in policy}
+    seen = set()
+    for position, item in enumerate(policy["exceptions"], 1):
+        label = f"exceptions, entry {position}"
+        if not isinstance(item, dict):
+            raise ValueError(f"{label}: must be an object")
+        rule = item.get("rule")
+        if not isinstance(rule, str) or rule not in EXCEPTION_KEYS:
+            raise ValueError(f"{label}: rule must be one of " + ", ".join(sorted(EXCEPTION_KEYS)))
+        expected = {"rule", "reason"} | EXCEPTION_KEYS[rule]
+        if set(item) != expected:
+            raise ValueError(f"{label}: {rule} takes exactly " + ", ".join(sorted(expected)))
+        reason = item["reason"]
+        if not isinstance(reason, str) or not reason.strip() or not reason.isprintable():
+            raise ValueError(f"{label}: reason must be one line that says why")
+        if "job" in item and (not isinstance(item["job"], str) or not JOB_ID.fullmatch(item["job"])):
+            raise ValueError(f"{label}: job must be the id of a job")
+        if "workflow" in item:
+            _workflow(item["workflow"], f"{label}: workflow")
+            if rule == "extra-workflow":
+                if item["workflow"] in lanes | {STUB_WORKFLOW}:
+                    raise ValueError(f"{label}: {item['workflow']} needs no exception to start")
+            elif item["workflow"] not in lanes:
+                raise ValueError(f"{label}: {rule} is about quick or full only")
+        if "minutes" in item:
+            if "quick" not in policy:
+                raise ValueError(f"{label}: timeout is about a job of quick, and the policy names none")
+            minutes = item["minutes"]
+            if type(minutes) is not int or not QUICK_JOB_MINUTES < minutes <= MAX_JOB_MINUTES:
+                raise ValueError(f"{label}: minutes must be above {QUICK_JOB_MINUTES}, {MAX_JOB_MINUTES} at most")
+        key = (rule, item.get("workflow"), item.get("job"))
+        if key in seen:
+            raise ValueError(f"{label}: this deviation is declared twice")
+        seen.add(key)
+
+
+def exceptions(policy, rule, **where):
+    """The declared deviations of one rule, for example
+    exceptions(policy, "timeout", job="lint")."""
+    if rule not in EXCEPTION_KEYS:
+        raise ValueError(f"unknown exception rule: {rule}")
+    return [item for item in policy.get("exceptions", ())
+            if item["rule"] == rule and all(item.get(key) == value for key, value in where.items())]
+
+
+def trunk_branch(policy):
+    return policy.get("trunk", "main")

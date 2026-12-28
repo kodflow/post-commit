@@ -35,6 +35,7 @@ from pathlib import Path
 from flow_api import APIError, GitHub, plan_refuses_rules, reconcile_rules, repository_name
 from flow_controller import contents
 from flow_policy import validate_policy
+from promotion import on_version_2
 
 
 POLICY_PATH = ".github/flow-policy.json"
@@ -131,6 +132,10 @@ def guarantee(api, repo, *, apply=False):
         return {"state": "skipped-archived-or-fork"}
     if metadata.get("default_branch") != "main":
         raise ValueError(f"{repo}: main must remain the default branch")
+    # Version 2 has its own rules: these ones would undo them. main still holds
+    # the version 1 policy while the repository is being enrolled.
+    if any(on_version_2(api, repo, branch) for branch in ("develop", "main")):
+        return {"state": "version-2"}
     policy = installed_policy(api, repo)
     if policy is None:
         # Nothing is assumed before installation; the migration PR is rollout's.
