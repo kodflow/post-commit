@@ -76,6 +76,35 @@ def authorized_label(api, repository, pr, name, *, admin_only=False):
     return False
 
 
+def plan_refuses_rules(error):
+    """GitHub offers no ruleset to this repository's plan: a state, not a failure."""
+    return error.status == 403 and "upgrade to github" in error.message.casefold()
+
+
+def carries(current, wanted):
+    """True when current holds everything wanted sets, whatever GitHub adds.
+
+    GitHub completes a rule with fields of its own (allowed_merge_methods), so
+    a strict comparison rewrote the same rules every day. Only the keys of an
+    object may be more numerous: a list must match element for element, in any
+    order, so one more bypass actor, branch, rule or required check is a drift.
+    """
+    if isinstance(wanted, dict):
+        return isinstance(current, dict) and all(
+            key in current and carries(current[key], value) for key, value in wanted.items())
+    if isinstance(wanted, list):
+        if not isinstance(current, list) or len(current) != len(wanted):
+            return False
+        left = list(current)
+        for value in wanted:
+            match = next((i for i, item in enumerate(left) if carries(item, value)), None)
+            if match is None:
+                return False
+            del left[match]
+        return True
+    return type(current) is type(wanted) and current == wanted
+
+
 def reconcile_rules(api, endpoint, desired, *, apply=False, local_only=False):
     """Update only controller-owned names, never inherited or unrelated rules."""
     existing = (api.pages(endpoint, parameters={"includes_parents": "false"})
@@ -90,8 +119,8 @@ def reconcile_rules(api, endpoint, desired, *, apply=False, local_only=False):
             if item.get("source_type") not in (None, "Repository" if endpoint.startswith("repos/") else "Organization"):
                 raise ValueError("refusing to overwrite an inherited ruleset")
             current = api.request("GET", f"{endpoint}/{item['id']}")
-            # Compare every field we own, including enforcement and bypasses.
-            if all(current.get(key) == value for key, value in wanted.items()):
+            # Every field we own, including enforcement and bypasses, and no other.
+            if carries(current, wanted):
                 continue
             destination = f"{endpoint}/{item['id']}"
             method = "PUT"

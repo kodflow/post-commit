@@ -27,7 +27,7 @@ class FakeRepo:
                                          "qualification_workflow": ".github/workflows/ci.yml"}
             for branch in ("main", "develop"):
                 self.files[branch][".github/workflows/ci.yml"] = workflow
-            self.files["main"][".github/flow-policy.json"] = json.dumps(policy)
+                self.files[branch][".github/flow-policy.json"] = json.dumps(policy)
 
     def pages(self, endpoint, field=None, parameters=None):
         if endpoint.endswith("/labels"):
@@ -136,14 +136,85 @@ class GuaranteeTests(unittest.TestCase):
         self.assertFalse(names & {r["name"] for r in rulesets(example_policy())})
         self.assertEqual(guarantee(repo, "a/b", apply=True)["state"], "producers-pending")
 
+    def advance(self, repo, **changes):
+        """What a pull request labelled flow:policy leaves on develop: new CI, new pins."""
+        workflow = "jobs: {newer: {}}\n"
+        policy = json.loads(repo.files["develop"][".github/flow-policy.json"]) | changes
+        policy["managed_files"][".github/workflows/ci.yml"] = blob_sha(workflow)
+        repo.files["develop"] |= {".github/workflows/ci.yml": workflow, ".github/flow-policy.json": json.dumps(policy)}
+
+    def test_develop_ahead_of_main_by_its_own_policy_is_conform(self):
+        repo = FakeRepo()
+        self.advance(repo)
+        self.assertEqual(guarantee(repo, "a/b", apply=True)["state"], "repaired")
+        self.assertIn("flow-develop", {rule["name"] for rule in repo.rules.values()})
+        self.assertEqual(guarantee(repo, "a/b")["state"], "conform")
+
+    def test_rules_are_repaired_while_a_ci_change_waits_for_its_promotion(self):
+        repo = FakeRepo()
+        guarantee(repo, "a/b", apply=True)
+        self.advance(repo)
+        identifier = next(i for i, r in repo.rules.items() if r["name"] == "flow-main")
+        repo.rules[identifier]["enforcement"] = "disabled"
+        self.assertEqual(guarantee(repo, "a/b", apply=True)["drift"], ["ruleset-altered:flow-main"])
+        self.assertEqual(repo.rules[identifier]["enforcement"], "active")
+
+    def test_what_the_rules_require_is_read_from_main_never_from_develop(self):
+        repo = FakeRepo()
+        self.advance(repo, integration_checks={"[extra]": 15368})
+        self.assertEqual(guarantee(repo, "a/b", apply=True)["state"], "repaired")
+        self.assertNotIn("[extra]", json.dumps(list(repo.rules.values())))
+
+    def test_each_branch_must_hold_what_its_own_policy_pins(self):
+        for branch in ("main", "develop"):
+            repo = FakeRepo()
+            self.advance(repo)
+            repo.files[branch][".github/workflows/ci.yml"] = "jobs: {unreviewed: {}}\n"
+            result = guarantee(repo, "a/b", apply=True)
+            self.assertEqual(result["state"], "producers-pending")
+            self.assertEqual([d for d in result["drift"] if d.startswith("producer")],
+                             [f"producer-not-installed:{branch}:.github/workflows/ci.yml"])
+
+    def test_develop_without_the_policy_is_reported(self):
+        repo = FakeRepo()
+        del repo.files["develop"][".github/flow-policy.json"]
+        result = guarantee(repo, "a/b", apply=True)
+        self.assertEqual(result["state"], "producers-pending")
+        self.assertIn("producer-not-installed:develop:.github/flow-policy.json", result["drift"])
+
+    def refuse_rulesets(self, repo, message):
+        original = repo.pages
+        def pages(endpoint, field=None, parameters=None):
+            if endpoint.endswith("/rulesets"):
+                raise APIError(endpoint, 403, message=message)
+            return original(endpoint, field, parameters)
+        repo.pages = pages
+
+    def test_a_plan_without_rulesets_is_a_state_and_the_rest_is_still_guaranteed(self):
+        repo = FakeRepo(develop=False, merge_commit=False)
+        self.refuse_rulesets(repo, "Upgrade to GitHub Pro or make this repository public to enable this feature.")
+        result = guarantee(repo, "a/b", apply=True)
+        self.assertEqual((result["state"], result["rules"]), ("repaired", "unavailable:plan"))
+        self.assertIn("develop", repo.refs)
+        self.assertEqual(guarantee(repo, "a/b")["state"], "conform")
+
+    def test_any_other_refusal_of_the_rulesets_stays_an_error(self):
+        repo = FakeRepo()
+        self.refuse_rulesets(repo, "Resource not accessible by integration")
+        with self.assertRaises(APIError):
+            guarantee(repo, "a/b", apply=True)
+
     def test_policy_without_producer_pins_never_gets_required_checks(self):
         for managed in ({}, {".coderabbit.yaml": "x"}):
             repo = FakeRepo()
             policy = example_policy() | {"managed_files": managed, "qualification_workflow": ".github/workflows/ci.yml"}
-            repo.files["main"][".github/flow-policy.json"] = json.dumps(policy)
-            result = guarantee(repo, "a/b", apply=True)
-            self.assertEqual(result["state"], "producers-pending")
-            self.assertIn("producer-not-installed:policy:managed_files", result["drift"])
+            for branch in ("main", "develop"):
+                sound = repo.files[branch][".github/flow-policy.json"]
+                repo.files[branch][".github/flow-policy.json"] = json.dumps(policy)
+                result = guarantee(repo, "a/b", apply=True)
+                self.assertEqual(result["state"], "producers-pending")
+                self.assertIn(f"producer-not-installed:{branch}:policy:managed_files", result["drift"])
+                repo.files[branch][".github/flow-policy.json"] = sound
             self.assertEqual({rule["name"] for rule in repo.rules.values()}, {GUARD_NAME})
 
     def test_unrelated_rulesets_are_untouched(self):

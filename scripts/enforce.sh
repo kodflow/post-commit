@@ -1088,11 +1088,6 @@ if $AUDIT; then
         if $FLOW; then
             flow_registry="$SCRIPT_DIR/../flow/projects.json"
             if python3 -c 'import json,sys; sys.exit(sys.argv[2] not in json.load(open(sys.argv[1]))["projects"])' "$flow_registry" "$repo"; then
-                if ! python3 "$SCRIPT_DIR/../flow/flow_rollout.py" --registry "$flow_registry" --audit -- "$repo"; then
-                    FLEET_ERRORS+=("$repo: flow audit failed")
-                fi
-                # The guarantee is audited apart from the migration: a drifted
-                # profile must not hide a missing develop or its protection.
                 if ! python3 "$SCRIPT_DIR/../flow/flow_guarantee.py" --registry "$flow_registry" --check -- "$repo"; then
                     FLEET_ERRORS+=("$repo: flow guarantee drift")
                 fi
@@ -1182,15 +1177,10 @@ for repo in "${TARGETS[@]}"; do
     if $FLOW; then
         flow_registry="$SCRIPT_DIR/../flow/projects.json"
         if python3 -c 'import json,sys; sys.exit(sys.argv[2] not in json.load(open(sys.argv[1]))["projects"])' "$flow_registry" "$repo"; then
-            flow_args=(--registry "$flow_registry")
-            $APPLY && flow_args+=(--apply)
-            $AUDIT && flow_args+=(--audit)
-            if ! python3 "$SCRIPT_DIR/../flow/flow_rollout.py" "${flow_args[@]}" -- "$repo"; then
-                FLEET_ERRORS+=("$repo: flow migration or protection failed")
-            fi
-            # Run even when the migration step failed: rollout stops at the
-            # first profile drift, and with it every protection. ktn-linter's
-            # develop was deleted that way by a promotion merge (2026-12-05).
+            # The guarantee alone. The generator (flow_rollout.py) is run by
+            # hand: it compares each repository with a central pin that its
+            # own reviewed changes leave behind, so here it was red every day
+            # and, where the pin still matched, proposed to undo them.
             guarantee_args=(--registry "$flow_registry")
             if $AUDIT; then guarantee_args+=(--check); elif $APPLY; then guarantee_args+=(--apply); fi
             if ! python3 "$SCRIPT_DIR/../flow/flow_guarantee.py" "${guarantee_args[@]}" -- "$repo"; then
