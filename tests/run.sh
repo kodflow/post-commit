@@ -1428,6 +1428,32 @@ grep -q 'stub=error:pr-lookup ' <<< "$EOUT"; eok "drift, the pull request lookup
 fx="$(sfx "$STUB" - pr_list_fails)"; EOUT="$(erun "$fx" --apply someone-else/some-repo)"
 grep -q 'stub=present ' <<< "$EOUT"; eok "current, the lookup failing: still present, nothing to write" $?
 
+# An absent stub is a 404, and gh prints the body of a 404 on stdout: twelve
+# repositories read as "drifted" that way and were never offered the gate.
+fx="$(efx supervizio/agent private -)"; EOUT="$(erun "$fx" --apply supervizio/agent)"; rc=$?
+grep -q 'stub=pr-created .*rule=deferred:stub-not-merged' <<< "$EOUT"; eok "private, listed, no stub: its pull request is opened" $?
+cmp -s "$(put "$fx" supervizio/agent)" "$RENDERED" && ! grep -q -- '-f sha={' "$fx/calls.log"
+eok "...with the rendered stub, and no blob sha to replace" $?
+eok "...and the run exits 0" "$rc"
+fx="$(efx someone-else/some-repo public -)"; EOUT="$(erun "$fx" someone-else/some-repo)"
+grep -q 'stub=would-open-pr .*rule=deferred' <<< "$EOUT"; eok "public, no stub: absent, never drift" $?
+fx="$(sfx - "$STUB")"; EOUT="$(erun "$fx" --apply someone-else/some-repo)"
+grep -q 'stub=pr-open .*rule=deferred:stub-not-merged' <<< "$EOUT" && ! grep -q 'rulesets' "$fx/calls.log"
+eok "no stub, its pull request open: no required status before it is merged" $?
+fx="$(efx someone-else/some-repo public "$STUB" workflow_fails)"; EOUT="$(erun "$fx" --apply someone-else/some-repo)"; rc=$?
+grep -q 'stub=error:read ' <<< "$EOUT" && ! grep -qE -- '-X PUT|-X POST|^pr create' "$fx/calls.log"
+eok "the stub unreadable, not absent: an error, nothing written" $?
+eok "...and the run exits 1" $(( rc == 1 ? 0 : 1 ))
+fx="$(sfx "$OLDSTUB" "$OLDSTUB" branch_fails)"; EOUT="$(erun "$fx" --apply someone-else/some-repo)"
+grep -q 'stub=error:read ' <<< "$EOUT" && ! grep -qE -- '-X PUT|^pr create' "$fx/calls.log"
+eok "the sync's branch unreadable: an error, nothing written" $?
+# A plan without rulesets is a state of the repository, never a failed run.
+fx="$(efx someone-else/some-repo private "$STUB" rulesets_plan)"; EOUT="$(erun "$fx" --apply someone-else/some-repo)"; rc=$?
+grep -q 'rule=unavailable:plan' <<< "$EOUT"; eok "rulesets refused by the plan: reported as such" $?
+eok "...and the run exits 0" "$rc"
+fx="$(efx someone-else/some-repo private "$STUB" rulesets_fail)"; EOUT="$(erun "$fx" --apply someone-else/some-repo)"; rc=$?
+grep -q 'rule=error:' <<< "$EOUT" && [ "$rc" -eq 1 ]; eok "rulesets unreadable for another reason: the run exits 1" $?
+
 # An App installation token reaches one owner's repositories and nothing else,
 # so the workflow hands over one per owner. Each repository must be served with
 # its own owner's token, and --all must list through the installations, since

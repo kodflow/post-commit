@@ -373,6 +373,11 @@ scripts/enforce.sh --apply --all        # every non-fork, non-archived repo you 
 
 Idempotent: re-running never duplicates a PR or a ruleset.
 
+The nightly run is red when something needs a person: a repository, its stub, its
+ruleset or its flow could not be read or repaired. It is not red for a state no
+run can change: a stub waiting for its pull request to be merged, or a plan
+without rulesets (below).
+
 A sync pull request (`chore/post-commit`) is a copy of the stub as it was when
 it was opened, so it is never left behind when the stub moves on:
 
