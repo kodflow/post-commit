@@ -45,6 +45,8 @@
 #   cr-too-large    present: a CodeRabbit file comes back with encoding "none"
 #   pr_list_fails   present: listing pull requests fails
 #   empty           present: the repository has no default branch
+#   promotion       a date: a promotion has been open since then
+#   promotion_fails  present: listing the open promotions fails with HTTP 502
 #
 #   installation.<token>   the answer to installation/repositories for a
 #                          request made with GH_TOKEN=<token>; absent: 401
@@ -73,6 +75,17 @@ refuse() {   # refuse <status> <message>
 }
 unknown() { RC=97 die "unmocked call: gh $ARGS"; }
 ARGS="$*"
+
+# The one call of flow/promote.py overdue, which writes its arguments its own way.
+case "$ARGS" in
+    "api --method GET "*" repos/"*"/pulls?state=open&base=main&per_page=100&page=1")
+        repo="${ARGS##* repos/}"; repo="${repo%%/pulls\?*}"
+        [ -e "$D/$repo/promotion_fails" ] && refuse 502 "pull request listing failed"
+        [ -s "$D/$repo/promotion" ] || { echo '[]'; exit 0; }
+        jq -n --arg repo "$repo" --arg since "$(cat "$D/$repo/promotion")" '[{number:7, created_at:$since,
+            user:{login:"kodflow-ci[bot]"}, base:{ref:"main"}, head:{ref:"promote/abc", repo:{full_name:$repo}}}]'
+        exit 0 ;;
+esac
 
 jqf=""; base=""; method=GET; endpoint=""; content=""; branch=""; sha=""; repo=""; body=""; head=""; pos2=""
 sub="${1:-}"; shift || true
