@@ -1,13 +1,17 @@
 """One promotion on the version 2 policy: what merges it, and all that does not."""
 
 import base64
+import contextlib
+import io
 import json
 import unittest
+from unittest.mock import patch
 
 from flow_api import APIError
 from flow_controller import blob_sha
 from promotion import (BOT_LOGIN, MERGED, READY, RED, REFUSED, WAITING, branch_name, changed_ci_files, judge,
-                       on_version_2, settle)
+                       main, on_version_2, settle)
+from test_flow_policy import example_policy
 from test_flow_policy_v2 import FULL, QUICK, policy_v2
 
 HEAD, TRUNK = "abcdef012345" + "0" * 28, "1" * 40
@@ -416,6 +420,29 @@ class SettleTests(PromotionCase):
                 decision = self.settle()
                 self.assertEqual((decision.outcome, decision.reason), (outcome, reason))
                 self.assertEqual(self.api.merges, [])
+
+
+class CommandTests(unittest.TestCase):
+    """What the fleet audit asks of the policy a default branch holds."""
+
+    def check(self, policy, trunk="main"):
+        raw = policy if isinstance(policy, bytes) else json.dumps(policy).encode()
+        output = io.StringIO()
+        with patch("sys.stdin", io.StringIO(base64.b64encode(raw).decode())), contextlib.redirect_stdout(output):
+            return main(["check-policy", trunk]), output.getvalue().strip()
+
+    def test_both_versions_are_accepted_when_valid(self):
+        self.assertEqual(self.check(policy_v2()), (0, ""))
+        self.assertEqual(self.check(policy_v2(trunk="master"), "master"), (0, ""))
+        self.assertEqual(self.check(example_policy()), (0, ""))
+
+    def test_a_refused_policy_says_why(self):
+        self.assertEqual(self.check(policy_v2(), "master"),
+                         (1, "trunk is main, but the default branch is master"))
+        for policy in (V1, b"{", b"[]", {"version": 3}):
+            status, reason = self.check(policy)
+            self.assertEqual(status, 1)
+            self.assertTrue(reason)
 
 
 if __name__ == "__main__":

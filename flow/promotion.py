@@ -13,6 +13,9 @@ flow_controller.py stays the version 1 path; nothing here is shared with it but
 the reader of a file.
 """
 
+import base64
+import json
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from urllib.parse import quote
@@ -20,7 +23,7 @@ from urllib.parse import quote
 from flow_api import APIError, repository_name
 from flow_controller import contents
 from flow_policy import (POLICY_PATH, PROMOTION_PREFIX, exceptions, parse_policy_v2, policy_version,
-                         trunk_branch)
+                         trunk_branch, validate_policy)
 
 BOT_LOGIN = "kodflow-ci[bot]"
 STATUS_CONTEXT = "flow-promotion"
@@ -210,6 +213,14 @@ def on_version_2(api, repo, ref="develop"):
         return False
 
 
+def policy_for(raw, trunk):
+    """A version 2 policy that holds for a repository whose default branch is trunk."""
+    policy = parse_policy_v2(raw)
+    if trunk_branch(policy) != trunk:
+        raise ValueError(f"trunk is {trunk_branch(policy)}, but the default branch is {trunk}")
+    return policy
+
+
 def effective_policy(api, repo, trunk, trunk_ref, commit):
     """(policy, "trunk" or "commit", errors): the policy a promotion answers to.
 
@@ -222,10 +233,7 @@ def effective_policy(api, repo, trunk, trunk_ref, commit):
 
     def parsed(raw, where):
         try:
-            policy = parse_policy_v2(raw)
-            if trunk_branch(policy) != trunk:
-                raise ValueError(f"trunk is {trunk_branch(policy)}, but the default branch is {trunk}")
-            return policy
+            return policy_for(raw, trunk)
         except ValueError as error:
             errors.append(f"{where}: {error}")
             return None
@@ -385,3 +393,26 @@ def settle(api, repo, number, *, apply=False):
     if decision.outcome != MERGED:
         post_status(api, facts, decision)
     return facts, decision
+
+
+def main(argv=None):
+    """check-policy TRUNK < base64: exit 1 and say why when the policy that the
+    default branch holds is not one the flow can apply."""
+    arguments = sys.argv[1:] if argv is None else argv
+    if len(arguments) != 2 or arguments[0] != "check-policy":
+        print("usage: promotion.py check-policy TRUNK < base64-of-the-policy", file=sys.stderr)
+        return 2
+    try:
+        raw = base64.b64decode(sys.stdin.read())
+        if policy_version(raw) == 1:
+            validate_policy(json.loads(raw))
+        else:
+            policy_for(raw, arguments[1])
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        print(error)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

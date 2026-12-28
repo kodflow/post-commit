@@ -301,5 +301,18 @@ class PromotionKeepsDevelopTests(unittest.TestCase):
         self.assertEqual(repo.refs["develop"], "h")
 
 
+class VersionTwoTests(unittest.TestCase):
+    """The version 1 rules are not put back on a repository that has left them."""
+
+    def test_version_2_on_either_branch_is_left_alone(self):
+        for branches in (("develop",), ("main", "develop"), ("main",)):
+            with self.subTest(branches=branches):
+                repo = FakeRepo()
+                for branch in branches:
+                    repo.files[branch][".github/flow-policy.json"] = '{"version": 2}'
+                self.assertEqual(guarantee(repo, "a/b", apply=True), {"state": "version-2"})
+                self.assertEqual(repo.mutations, [])
+
+
 if __name__ == "__main__":
     unittest.main()

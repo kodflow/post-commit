@@ -25,7 +25,7 @@ case "$*" in
 esac
 ''')
             (root / "python3").write_text('''#!/bin/bash
-if [ "$1" = -c ]; then exit 0; fi
+if [ "$1" = -c ] || [ "$2" = check-policy ]; then exit 0; fi
 printf '%s\\n' "$*" >> "$FLOW_LOG"
 case "$1" in
   */flow/*) exit "$FLOW_RESULT" ;;

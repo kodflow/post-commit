@@ -11,6 +11,9 @@
 #
 #   visibility      private | public | internal      absent: the lookup fails
 #   workflow.yml    the deployed .github/workflows/post-commit.yml; absent: 404
+#   policy.json     the deployed .github/flow-policy.json; absent: 404
+#   policy_fails    present: reading it fails with HTTP 502 (not a 404)
+#   view_fails      present: `gh repo view` fails
 #   workflow_fails  present: reading that file fails with HTTP 502 (not a 404)
 #   branch_fails    the same on the chore/post-commit branch
 #   rulesets_plan   present: GitHub refuses rulesets for the repository's plan
@@ -99,6 +102,7 @@ file_json() {   # file_json <path>: the contents API's answer for one file
 case "$sub" in
     repo)   # gh repo view <owner/repo> --json defaultBranchRef --jq ...
         [ "$endpoint" = view ] || unknown
+        [ -n "$pos2" ] && [ -e "$D/$pos2/view_fails" ] && die "HTTP 502 (repository lookup failed)"
         if [ -n "$pos2" ] && [ -e "$D/$pos2/empty" ]; then out '{"defaultBranchRef":null}'
         else out '{"defaultBranchRef":{"name":"main"}}'; fi ;;
     pr)
@@ -139,6 +143,11 @@ case "$sub" in
             "GET ")
                 [ -s "$R/visibility" ] || refuse 502 "visibility lookup failed"
                 out "$(jq -n --arg v "$(cat "$R/visibility")" '{visibility:$v, private:($v=="private")}')" ;;
+            "GET /contents/.github/flow-policy.json")
+                [ "$query" = ref=main ] || unknown
+                [ -e "$R/policy_fails" ] && refuse 502 "contents lookup failed"
+                [ -s "$R/policy.json" ] || refuse 404 "Not Found"
+                out "$(file_json "$R/policy.json")" ;;
             "GET /contents/.github/workflows/post-commit.yml")
                 case "$query" in
                     ref=main)
