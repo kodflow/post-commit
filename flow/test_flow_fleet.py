@@ -14,6 +14,13 @@ from flow_controller import blob_sha
 from flow_git import GitError
 
 
+def setUpModule():
+    # CI runs these inside Actions, where a private repository is not named.
+    environment = patch.dict("os.environ", {"GITHUB_ACTIONS": ""})
+    environment.start()
+    unittest.addModuleCleanup(environment.stop)
+
+
 class FleetTests(unittest.TestCase):
     def registry(self, directory, names):
         path = Path(directory) / "projects.json"

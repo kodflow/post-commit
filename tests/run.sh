@@ -1544,8 +1544,58 @@ EOUT="$(IN_ACTIONS=true FLEET_OWNERS=kodflow FLEET_TOKEN_KODFLOW=tk erun "$fx" -
 audit_state kodflow/enrolled enrolled "in Actions, a public repository by its name"
 ! grep -qE 'kodflow/(v1|locked|refused|other-trunk|bare|empty|app)' <<< "$EOUT"; eok "SECURITY in Actions, no private name, errors included" $?
 grep -qx 'not named, private or unreadable: empty 1, error:read 2, not-enrolled 2, not-locked 1, security-fork 1' <<< "$EOUT"; eok "...they are counted" $?
-grep -q 'a repository not named: flow policy unreadable' <<< "$EOUT"; eok "...an unreadable policy is an error, not an absence" $?
+grep -q 'a repository of kodflow, not named: flow policy unreadable' <<< "$EOUT"; eok "...an unreadable policy is an error, not an absence" $?
 eok "...and the audit exits 1" $(( rc == 1 ? 0 : 1 ))
+
+echo "== enforce: private names in the public logs of Actions =="
+SECRET='zz-secret'
+quiet() {   # quiet <what> <expected rc> <expected line, a regex> [args...]: run in Actions, then look for the name
+    local what="$1" want="$2" line="$3" rc; shift 3
+    rm -f "$fx/report.md"
+    EOUT="$(IN_ACTIONS=true FLEET_OWNERS="kodflow supervizio" FLEET_TOKEN_KODFLOW=tk FLEET_TOKEN_SUPERVIZIO="${NO_TOKEN-tk}" \
+        erun "$fx" --report "$fx/report.md" "$@")"; rc=$?
+    EOUT="$EOUT"$'\n--- report\n'"$(cat "$fx/report.md")"
+    ! grep -qF -e "$SECRET" -e /pull/ <<< "$EOUT"; eok "SECURITY $what: no name, no pull request" $?
+    grep -qE -- "$line" <<< "$EOUT"; eok "...the state is still said" $?
+    eok "...and the run exits $want" $(( rc == want ? 0 : 1 ))
+}
+secret() {   # secret [flag-file...] -> fx: a private repository, everything current, with those flags
+    fx="$(efx "kodflow/$SECRET" private "$STUB" "$@")"; P="$fx/kodflow/$SECRET"
+}
+S="kodflow/$SECRET"
+secret; quiet "a sync opened" 0 'stub=sync-created 1' --apply "$S"
+grep -q 'not named, private or unreadable: 1' "$fx/report.md"; eok "...in the summary too" $?
+EOUT="$(erun "$fx" --apply "$S")"; grep -q "^$S .*stub=sync-created .*/pull/" <<< "$EOUT"; eok "by hand, the name is there" $?
+mkdir -p "$fx/kodflow/open"; printf public > "$fx/kodflow/open/visibility"; cp "$STUB" "$fx/kodflow/open/workflow.yml"
+mkdir -p "$fx/kodflow/open/cr"; cp "$CRR/kodflow.yaml" "$fx/kodflow/open/cr/.coderabbit.yaml"
+quiet "between two public ones" 0 '^kodflow/open .*stub=present' kodflow/open "$S" kodflow/open
+eok "...and the public one is named both times, and in the summary" $(( $(grep -c '^kodflow/open .*stub=' <<< "$EOUT") == 2 && $(grep -c '^| kodflow/open | main' <<< "$EOUT") == 2 ? 0 : 1 ))
+secret; rm "$P/workflow.yml"; quiet "a pull request opened" 0 'stub=pr-created 1' --apply "$S"
+secret; rm "$P/workflow.yml"; printf 'https://github.com/%s/pull/7' "$S" > "$P/open_pr"; cp "$STUB" "$P/branch.yml"
+quiet "a pull request already open" 0 'stub=pr-open:would-update 1' "$S"
+secret workflow_fails; quiet "the stub unreadable" 1 'a repository of kodflow, not named: stub error:read' "$S"
+grep -q 'by hand' <<< "$EOUT"; eok "...with the command that shows it" $?
+secret rulesets_fail; quiet "the rulesets unreadable" 1 'not named: ruleset error' "$S"
+secret rulesets_plan; quiet "a plan without rulesets" 0 'rule=unavailable:plan 1' "$S"
+secret empty; quiet "an empty repository" 0 'stub=skip:empty 1' "$S"
+secret pr_list_fails; rm "$P/workflow.yml"; quiet "the pull requests unreadable" 1 'not named: stub error:' "$S"
+secret; rm "$P/visibility"; quiet "an unknown visibility counts as private" 1 'not named: stub error:visibility' "$S"
+secret; rm "$P/cr/.coderabbit.yaml"; quiet "a CodeRabbit file to write" 0 'coderabbit=[a-z:-]+ 1' --apply "$S"
+secret; printf 'language: [\n' > "$P/cr/.coderabbit.local.yaml"; quiet "a CodeRabbit file refused" 0 'coderabbit=refused 1' "$S"
+secret; mkdir -p "$P/cr-fail"; : > "$P/cr-fail/.coderabbit.yaml"; quiet "a CodeRabbit file unreadable" 1 'not named: coderabbit error:read' "$S"
+secret; quiet "--flow, not enrolled" 0 'flow=needs-profile 1' --flow "$S"
+# The real step on the real registry: the fake API refuses its calls, and the
+# error it prints by hand holds the path of the repository.
+SECRET=ktn-linter; S="kodflow/$SECRET"; secret; quiet "--flow, a step that fails" 1 'not named: flow guarantee failed' --flow "$S"
+EOUT="$(erun "$fx" --flow "$S")"; grep -q "\"repository\": \"$S\"" <<< "$EOUT"; eok "...by hand its own output is there" $?
+SECRET=runner-template; S="supervizio/$SECRET"; fx="$(efx "$S" private "$STUB")"
+# The owner's section title names the kind of repository: only the path is private.
+EOUT="$(IN_ACTIONS=true erun "$fx" --report "$fx/report.md" "$S")"; rc=$?
+! grep -qF "$S" <<< "$EOUT$(cat "$fx/report.md")"; eok "SECURITY a private runner-template: no name" $?
+grep -q 'not named: runner-template stubs error:private' <<< "$EOUT"; eok "...the error is said" $?
+eok "...and the run exits 1" $(( rc == 1 ? 0 : 1 ))
+SECRET=zz-secret; S="supervizio/$SECRET"; fx="$(efx "$S" private "$STUB")"
+NO_TOKEN="" quiet "an owner without a token" 1 'a repository of supervizio, not named: no token for its owner' "$S"
 
 echo "== enforce: runner-template stubs, against a fake gh =="
 # Every <owner>/runner-template carries its owner's stubs byte for byte, and a
