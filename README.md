@@ -68,6 +68,12 @@ and on every future one — until the repository's history is rewritten.
 That is the policy: a repo either has a clean history or it does not merge.
 The gate reports and never rewrites; see [Rewriting history](#rewriting-history).
 
+The history is read once and every rule applied to it in one pass; only the
+commits that pass cannot clear are then judged one by one, by the code that
+words the report. 3 000 commits take a few seconds, so the cost of the policy
+no longer grows into the job's time limit. The pass never decides alone: if any
+part of it fails, every commit is judged one by one.
+
 Set `history: range` to only check the commits a push/PR introduces.
 
 ### Foreign upstream history
