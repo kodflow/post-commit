@@ -36,11 +36,12 @@ BASE="refs/remotes/origin/${LANES_BASE:-}"
 git rev-parse --verify -q "$BASE^{commit}" >/dev/null || BASE="${LANES_BASE_SHA:-}"
 HEAD="${LANES_HEAD_SHA:-HEAD}"
 
-declares_v2() {   # declares_v2 <revision>
+declares_v2() {   # declares_v2 <revision>: certainly or possibly
     # Read whole, then searched: a pipe cut short by grep would read as "no policy".
+    # A \u escape can spell "version" out of sight: only the parser can tell then.
     local text
     text="$(git cat-file blob "$1:$POLICY" 2>/dev/null | tr -d '[:space:]\0')"
-    grep -aqE '"version":2([^0-9.]|$)' <<< "$text"
+    grep -aqE '"version":2([^0-9.]|$)|\\u' <<< "$text"
 }
 ENROLLED=false
 if declares_v2 "$BASE"; then ENROLLED=true; elif ! declares_v2 "$HEAD"; then exit 0; fi
@@ -62,12 +63,15 @@ unable() {   # unable <why>: the rule could not be applied
     exit 0
 }
 
-# -E: no PYTHON* variable of the caller's workflow decides what runs here.
-"$PYTHON" -E -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null \
+# -c and -m put the current folder first on the import path, and that one is the
+# pull request's: a yaml.py or a pip/ there would run. So they start in $WORK. A
+# script gets its own folder instead, so lanes.py may stay here, where git works.
+# -E: no PYTHON* variable of the caller's workflow decides what runs either.
+(cd "$WORK" && "$PYTHON" -E -c 'import sys; sys.exit(sys.version_info < (3, 10))') 2>/dev/null \
     || unable "This repository is on a version 2 policy, and its runner has no python3 of version 3.10 or later. Install it on the runner."
-if ! "$PYTHON" -E -c 'import yaml' 2>/dev/null; then
-    "$PYTHON" -E -m pip install --isolated --disable-pip-version-check --quiet --no-deps --only-binary :all: \
-        --require-hashes --target "$WORK/yaml" -r "$ROOT/scripts/lanes-requirements.txt" > "$WORK/pip.log" 2>&1 \
+if ! (cd "$WORK" && "$PYTHON" -E -c 'import yaml') 2>/dev/null; then
+    (cd "$WORK" && "$PYTHON" -E -m pip install --isolated --disable-pip-version-check --quiet --no-deps --only-binary :all: \
+        --require-hashes --target "$WORK/yaml" -r "$ROOT/scripts/lanes-requirements.txt") > "$WORK/pip.log" 2>&1 \
         || { cat "$WORK/pip.log"; unable "The runner's python3 has no PyYAML, and installing it failed (see the run). Install python3-yaml on the runner, or run this job again."; }
     export LANES_YAML_DIR="$WORK/yaml"
 fi

@@ -16,6 +16,8 @@
 #                   develop branch; absent: the branch holds none of them
 #   develop/policy_fails  present: reading develop's policy fails with HTTP 502
 #   pr_base         the base of the open pull requests; absent: main
+#   ready_fails     present: marking a pull request ready fails (not --undo)
+#   pr_draft        present: the open pull requests are drafts
 #   policy_fails    present: reading it fails with HTTP 502 (not a 404)
 #   view_fails      present: `gh repo view` fails
 #   workflow_fails  present: reading that file fails with HTTP 502 (not a 404)
@@ -145,7 +147,12 @@ case "$sub" in
                 echo "https://github.com/$repo/pull/4242" ;;
             close)
                 printf '%s' "$pos2" > "$D/$repo/pr.closed" ;;
-            ready) ;;
+            ready)  # gh pr ready <url> [--undo]
+                repo="${pos2#https://github.com/}"; repo="${repo%/pull/*}"
+                case "$ARGS" in
+                    *--undo*) : > "$D/$repo/pr_draft" ;;
+                    *) [ -e "$D/$repo/ready_fails" ] && die "HTTP 502 (ready failed)"; rm -f "$D/$repo/pr_draft" ;;
+                esac ;;
             *) unknown ;;
         esac ;;
     api)
@@ -161,7 +168,7 @@ case "$sub" in
         F="$R"
         if [ "$query" = ref=develop ]; then F="$R/develop"; query=ref=main; fi
         case "$method $tail" in
-            "GET /pulls/"*) out "$(jq -n --arg b "$(cat "$R/pr_base" 2>/dev/null || echo main)" '{base:{ref:$b}}')" ;;
+            "GET /pulls/"*) out "$(jq -n --arg b "$(cat "$R/pr_base" 2>/dev/null || echo main)" --argjson d "$([ -e "$R/pr_draft" ] && echo true || echo false)" '{base:{ref:$b}, draft:$d}')" ;;
             "PATCH /pulls/"*) printf '%s' "$base" > "$R/pr_base"; out '{}' ;;
             "GET ")
                 [ -s "$R/visibility" ] || refuse 502 "visibility lookup failed"

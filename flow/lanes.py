@@ -460,9 +460,25 @@ def pull_contexts(trunk):
                "github.event.pull_request.head.repo.fork": repo == fork}, promotion
 
 
+# What cannot turn a failing step or its job into a success. Anything else (a
+# container, defaults, an environment) is not read, so it makes no guard.
+GUARD_JOB_KEYS = {"name", "runs-on", "timeout-minutes", "permissions", "if", "needs", "steps", "continue-on-error"}
+GUARD_STEP_KEYS = {"name", "id", "if", "run", "shell", "continue-on-error"}
+# One echo of one quoted text in which the shell expands nothing.
+PLAIN_ECHO = re.compile(r"""echo ("[^"$`\\]*"|'[^']*')( >&2)?""")
+
+
+def tampered(document):
+    """Whether the workflow changes the shell of every step."""
+    shell = ((document.get("defaults") or {}).get("run") or {}).get("shell", "bash")
+    names = document.get("env") or {}
+    return (shell not in ("bash", "sh") or not isinstance(names, dict)
+            or any(name in ("ENV", "PATH", "SHELLOPTS") or name.startswith(("BASH", "LD_")) for name in names))
+
+
 def is_guard(job, trunk):
     """Whether a job always runs, and fails for every pull request but a promotion."""
-    if "uses" in job or job.get("continue-on-error", "false") != "false":
+    if set(job) - GUARD_JOB_KEYS or job.get("continue-on-error", "false") != "false":
         return False
     cases = list(pull_contexts(trunk))
     try:
@@ -470,27 +486,58 @@ def is_guard(job, trunk):
             return False
     except Unreadable:
         return False
-    for step in as_list(job.get("steps")):
-        if not isinstance(step, dict) or "if" not in step or not always_fails(step):
-            continue
-        try:
-            if all(evaluate(step["if"], context) != promotion for context, promotion in cases):
-                return True
-        except Unreadable:
-            continue
-    return False
+    # The first step: one before it could change the environment of this one.
+    step = next(iter(as_list(job.get("steps"))), None)
+    if not isinstance(step, dict) or "if" not in step or not always_fails(step):
+        return False
+    try:
+        return all(evaluate(step["if"], context) != promotion for context, promotion in cases)
+    except Unreadable:
+        return False
 
 
 def always_fails(step):
     lines = [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()]
-    return (step.get("continue-on-error", "false") == "false" and bool(lines)
+    return (not set(step) - GUARD_STEP_KEYS and step.get("continue-on-error", "false") == "false"
+            and step.get("shell", "bash") in ("bash", "sh") and bool(lines)
             and re.fullmatch(r"exit [1-9][0-9]*", lines[-1]) is not None
-            and all(line.startswith(("echo ", "printf ", "#")) and not re.search(r"\bexit\b", line)
-                    for line in lines[:-1]))
+            and all(line.startswith("#") or PLAIN_ECHO.fullmatch(line) for line in lines[:-1]))
 
 
-def check_guard(path, jobs, trunk, found):
-    guards = {key for key, job in jobs.items() if not needs_of(job) and is_guard(job, trunk)}
+def conjuncts(condition):
+    """The parts of a condition joined by && outside parentheses, without spaces;
+    None when a || stands beside them."""
+    text = str(condition).strip()
+    if text.startswith("${{") and text.endswith("}}"):
+        text = text[3:-2]
+    parts, depth = [""], 0
+    # A quoted text is kept whole, whatever it holds.
+    for token in re.findall(r"'(?:[^']|'')*'|&&|\|\||\S", text):
+        depth += {"(": 1, ")": -1}.get(token, 0)
+        if depth == 0 and token == "||":
+            return None
+        if depth == 0 and token == "&&":
+            parts.append("")
+        else:
+            parts[-1] += token
+    return parts
+
+
+def outlives_guard(job, guards):
+    """Whether a job may start although the guard before it failed. GitHub holds it
+    back by itself, unless its condition calls one of the status functions."""
+    condition = str(job.get("if", ""))
+    bare = re.sub(r"'(?:[^']|'')*'", "''", condition)
+    if not re.search(r"\b(always|failure|cancelled|success)\s*\(", bare, re.I):
+        return False
+    parts = [part.lower() for part in conjuncts(condition) or ()]
+    held = {"success()"} | {f"needs.{key}.result=='success'".lower() for key in guards & set(needs_of(job))}
+    return not held & set(parts)
+
+
+def check_guard(path, document, jobs, summaries, trunk, found):
+    guards = set() if tampered(document) else {
+        key for key, job in jobs.items() if not needs_of(job) and is_guard(job, trunk)}
     if not guards:
         found.add("full-guard", f"`{path}` (full): its first job must fail unless the head is a `promote/` branch of this "
                   f"repository, in a form this check can read: copy it from {README}.")
@@ -503,6 +550,13 @@ def check_guard(path, jobs, trunk, found):
     if left:
         found.add("full-guard", f"`{path}` (full): {quoted(left)} must need {quoted(sorted(guards))}, directly or not, or a "
                   "pull request that is no promotion starts them.")
+    loose = [key for key, job in jobs.items() if key in behind - guards and str(job.get("name") or key) not in summaries
+             and outlives_guard(job, guards)]
+    if loose:
+        name = sorted(guards)[0]
+        found.add("full-guard", f"`{path}` (full): the condition of {quoted(loose)} starts it even when `{name}` failed. "
+                  f"Remove `always()`, `failure()` and `cancelled()`, or list `{name}` in its `needs` and join "
+                  f"`needs.{name}.result == 'success'` with `&&`.")
 
 
 def check_workflows(policy, files, found):
@@ -535,7 +589,7 @@ def check_workflows(policy, files, found):
         if lane == "quick":
             check_timeouts(policy, path, jobs, files, found)
         else:
-            check_guard(path, jobs, trunk, found)
+            check_guard(path, documents[path], jobs, names, trunk, found)
 
 
 # --- verdict --------------------------------------------------------------------
@@ -555,7 +609,9 @@ def declares_v2(raw):
     if raw is None:
         return False
     version = policy_version(raw)
-    return version == 2 if version is not None else re.search(rb'"version"\s*:\s*2(?![0-9.])', raw) is not None
+    if version is not None:
+        return version == 2
+    return re.search(rb'"version"\s*:\s*2(?![0-9.])|\\u', raw.replace(b"\0", b"")) is not None
 
 
 def judge(pull):

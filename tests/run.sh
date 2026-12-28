@@ -1864,7 +1864,11 @@ grep -q 'stub=present ' <<< "$EOUT" && ! grep -qE '^pr create|-X PUT.*contents' 
 fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$OLDSTUB" "$fx/$S/branch.yml"; EOUT="$(erun "$fx" --apply $S)"
 grep -qx develop "$fx/$S/pr_base"; eok "version 2, a sync left open on the trunk: moved to develop" $?
 grep '^pr ready' "$fx/calls.log" | cmp -s - <(printf 'pr ready %s --undo\npr ready %s\n' "$OPEN" "$OPEN"); eok "...and marked ready again, which starts its checks" $?
-printf 'develop' > "$fx/$S/pr_base"; cp "$STUB" "$fx/$S/branch.yml"; : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"
+cp "$STUB" "$fx/$S/branch.yml"; : > "$fx/$S/pr_draft"; : > "$fx/$S/ready_fails"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
+[ "$rc" -eq 1 ] && grep -q 'sync not marked ready again' <<< "$EOUT"; eok "...left a draft by a failure of ready: an error" $?
+rm "$fx/$S/ready_fails"; : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"
+! test -e "$fx/$S/pr_draft" && grep '^pr ready' "$fx/calls.log" | cmp -s - <(printf 'pr ready %s\n' "$OPEN"); eok "...and the next run marks it ready" $?
+: > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"
 ! grep -qE '^pr ready|-X PATCH' "$fx/calls.log"; eok "...once it is there and current: left as it is" $?
 fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; EOUT="$(erun "$fx" $S)"
 ! grep -qE '^pr ready|-X ' "$fx/calls.log"; eok "...and a dry-run touches nothing" $?
