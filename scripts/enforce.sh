@@ -387,6 +387,21 @@ stub_covered_by() {   # stub_covered_by <rendered-stub> <deployed-file>
     ' "$1" "$2"
 }
 
+# The blob sha of one workflow file on one ref. A missing file and a failed
+# lookup are different answers: only a confirmed 404 means "not there". A 401,
+# a 403, a rate limit or a 5xx read as absence would turn a network blip into
+# drift, and with --apply into a sync branch and a pull request built on it.
+# The exit status is the answer, never the output alone: on an error gh prints
+# GitHub's JSON on stdout, which is not a sha and not empty either.
+workflow_blob() {   # workflow_blob <owner/repo> <file> <ref> -> the sha; rc 0 found, 1 absent (404), 2 lookup failed
+    local out
+    if out="$(gh api "repos/$1/contents/.github/workflows/$2?ref=$3" --jq .sha 2>"$WORKDIR/workflow-blob.err")"; then
+        printf '%s' "$out"; return 0
+    fi
+    grep -q 'HTTP 404' "$WORKDIR/workflow-blob.err" && return 1
+    return 2
+}
+
 ensure_stub() {   # -> sets STUB_STATE, PR_URL, STUB_NOTE
     local repo="$1" db="$2" sha out
     PR_URL=""; STUB_NOTE=""
@@ -434,8 +449,9 @@ ensure_stub() {   # -> sets STUB_STATE, PR_URL, STUB_NOTE
         want_b64="$(base64 -w0 < "$want_file")"
     fi
 
-    local deployed verb title current=""
-    deployed="$(gh api "repos/$repo/contents/$STUB_PATH?ref=$db" --jq .sha 2>/dev/null)"
+    local deployed verb title current="" rc
+    deployed="$(workflow_blob "$repo" "${STUB_PATH##*/}" "$db")"; rc=$?
+    [ "$rc" -eq 2 ] && { STUB_STATE="error:read"; return; }
     if [ -n "$deployed" ] && [ "$deployed" = "$want_blob" ]; then
         current="present"
     # Only an overridden repository is allowed to be annotated, and only that
@@ -491,7 +507,8 @@ ensure_stub() {   # -> sets STUB_STATE, PR_URL, STUB_NOTE
     local onbranch="" args=() target="$BRANCH" pending
     if [ -n "$PR_URL" ]; then
         target="$pr_branch"
-        onbranch="$(gh api "repos/$repo/contents/$STUB_PATH?ref=$target" --jq .sha 2>/dev/null)"
+        onbranch="$(workflow_blob "$repo" "${STUB_PATH##*/}" "$target")"; rc=$?
+        [ "$rc" -eq 2 ] && { STUB_STATE="error:read"; return; }
         [ "$verb" = sync ] && pending="stale:pr-" || pending="pr-open:"
         if [ "$onbranch" = "$want_blob" ]; then
             [ "$verb" = sync ] && STUB_STATE="stale:pr-open" || STUB_STATE="pr-open"
@@ -509,7 +526,8 @@ ensure_stub() {   # -> sets STUB_STATE, PR_URL, STUB_NOTE
             || { STUB_STATE="error:branch"; return; }
         # Updating an existing file needs the blob sha it is replacing, and the
         # one on the branch is not always the one on the default branch.
-        onbranch="$(gh api "repos/$repo/contents/$STUB_PATH?ref=$BRANCH" --jq .sha 2>/dev/null)"
+        onbranch="$(workflow_blob "$repo" "${STUB_PATH##*/}" "$BRANCH")"; rc=$?
+        [ "$rc" -eq 2 ] && { STUB_STATE="error:read"; return; }
     fi
     [ -n "$onbranch" ] && args=(-f "sha=$onbranch")
 
@@ -563,19 +581,6 @@ ensure_rule() {   # -> sets RULE_STATE
 # repository's hosted minutes are free, and its runs are what the private
 # callers delete once they have their binaries — and a private one would bill
 # every lane it runs. Unreadable visibility is an error, not a guess.
-# The blob sha of one workflow file on one ref. A missing file and a failed
-# lookup are different answers: only a confirmed 404 means "not there". A 401,
-# a 403, a rate limit or a 5xx read as absence would turn a network blip into
-# drift, and with --apply into a sync branch and a pull request built on it.
-rt_blob() {   # rt_blob <owner/repo> <file> <ref> -> the sha; rc 0 found, 1 absent (404), 2 lookup failed
-    local out
-    if out="$(gh api "repos/$1/contents/.github/workflows/$2?ref=$3" --jq .sha 2>"$WORKDIR/rt-blob.err")"; then
-        printf '%s' "$out"; return 0
-    fi
-    grep -q 'HTTP 404' "$WORKDIR/rt-blob.err" && return 1
-    return 2
-}
-
 ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STATE, RT_PR
     local repo="$1" db="$2" dir f name want deployed onbranch vis sha out args rc drift=() n=0
     RT_STATE=""; RT_PR=""
@@ -592,7 +597,7 @@ ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STAT
     for f in "$dir"/*.yml; do
         [ -f "$f" ] || continue
         name="${f##*/}"; want="$(git hash-object "$f")"
-        deployed="$(rt_blob "$repo" "$name" "$db")"; rc=$?
+        deployed="$(workflow_blob "$repo" "$name" "$db")"; rc=$?
         [ "$rc" -eq 2 ] && { RT_STATE="error:read:$name"; return; }
         [ "$deployed" = "$want" ] || drift+=("$name")
     done
@@ -633,7 +638,7 @@ ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STAT
     # behind): only what still differs there is written, so a re-run is a no-op.
     for name in "${drift[@]}"; do
         f="$dir/$name"; want="$(git hash-object "$f")"; args=()
-        onbranch="$(rt_blob "$repo" "$name" "$RT_BRANCH")"; rc=$?
+        onbranch="$(workflow_blob "$repo" "$name" "$RT_BRANCH")"; rc=$?
         [ "$rc" -eq 2 ] && { RT_STATE="error:read:$name@$RT_BRANCH"; return; }
         [ "$onbranch" = "$want" ] && continue
         [ -n "$onbranch" ] && args=(-f "sha=$onbranch")
@@ -652,7 +657,7 @@ ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STAT
 
 # --- CodeRabbit ---------------------------------------------------------------
 # One file of the repository on one ref, saved to <outfile>, its blob sha to
-# <outfile>.sha. As for rt_blob, only a confirmed 404 means absent.
+# <outfile>.sha. As for workflow_blob, only a confirmed 404 means absent.
 cr_get() {   # cr_get <owner/repo> <path> <ref> <outfile> -> rc 0 found, 1 absent (404), 2 lookup failed
     local json
     if json="$(gh api "repos/$1/contents/$2?ref=$3" 2>"$WORKDIR/cr-get.err")"; then
@@ -1055,7 +1060,7 @@ fi
 report_fleet_errors() {   # -> 1 when part of the fleet was not looked at
     [ "${#FLEET_ERRORS[@]}" -gt 0 ] || return 0
     echo ""
-    echo "not looked at: ${#FLEET_ERRORS[@]}"
+    echo "not looked at, or in error: ${#FLEET_ERRORS[@]}"
     printf '  %s\n' "${FLEET_ERRORS[@]}"
     return 1
 }
@@ -1083,11 +1088,6 @@ if $AUDIT; then
         if $FLOW; then
             flow_registry="$SCRIPT_DIR/../flow/projects.json"
             if python3 -c 'import json,sys; sys.exit(sys.argv[2] not in json.load(open(sys.argv[1]))["projects"])' "$flow_registry" "$repo"; then
-                if ! python3 "$SCRIPT_DIR/../flow/flow_rollout.py" --registry "$flow_registry" --audit -- "$repo"; then
-                    FLEET_ERRORS+=("$repo: flow audit failed")
-                fi
-                # The guarantee is audited apart from the migration: a drifted
-                # profile must not hide a missing develop or its protection.
                 if ! python3 "$SCRIPT_DIR/../flow/flow_guarantee.py" --registry "$flow_registry" --check -- "$repo"; then
                     FLEET_ERRORS+=("$repo: flow guarantee drift")
                 fi
@@ -1163,6 +1163,10 @@ for repo in "${TARGETS[@]}"; do
     esac
     ROWS+=("$repo"$'\t'"$db"$'\t'"$STUB_STATE${STUB_NOTE:+ ($STUB_NOTE)}"$'\t'"$RULE_STATE"$'\t'"$PR_URL")
     printf '%-40s stub=%-16s rule=%-20s %s%s\n' "$repo" "$STUB_STATE" "$RULE_STATE" "$PR_URL" "${STUB_NOTE:+ [$STUB_NOTE]}"
+    # A repository whose gate could not be read or repaired is a failed run. A
+    # plan without rulesets (unavailable:plan) is not: no later run changes it.
+    case "$STUB_STATE" in error:*) FLEET_ERRORS+=("$repo: stub $STUB_STATE") ;; esac
+    case "$RULE_STATE" in error:*) FLEET_ERRORS+=("$repo: ruleset $RULE_STATE") ;; esac
     ensure_rt_stubs "$repo" "$db"
     if [ -n "$RT_STATE" ]; then
         RT_ROWS+=("$repo"$'\t'"$RT_STATE"$'\t'"$RT_PR")
@@ -1173,15 +1177,10 @@ for repo in "${TARGETS[@]}"; do
     if $FLOW; then
         flow_registry="$SCRIPT_DIR/../flow/projects.json"
         if python3 -c 'import json,sys; sys.exit(sys.argv[2] not in json.load(open(sys.argv[1]))["projects"])' "$flow_registry" "$repo"; then
-            flow_args=(--registry "$flow_registry")
-            $APPLY && flow_args+=(--apply)
-            $AUDIT && flow_args+=(--audit)
-            if ! python3 "$SCRIPT_DIR/../flow/flow_rollout.py" "${flow_args[@]}" -- "$repo"; then
-                FLEET_ERRORS+=("$repo: flow migration or protection failed")
-            fi
-            # Run even when the migration step failed: rollout stops at the
-            # first profile drift, and with it every protection. ktn-linter's
-            # develop was deleted that way by a promotion merge (2026-12-05).
+            # The guarantee alone. The generator (flow_rollout.py) is run by
+            # hand: it compares each repository with a central pin that its
+            # own reviewed changes leave behind, so here it was red every day
+            # and, where the pin still matched, proposed to undo them.
             guarantee_args=(--registry "$flow_registry")
             if $AUDIT; then guarantee_args+=(--check); elif $APPLY; then guarantee_args+=(--apply); fi
             if ! python3 "$SCRIPT_DIR/../flow/flow_guarantee.py" "${guarantee_args[@]}" -- "$repo"; then

@@ -11,6 +11,10 @@
 #
 #   visibility      private | public | internal      absent: the lookup fails
 #   workflow.yml    the deployed .github/workflows/post-commit.yml; absent: 404
+#   workflow_fails  present: reading that file fails with HTTP 502 (not a 404)
+#   branch_fails    the same on the chore/post-commit branch
+#   rulesets_plan   present: GitHub refuses rulesets for the repository's plan
+#   rulesets_fail   present: listing the rulesets fails with HTTP 502
 #   content_fails   present: downloading that file's content fails
 #   open_pr         a URL: an open pull request exists on the enforce branch
 #   open_pr.fork    a URL: an open pull request from a FORK's branch of the same
@@ -53,6 +57,13 @@ printf '%s\n' "$*" >> "$D/calls.log"
 printf '%s %s\n' "${GH_TOKEN:--}" "$*" >> "$D/tokens.log"
 
 die() { printf 'fake-gh: %s\n' "$*" >&2; exit "${RC:-1}"; }
+# A refused `gh api` call: the real gh prints GitHub's JSON answer on STDOUT,
+# --jq or not, with no newline, then its own line on stderr, and exits 1. A
+# caller that keeps stdout and drops stderr therefore holds an error, not "".
+refuse() {   # refuse <status> <message>
+    printf '{"message":"%s","documentation_url":"https://docs.github.com/rest","status":"%s"}' "$2" "$1"
+    printf 'gh: %s (HTTP %s)\n' "$2" "$1" >&2; exit 1
+}
 unknown() { RC=97 die "unmocked call: gh $ARGS"; }
 ARGS="$*"
 
@@ -117,7 +128,7 @@ case "$sub" in
         esac ;;
     api)
         if [ "$endpoint" = installation/repositories ]; then
-            [ -s "$D/installation.${GH_TOKEN:-}" ] || die "HTTP 401 (no installation for this token)"
+            [ -s "$D/installation.${GH_TOKEN:-}" ] || refuse 401 "no installation for this token"
             out "$(cat "$D/installation.$GH_TOKEN")"; exit 0
         fi
         path="${endpoint%%\?*}"; query=""
@@ -126,16 +137,18 @@ case "$sub" in
         name="${rest%%/*}"; tail="${rest#"$name"}"; R="$D/$owner/$name"
         case "$method $tail" in
             "GET ")
-                [ -s "$R/visibility" ] || die "HTTP 502 (visibility lookup failed)"
+                [ -s "$R/visibility" ] || refuse 502 "visibility lookup failed"
                 out "$(jq -n --arg v "$(cat "$R/visibility")" '{visibility:$v, private:($v=="private")}')" ;;
             "GET /contents/.github/workflows/post-commit.yml")
                 case "$query" in
                     ref=main)
-                        [ -s "$R/workflow.yml" ] || die "Not Found (HTTP 404)"
-                        [ "$jqf" = .content ] && [ -e "$R/content_fails" ] && die "HTTP 500 (content download failed)"
+                        [ -e "$R/workflow_fails" ] && refuse 502 "contents lookup failed"
+                        [ -s "$R/workflow.yml" ] || refuse 404 "Not Found"
+                        [ "$jqf" = .content ] && [ -e "$R/content_fails" ] && refuse 500 "content download failed"
                         out "$(file_json "$R/workflow.yml")" ;;
                     ref=chore/post-commit)
-                        [ -s "$R/branch.yml" ] || die "Not Found (HTTP 404)"
+                        [ -e "$R/branch_fails" ] && refuse 502 "contents lookup failed"
+                        [ -s "$R/branch.yml" ] || refuse 404 "Not Found"
                         out "$(file_json "$R/branch.yml")" ;;
                     *) unknown ;;
                 esac ;;
@@ -145,11 +158,11 @@ case "$sub" in
             "GET /contents/.github/workflows/"*)
                 f="${tail#/contents/.github/workflows/}"
                 case "$query" in
-                    ref=main) [ -e "$R/rt-fail/$f" ] && die "HTTP 502 (contents lookup failed)"; src="$R/rt/$f" ;;
+                    ref=main) [ -e "$R/rt-fail/$f" ] && refuse 502 "contents lookup failed"; src="$R/rt/$f" ;;
                     ref=chore/runner-template) src="$R/rt-branch/$f" ;;
                     *) unknown ;;
                 esac
-                [ -s "$src" ] || die "Not Found (HTTP 404)"
+                [ -s "$src" ] || refuse 404 "Not Found"
                 out "$(file_json "$src")" ;;
             "PUT /contents/.github/workflows/"*)
                 f="${tail#/contents/.github/workflows/}"
@@ -157,11 +170,11 @@ case "$sub" in
             "GET /contents/.coderabbit.yaml"|"GET /contents/.coderabbit.local.yaml"|"GET /contents/.coderabbit.yml")
                 f="${tail#/contents/}"
                 case "$query" in
-                    ref=main) [ -e "$R/cr-fail/$f" ] && die "HTTP 502 (contents lookup failed)"; src="$R/cr/$f" ;;
+                    ref=main) [ -e "$R/cr-fail/$f" ] && refuse 502 "contents lookup failed"; src="$R/cr/$f" ;;
                     ref=chore/coderabbit) src="$R/cr-branch/$f" ;;
                     *) unknown ;;
                 esac
-                [ -e "$src" ] || die "Not Found (HTTP 404)"
+                [ -e "$src" ] || refuse 404 "Not Found"
                 if [ -e "$R/cr-too-large" ]; then out '{"sha":"abc","content":"","encoding":"none"}'; else out "$(file_json "$src")"; fi ;;
             "PUT /contents/.coderabbit.yaml"|"PUT /contents/.coderabbit.local.yaml")
                 f="${tail#/contents/}"; [ "$branch" = chore/coderabbit ] || die "PUT to $branch, not chore/coderabbit"
@@ -173,11 +186,14 @@ case "$sub" in
             "GET /git/refs/heads/chore/coderabbit") out '{"ref":"refs/heads/chore/coderabbit"}' ;;
             "GET /git/ref/heads/main") out '{"object":{"sha":"0000000000000000000000000000000000000001"}}' ;;
             "POST /git/refs")
-                [ -e "$R/cr-branch-exists" ] && die "Reference already exists (HTTP 422)"
+                [ -e "$R/cr-branch-exists" ] && refuse 422 "Reference already exists"
                 out '{"ref":"refs/heads/chore/post-commit"}' ;;
             "GET /git/refs/heads/chore/post-commit") out '{"ref":"refs/heads/chore/post-commit"}' ;;
             "GET /git/refs/heads/chore/runner-template") out '{"ref":"refs/heads/chore/runner-template"}' ;;
-            "GET /rulesets") out '[{"id":1,"name":"post-commit"}]' ;;
+            "GET /rulesets")
+                [ -e "$R/rulesets_plan" ] && refuse 403 "Upgrade to GitHub Pro or make this repository public to enable this feature."
+                [ -e "$R/rulesets_fail" ] && refuse 502 "rulesets lookup failed"
+                out '[{"id":1,"name":"post-commit"}]' ;;
             "GET /rulesets/1") out '{"id":1,"name":"post-commit","bypass_actors":[]}' ;;
             "PUT /rulesets/1"|"POST /rulesets") out '{"id":1}' ;;
             *) unknown ;;

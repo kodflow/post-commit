@@ -105,9 +105,9 @@ volume ceilings exist only to keep a promotion readable by its reviewer, so
 accepted and ignored: there is no request to move. `reviewers` stays required,
 because other tools read it. `flow_cli.py simulate` follows the same key.
 `flow_rollout.py` rebuilds a policy from `projects.json`, which has no
-per-project value for this key: where its profile still matches the repository,
-the daily run proposes a pull request that drops the key. It cannot merge
-without `flow:merge` and `flow:policy`.
+per-project value for this key: run by hand with `--apply` on a repository whose
+profile still matches, it proposes a pull request that drops the key. The daily
+run no longer calls it.
 
 ### More checks required on develop
 
@@ -147,7 +147,7 @@ Actions (15368): the controller cannot read a check pinned to another one.
   without the owner: only then does the command refuse the key as the daily run
   would.
 - **When**: the policy is read on the project's `main`. Once the key is there and
-  the managed files match on both branches, the daily `enforce.yml` run installs
+  each branch holds the files its own policy pins, the daily `enforce.yml` run installs
   the rule by itself: approve the key before promoting it. Until then nothing
   more is required, and the controller does not say so.
 - **Going back**: remove the key and promote. The next daily run, or
@@ -161,8 +161,8 @@ Actions (15368): the controller cannot read a check pinned to another one.
   the key is refused there and that repository's rules are left as they are, with
   an error in the run. Repository rulesets, the fallback, accept it.
 
-As with `promotion_review`, `projects.json` has no value for this key: where its
-profile still matches, the daily run proposes a pull request that drops it.
+As with `promotion_review`, `projects.json` has no value for this key:
+`flow_rollout.py --apply`, run by hand, proposes a pull request that drops it.
 
 Limits cover files, added plus removed lines, total patch bytes and largest
 per-file patch. Binary changes count actual blob bytes. Metrics use simulated
@@ -277,13 +277,25 @@ Unrelated rulesets and existing migration PR edits are preserved.
 
 Rollout stops at the first profile drift, and with it every protection. On
 ktn-linter that left develop unprotected; a promotion merge with
-`delete_branch_on_merge` deleted it. `flow/flow_guarantee.py` therefore runs on
-its own once the policy is on main, without regenerating the migration: develop
+`delete_branch_on_merge` deleted it. `flow/flow_guarantee.py` therefore works
+alone once the policy is on main, and the daily run calls nothing else: develop
 exists (created from main), `flow-branch-guard` forbids deleting or force-pushing
 develop and main with no bypass, merge commits are allowed, the `flow:*` labels
-exist, and flow-develop/flow-main/flow-writer are reconciled as soon as the
-`managed_files` pinned in the installed policy match on both branches. The
-controller also recreates develop at the promotion head if a merge removed it.
+exist, and flow-develop/flow-main/flow-writer are reconciled as soon as each
+branch holds the `managed_files` its own policy pins. The controller also
+recreates develop at the promotion head if a merge removed it.
+
+- **Each branch by its own policy**: a CI change that `flow:policy` let into
+  develop waits there for its promotion, and is not a drift. A managed file that
+  differs from the policy beside it is one, on either branch: the run is red and
+  the three rulesets are left as they are. What they require is always read from
+  main's policy, so a change on develop loosens nothing before its promotion.
+- **Rules by what the policy sets**: a field GitHub adds to a rule is ignored. One
+  more or one less bypass actor, branch, rule or required check is a drift, and
+  is repaired.
+- **A plan without rulesets**: the result says `"rules": "unavailable:plan"` and the
+  rest is still guaranteed. It is a state, not a failure.
+- **Before installation**: `not-installed`, nothing is written, the run stays green.
 
 ```sh
 python flow/flow_guarantee.py --check -- kodflow/ktn-linter   # drift, exit 1
@@ -291,11 +303,13 @@ python flow/flow_guarantee.py --apply -- kodflow/ktn-linter   # repair
 ```
 
 `scripts/enforce.sh --flow` connects deployment to fleet reconciliation; the
-scheduled workflow enables it. Existing callers without the flag keep their
+scheduled workflow enables it. It runs the guarantee alone: the generator,
+`flow_rollout.py`, is run by hand. Existing callers without the flag keep their
 old behavior. Profiles currently cover post-commit, ktn-linter, agent, libprobe
 and sdk against inspected workflow blob SHA values. Other repositories report
 flow=needs-profile; their job classification is never guessed or called migrated.
-Workflow source drift requires a reviewed profile update.
+Workflow source drift requires a reviewed profile update before the generator can
+be run again; the daily run does not read it.
 
 Managed policy/CI changes after enrollment require administrator authorization
 through `flow:policy` on their integration PR and promotion. Ordinary feature PRs
