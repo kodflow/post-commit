@@ -14,9 +14,14 @@ policy is on main) it reads the installed state and makes sure that:
 - merge commits are allowed (promotions merge with merge_method=merge);
 - the flow:merge / flow:correction / flow:policy / flow:volume labels exist;
 - the producer-dependent rulesets (flow-develop, flow-main, flow-writer) are
-  reconciled once the managed files pinned in the installed policy match on
-  both branches. Their required checks are never installed before their
-  producer, except integration_checks: nothing proves that those jobs exist.
+  reconciled once each branch holds the managed files its own policy pins:
+  develop may be ahead of main, by a change flow:policy authorized. What the
+  rules require is always read from main's policy. Their required checks are
+  never installed before their producer, except integration_checks: nothing
+  proves that those jobs exist.
+
+Where GitHub refuses rulesets for the repository's plan, the rest is still
+guaranteed and the result says "rules": "unavailable:plan".
 
 Default is a dry run that reports drift; --check exits non-zero on drift;
 --apply repairs it. Unrelated rulesets and settings are left alone.
@@ -27,7 +32,7 @@ import json
 import os
 from pathlib import Path
 
-from flow_api import APIError, GitHub, reconcile_rules, repository_name
+from flow_api import APIError, GitHub, plan_refuses_rules, reconcile_rules, repository_name
 from flow_controller import contents
 from flow_policy import validate_policy
 
@@ -70,9 +75,9 @@ def branch_head(api, repo, branch):
         raise
 
 
-def installed_policy(api, repo):
+def installed_policy(api, repo, branch="main"):
     try:
-        raw, _ = contents(api, repo, POLICY_PATH, "main")
+        raw, _ = contents(api, repo, POLICY_PATH, branch)
     except APIError as error:
         if error.status == 404:
             return None
@@ -80,12 +85,20 @@ def installed_policy(api, repo):
     return validate_policy(json.loads(raw))
 
 
-def producer_drift(api, repo, policy, branch, ref=None):
-    """Managed files whose blob on branch (read at ref) differs from the policy pin."""
+def producer_drift(api, repo, policy, branch):
+    """What proves that a branch does not hold the producers its own policy pins."""
+    if policy is None:
+        return [f"{branch}:{POLICY_PATH}"]
+    managed = policy.get("managed_files")
+    if (not isinstance(managed, dict) or not managed
+            or policy.get("qualification_workflow") not in managed):
+        # Without a pin on the qualification workflow nothing proves its
+        # producers exist; required checks would then wait forever.
+        return [f"{branch}:policy:managed_files"]
     drift = []
-    for path, expected in sorted(policy.get("managed_files", {}).items()):
+    for path, expected in sorted(managed.items()):
         try:
-            actual = api.request("GET", f"repos/{repo}/contents/{path}?ref={ref or branch}").get("sha")
+            actual = api.request("GET", f"repos/{repo}/contents/{path}?ref={branch}").get("sha")
         except APIError as error:
             if error.status != 404:
                 raise
@@ -140,24 +153,25 @@ def guarantee(api, repo, *, apply=False):
     for name in ensure_labels(api, repo, apply=apply):
         drift.append(f"label-missing:{name}")
 
-    guard = reconcile_rules(api, f"repos/{repo}/rulesets", [guard_ruleset()], apply=apply)
+    unavailable = False
+    try:
+        guard = reconcile_rules(api, f"repos/{repo}/rulesets", [guard_ruleset()], apply=apply)
+    except APIError as error:
+        if not plan_refuses_rules(error):
+            raise
+        guard, unavailable = [], True
     drift += [f"ruleset-{'missing' if c['method'] == 'POST' else 'altered'}:{GUARD_NAME}" for c in guard]
     changes += guard
 
-    # A develop not yet created (dry run) will be main's content: read it there.
-    absent = "develop-missing" in drift and not apply
-    managed = policy.get("managed_files")
-    if (not isinstance(managed, dict) or not managed
-            or policy.get("qualification_workflow") not in managed):
-        # Without a pin on the qualification workflow nothing proves its
-        # producers exist; required checks would then wait forever.
-        pending = ["policy:managed_files"]
-    else:
-        pending = (producer_drift(api, repo, policy, "develop", "main" if absent else None)
-                   + producer_drift(api, repo, policy, "main"))
+    # Each branch against its own policy: main's pins say nothing of a develop
+    # that a reviewed change took ahead of it.
+    pending = producer_drift(api, repo, policy, "main")
+    # A develop not yet created (dry run) will be main's content, judged above.
+    if apply or "develop-missing" not in drift:
+        pending = producer_drift(api, repo, installed_policy(api, repo, "develop"), "develop") + pending
     if pending:
         drift += [f"producer-not-installed:{item}" for item in pending]
-    else:
+    elif not unavailable:
         from flow_rollout import protect
         protected = protect(api, repo, policy, apply=apply)
         drift += [f"ruleset-{'missing' if c['method'] == 'POST' else 'altered'}:{c['payload']['name']}"
@@ -173,6 +187,7 @@ def guarantee(api, repo, *, apply=False):
         # reported, and the run fails, until a reviewed install PR lands.
         state = "producers-pending" if pending else "repaired"
     return {"state": state, "drift": drift, "changes": changes,
+            **({"rules": "unavailable:plan"} if unavailable else {}),
             "delete_branch_on_merge": metadata.get("delete_branch_on_merge")}
 
 

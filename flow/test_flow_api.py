@@ -1,3 +1,4 @@
+import copy
 import unittest
 
 from flow_api import GitHub, authorized_label, reconcile_rules
@@ -47,6 +48,56 @@ class APITests(unittest.TestCase):
         changes = reconcile_rules(api, "repos/a/b/rulesets", desired, apply=True)
         self.assertEqual(changes[0]["method"], "PUT")
         self.assertEqual(api.mutations[0][2]["enforcement"], "active")
+
+    def as_github_returns(self, desired):
+        """The fields GitHub adds to post-commit's own rulesets, read on 2026-12-28."""
+        rules = [copy.deepcopy(rule) for rule in desired]  # one by one: they share their parts
+        for rule in rules:
+            rule |= {"source_type": "Repository", "current_user_can_bypass": "never", "updated_at": "2026-12-28"}
+            for item in rule["rules"]:
+                if item["type"] == "pull_request":
+                    item["parameters"] |= {"allowed_merge_methods": ["merge", "squash", "rebase"],
+                                           "require_extra_approval_for_unattributed_changes": True,
+                                           "required_reviewers": []}
+        return dict(enumerate(rules, 1))
+
+    def test_fields_github_adds_are_not_a_drift(self):
+        api, desired = FakeAPI(), rulesets(example_policy())
+        api.rules = self.as_github_returns(desired)
+        self.assertEqual(reconcile_rules(api, "repos/a/b/rulesets", desired, apply=True), [])
+        api.rules[1]["rules"].reverse()
+        self.assertEqual(reconcile_rules(api, "repos/a/b/rulesets", desired), [])
+
+    def test_everything_the_policy_sets_is_still_a_drift(self):
+        desired = rulesets(example_policy())
+        def parameters(rule, kind):
+            return next(item for item in rule["rules"] if item["type"] == kind)["parameters"]
+        def checks(rule):
+            return parameters(rule, "required_status_checks")["required_status_checks"]
+        alterations = {
+            "enforcement": lambda r: r.update(enforcement="evaluate"),
+            "a bypass actor": lambda r: r["bypass_actors"].append(
+                {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}),
+            "bypass actors not shown": lambda r: r.pop("bypass_actors"),
+            "a branch excluded": lambda r: r["conditions"]["ref_name"]["exclude"].append("refs/heads/develop"),
+            "a branch dropped": lambda r: r["conditions"]["ref_name"].update(include=[]),
+            "a rule dropped": lambda r: r["rules"].pop(0),
+            "a rule added": lambda r: r["rules"].append({"type": "required_signatures"}),
+            "a rule replaced": lambda r: r["rules"][0].update(type="non_fast_forward"),
+            "a check dropped": lambda r: checks(r).pop(),
+            "a check added": lambda r: checks(r).append({"context": "x", "integration_id": 1}),
+            "a check from another App": lambda r: checks(r)[0].update(integration_id=1),
+            "a check from anyone": lambda r: checks(r)[0].pop("integration_id"),
+            "a parameter": lambda r: parameters(r, "pull_request").update(required_approving_review_count=1),
+        }
+        for name, alter in alterations.items():
+            with self.subTest(name):
+                api = FakeAPI()
+                api.rules = self.as_github_returns(desired)
+                alter(api.rules[1])
+                changes = reconcile_rules(api, "repos/a/b/rulesets", desired, apply=True)
+                self.assertEqual([change["payload"]["name"] for change in changes], ["flow-develop"])
+                self.assertEqual(api.mutations[0][2], desired[0])
 
     def test_inherited_rule_cannot_be_overwritten_via_repo_endpoint(self):
         api = FakeAPI()

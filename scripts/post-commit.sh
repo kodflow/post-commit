@@ -222,7 +222,8 @@ sha256_lines() {
 ATTR_FILE="$(mktemp)"; FMT_FILE="$(mktemp)"; SEC_FILE="$(mktemp)"; IDENT_FILE="$(mktemp)"
 TRAIL_FILE="$(mktemp)"; AGENT_FILE="$(mktemp)"; MCP_FILE="$(mktemp)"; REPORT_BODY="$(mktemp)"
 DENY_OUT="$(mktemp)"; FOREIGN_IDS="$(mktemp)"; PAT_FILE="$(mktemp)"
-trap 'rm -f "$ATTR_FILE" "$FMT_FILE" "$SEC_FILE" "$IDENT_FILE" "$TRAIL_FILE" "$AGENT_FILE" "$MCP_FILE" "$REPORT_BODY" "$DENY_OUT" "$FOREIGN_IDS" "$PAT_FILE"' EXIT
+SCAN_DIR="$(mktemp -d)"
+trap 'rm -f "$ATTR_FILE" "$FMT_FILE" "$SEC_FILE" "$IDENT_FILE" "$TRAIL_FILE" "$AGENT_FILE" "$MCP_FILE" "$REPORT_BODY" "$DENY_OUT" "$FOREIGN_IDS" "$PAT_FILE"; rm -rf "$SCAN_DIR"' EXIT
 ATTR_N=0; ATTR_SCANNED=0; FMT_N=0; FMT_SCANNED=0; SEC_N=0; IDENT_N=0; TRAIL_N=0; AGENT_N=0; MCP_N=0
 FOREIGN_N=0; DENY_N=0
 AGENT_ROOT_N=0
@@ -361,6 +362,110 @@ else
     fi
 fi
 
+# The loop below costs a dozen processes per commit: minutes over a history of
+# thousands, on every pull request, for commits that are nearly all clean. So
+# the whole history first goes through ONE pass of the same rules, and only the
+# commits that pass cannot clear are given to the loop. The loop alone still
+# judges and words the report; this only decides what it need not look at.
+#
+# select_suspects: reads $RAW, leaves in $SCAN_DIR/suspects the records the
+# loop must judge, whole and in order, and in $SCAN_DIR/total how many there
+# are in all. It may keep a clean commit, never drop one the loop would refuse:
+#   · grep, its flags and its locale are the loop's, over the same lines, so a
+#     pattern cannot mean one thing here and another there. -a only keeps one
+#     badly encoded message from silencing the output for all the others;
+#   · what awk cannot read exactly as the loop does goes to the loop.
+# Returns 1 when any part of it fails: the caller then judges every commit.
+select_suspects() {
+    local d="$SCAN_DIR" rc
+    # The last record is what follows the last separator, which the loop never
+    # reads either; the `#` keeps it from being empty, so there always is one.
+    printf '%s\n#' "$RAW" | LC_ALL=C awk -v RS=$'\x1e' -v d="$d" '
+        function record(rec, id,    sha, rest, f, i, p, odd) {
+            sub(/^\n/, "", rec)
+            p = index(rec, "\037")
+            sha = p ? substr(rec, 1, p - 1) : rec
+            if (sha == "") return
+            total++
+            odd = (!p || sha !~ /^[0-9a-f]+$/)
+            rest = substr(rec, p + 1)
+            for (i = 1; i <= 5 && !odd; i++) {
+                p = index(rest, "\037")
+                if (!p) { odd = 1; break }
+                f[i] = substr(rest, 1, p - 1); rest = substr(rest, p + 1)
+                if (f[i] ~ /\n/) odd = 1
+            }
+            if (odd) { print id > (d "/odd"); return }
+            print f[2] > (d "/emails"); print id > (d "/emails.id")
+            print f[4] > (d "/emails"); print id > (d "/emails.id")
+            # Where the lines of this commit start, and whether its message
+            # is plain ASCII (see the trailers below).
+            print line + 1, id, (rest ~ /[^\001-\177]/ ? "raw" : "ascii") > (d "/starts")
+            print rest "\nauthor: " f[1] " <" f[2] ">\ncommitter: " f[3] " <" f[4] ">" > (d "/lines")
+            line += gsub(/\n/, "&", rest) + 3
+        }
+        BEGIN { n = split("odd emails emails.id starts lines", names, " ")
+                for (i = 1; i <= n; i++) printf "" > (d "/" names[i]) }
+        NR > 1 { record(prev, NR - 1) }
+        { prev = $0 }
+        END { print total + 0 > (d "/total") }' || return 1
+
+    printf '%s\n' "${PATTERNS[@]}" > "$d/patterns" || return 1
+    grep -a -n -iE -f "$d/patterns" -- "$d/lines" > "$d/hits"; rc=$?
+    [ "$rc" -le 1 ] || return 1
+
+    : > "$d/bad-emails"; : > "$d/bad-trailers"; : > "$d/odd-trailers"
+    if [ -n "$IDENT_RE" ] && [ "$FOREIGN" != "true" ]; then
+        grep -a -n -v -iE -- "$IDENT_RE" "$d/emails" > "$d/bad-emails"; rc=$?
+        [ "$rc" -le 1 ] || return 1
+        grep -a -n -iE -- "$TRAILER_RE" "$d/lines" > "$d/trailers"; rc=$?
+        [ "$rc" -le 1 ] || return 1
+        # A trailer of the ordinary shape, `Key: Name <address>`, is cleared
+        # here: a bot by its name, anyone else by the address, against the same
+        # allow-list. Any other shape, and any message that is not plain ASCII,
+        # is left to the loop.
+        : > "$d/addresses"; : > "$d/addresses.line"
+        LC_ALL=C awk -v d="$d" '
+            FNR == NR { start[++n] = $1; kind[n] = $3; next }
+            {
+                p = index($0, ":"); at = substr($0, 1, p - 1) + 0; text = substr($0, p + 1)
+                while (m < n && start[m + 1] <= at) m++
+                name = text; opened = gsub(/</, "<", name); closed = gsub(/>/, ">", name)
+                a = index(text, "<"); b = index(text, ">")
+                if (kind[m] != "ascii" || text ~ /[^\t -~]/ || opened != 1 || closed != 1 || b < a) {
+                    print at ":" > (d "/odd-trailers"); next
+                }
+                name = substr(text, 1, a - 1); sub(/^[^:]*:/, "", name); sub(/[ \t]+$/, "", name)
+                if (tolower(name) ~ /\[bot\]$/) next
+                print substr(text, a + 1, b - a - 1) > (d "/addresses"); print at > (d "/addresses.line")
+            }' "$d/starts" "$d/trailers" || return 1
+        grep -a -n -v -iE -- "$IDENT_RE" "$d/addresses" > "$d/bad-addresses"; rc=$?
+        [ "$rc" -le 1 ] || return 1
+        LC_ALL=C awk -F: 'FNR == NR { line[FNR] = $1; next } { print line[$1] ":" }' \
+            "$d/addresses.line" "$d/bad-addresses" > "$d/bad-trailers" || return 1
+    fi
+
+    # Line numbers back to commits, then the records themselves, untouched.
+    (
+        cat "$d/odd" || exit 1
+        LC_ALL=C awk -F: 'FNR == NR { id[FNR] = $1; next } { print id[$1] }' "$d/emails.id" "$d/bad-emails" || exit 1
+        cut -d: -f1 "$d/hits" "$d/bad-trailers" "$d/odd-trailers" | sort -n \
+            | LC_ALL=C awk 'FNR == NR { start[++n] = $1; id[n] = $2; next }
+                            { while (m < n && start[m + 1] <= $1 + 0) m++; print id[m] }' "$d/starts" - || exit 1
+    ) > "$d/ids" || return 1
+    printf '%s\n#' "$RAW" | LC_ALL=C awk -v ids="$d/ids" -v RS=$'\x1e' '
+        BEGIN { rs = RS; RS = "\n"; while ((getline id < ids) > 0) keep[id] = 1; RS = rs }
+        NR in keep { printf "%s\036", $0 }' > "$d/suspects" || return 1
+}
+COUNTED=false
+if select_suspects; then
+    COUNTED=true
+    ATTR_SCANNED=$((ATTR_SCANNED + $(cat "$SCAN_DIR/total")))
+    RAW="$(cat "$SCAN_DIR/suspects")"
+else
+    echo "::notice::the one-pass scan failed, every commit is judged one by one" >&2
+fi
+
 while IFS= read -r -d $'\x1e' REC; do
     REC="${REC#$'\n'}"
     SHA="${REC%%$'\x1f'*}"; [ -z "$SHA" ] && continue
@@ -370,13 +475,13 @@ while IFS= read -r -d $'\x1e' REC; do
     CN="${REST%%$'\x1f'*}"; REST="${REST#*$'\x1f'}"
     CE="${REST%%$'\x1f'*}"; REST="${REST#*$'\x1f'}"
     SUBJ="${REST%%$'\x1f'*}"; BODY="${REST#*$'\x1f'}"
-    ATTR_SCANNED=$((ATTR_SCANNED + 1))
+    $COUNTED || ATTR_SCANNED=$((ATTR_SCANNED + 1))
 
     # Foreign-history mode: the deny list above decides who may appear.
     if [ -n "$IDENT_RE" ] && [ "$FOREIGN" != "true" ]; then
         BAD=""
-        printf '%s' "$AE" | grep -qiE -- "$IDENT_RE" || BAD="author $AN <$AE>"
-        if ! printf '%s' "$CE" | grep -qiE -- "$IDENT_RE"; then
+        grep -qiE -- "$IDENT_RE" <<< "$AE" || BAD="author $AN <$AE>"
+        if ! grep -qiE -- "$IDENT_RE" <<< "$CE"; then
             [ -n "$BAD" ] && BAD="$BAD; "
             BAD="${BAD}committer $CN <$CE>"
         fi
@@ -392,8 +497,8 @@ while IFS= read -r -d $'\x1e' REC; do
             [ -n "$TL" ] || continue
             TEMAIL="$(printf '%s' "$TL" | sed -n 's/.*<\([^>]*\)>.*/\1/p')"
             TNAME="$(printf '%s' "$TL" | sed -n 's/^[^:]*:[[:space:]]*\(.*\)<.*/\1/p' | sed 's/[[:space:]]*$//')"
-            printf '%s' "$TNAME" | grep -qiE '\[bot\]$' && continue
-            [ -n "$TEMAIL" ] && printf '%s' "$TEMAIL" | grep -qiE -- "$IDENT_RE" && continue
+            grep -qiE '\[bot\]$' <<< "$TNAME" && continue
+            [ -n "$TEMAIL" ] && grep -qiE -- "$IDENT_RE" <<< "$TEMAIL" && continue
             BADT="${BADT:+$BADT; }$(printf '%s' "$TL" | sed 's/^[[:space:]]*//' | cut -c1-100)"
         done < <(printf '%s' "$BODY" | grep -iE -- "$TRAILER_RE" 2>/dev/null)
         if [ -n "$BADT" ]; then
@@ -403,8 +508,12 @@ while IFS= read -r -d $'\x1e' REC; do
     fi
 
     HAY="$BODY"$'\n'"author: $AN <$AE>"$'\n'"committer: $CN <$CE>"
+    # Here-strings, never `printf | grep -q`: grep stops at its first match, and
+    # a message still being written then dies of SIGPIPE, which pipefail turns
+    # into "no match". A tainted commit passed that way, at random from a few
+    # kilobytes and always past the size of a pipe.
     for pattern in "${PATTERNS[@]}"; do
-        if printf '%s' "$HAY" | grep -qiE -- "$pattern"; then
+        if grep -qiE -- "$pattern" <<< "$HAY"; then
             ATTR_N=$((ATTR_N + 1))
             if [ "$ATTR_N" -le "$MAX_REPORT" ]; then
                 MATCH="$(printf '%s' "$HAY" | grep -iE -- "$pattern" | head -1 | cut -c1-120)"
