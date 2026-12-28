@@ -28,7 +28,8 @@ from urllib.parse import quote
 from flow_api import APIError, GitHub, repository_name
 from flow_policy import POLICY_PATH, PROMOTION_PREFIX, policy_version
 from promotion import (BOT_LOGIN, GATE_JOB, MERGED, RED, RED_CONCLUSIONS, REFUSED, WAITING, Decision, Finding,
-                       branch_name, changed_ci_files, judge, policy_for, read_file, settle)
+                       Facts, branch_name, changed_ci_files, judge, merged_elsewhere, policy_for, post_status, read_file,
+                       settle)
 
 LOOK_EVERY = 60             # seconds between two looks
 FOLLOW_FOR = 50 * 60        # the App's token lasts one hour
@@ -104,7 +105,7 @@ def code(text):
 class Promoter:
     def __init__(self, api, repo, *, sleep=time.sleep, now=lambda: datetime.now(timezone.utc), log=print):
         self.api, self.sleep, self.now, self.log = api, sleep, now, log
-        self.public, self.said = False, None
+        self.public, self.said, self.placed = False, None, {}
         found = self.retry("read the repository", lambda: api.request("GET", f"repos/{repository_name(repo)}"))
         # GitHub's own spelling: heads are compared with it.
         self.repo, self.trunk = found["full_name"], found["default_branch"]
@@ -203,14 +204,16 @@ class Promoter:
         started on the trunk: a deployment may cancel its own former run.
 
         A release or a deployment is often chained to them (workflow_run). Such
-        a run does not say what started it, and any other workflow that ends
-        gives it the same commit: it counts when it starts right after one ends.
+        a run does not say what started it, and its commit is the tip of the
+        trunk when it starts, which a later promotion may have moved: it counts
+        when it starts right after one ends, whatever its commit.
         """
-        listed = [run for run in self.api.pages(f"repos/{self.repo}/actions/runs", "workflow_runs",
-                                                {"head_sha": pr["merge_commit_sha"]})
-                  if run["head_branch"] == self.trunk]
-        kept = [run for run in listed if run["event"] == "push"]
-        chained = sorted((run for run in listed if run["event"] == "workflow_run"), key=lambda run: run["created_at"])
+        endpoint = f"repos/{self.repo}/actions/runs"
+        kept = [run for run in self.api.pages(endpoint, "workflow_runs", {
+            "head_sha": pr["merge_commit_sha"], "event": "push"}) if run["head_branch"] == self.trunk]
+        chained = sorted(self.api.pages(endpoint, "workflow_runs", {
+            "event": "workflow_run", "branch": self.trunk, "created": ">=" + pr["merged_at"]}) if kept else (),
+            key=lambda run: run["created_at"])
         for run in chained:
             if any(parent["status"] == "completed"
                    and timedelta(0) <= when(run["created_at"]) - when(parent["updated_at"]) <= CHAINED_WITHIN
@@ -384,7 +387,10 @@ class Promoter:
             if merged is None:
                 facts, decision = self.retry("look at the promotion",
                                              lambda: settle(self.api, self.repo, number, apply=True))
-                decision = unless_stalled(facts, decision, self.now())
+                judged, decision = decision, unless_stalled(facts, decision, self.now())
+                if decision is not judged:
+                    # settle() has just posted that it waits.
+                    self.retry("post the refusal", lambda: post_status(self.api, facts, decision))
                 self.say(f"promotion {decision.outcome}", "" if decision.reason == decision.outcome else decision.reason)
                 if decision.outcome == MERGED:
                     # Read again: facts was read before the merge.
@@ -400,7 +406,7 @@ class Promoter:
             if merged and published is None:
                 published = self.report(merged)
                 if published is not None:
-                    self.say("published" if published else "merged, but a publication is red")
+                    self.say("published" if published else "merged, but not all is green after it")
             if published is not None and not previous:
                 return 0 if published else 1
             if self.now() >= until:
@@ -440,6 +446,7 @@ class Promoter:
     def report(self, pr):
         """Whether what a merged promotion started on the trunk went well; None
         while it goes on. A red is said once, on the pull request."""
+        placed = self.well_placed(pr)
         runs = self.retry("read the runs of the trunk", lambda: self.push_runs(pr))
         # A run that waits for somebody's approval may do so for days.
         if any(run["status"] not in ("completed", "waiting") for run in runs):
@@ -452,7 +459,22 @@ class Promoter:
             self.comment(pr["number"], "<!-- promote:publications -->", "\n\n".join((
                 f"{self.author(pr)} this promotion is merged, but what it started on `{self.trunk}` is not all green:",
                 bullets([f"[{code(run['name'])}]({run['html_url']}): {run['conclusion']}" for run in red]))))
-        return not red
+        return placed and not red
+
+    def well_placed(self, pr):
+        """Whether the merge landed on the trunk the promotion was tested on."""
+        number = pr["number"]
+        if number not in self.placed:
+            parent = self.retry("read the merge commit", lambda: merged_elsewhere(self.api, self.repo, pr))
+            if parent:
+                decision = Decision(RED, (Finding(RED, "trunk-moved-during-the-merge"),))
+                self.retry("post the red", lambda: post_status(self.api, Facts(self.repo, self.trunk, pr), decision))
+                self.comment(number, "<!-- promote:trunk-moved -->",
+                             f"{self.author(pr)} this promotion is **red**: it was tested on {pr['base']['sha']}, but "
+                             f"`{self.trunk}` had moved to {parent} when it was merged. Nobody tested the two together. "
+                             f"Bring `{self.trunk}` back into `develop`, then promote again.")
+            self.placed[number] = parent is None
+        return self.placed[number]
 
 
 def overdue(api, repo, trunk, now):

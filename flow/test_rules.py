@@ -9,7 +9,7 @@ from flow_api import APIError
 from flow_controller import blob_sha
 from flow_policy import rulesets as rulesets_v1
 from promotion import BOT_LOGIN
-from rules import APP_ID, SAVED_MARKER, desired_rules, install, reconcile, rule_blocks
+from rules import APP_ID, SAVED_MARKER, desired_rules, install, reconcile, restorable, rule_blocks
 from test_flow_policy import example_policy
 from test_flow_policy_v2 import policy_v2
 
@@ -271,7 +271,7 @@ class InstallTests(unittest.TestCase):
                 report = self.install(repo)
                 self.assertIn(f"blocks: classic protection of main ({reason})", report["drift"])
                 self.assertEqual(repo.protections, {})
-                self.assertEqual(repo.saved()["branch_protection"], {"main": protection})
+                self.assertEqual(repo.saved()["branch_protection"], {"main": restorable(protection)})
                 self.assert_settled(repo)
 
     def test_a_harmless_classic_protection_is_kept(self):
@@ -367,6 +367,80 @@ class InstallTests(unittest.TestCase):
         named = policy_v2(trunk="release/1.x")
         self.assertEqual(self.install(repo, named)["state"], "repaired")
         self.assert_settled(repo, named)
+
+
+class FormerFlowRulesTests(unittest.TestCase):
+    """A flow-* ruleset that install() did not write is not a drift."""
+
+    def version_1(self):
+        return [{**item, "source_type": "Repository"} for item in rulesets_v1(example_policy())]
+
+    def test_version_1_rules_are_not_replaced_without_a_copy(self):
+        for former in (self.version_1(), self.version_1()[:2], self.version_1()[1:2]):
+            with self.subTest(names=[item["name"] for item in former]):
+                repo = FakeRepository(GATE, *former)
+                before = copy.deepcopy(repo.rulesets)
+                for _ in range(2):
+                    report = install(repo, "a/b", policy_v2(), apply=True)
+                    self.assertEqual(report["state"], "blocked")
+                    self.assertIn("ruleset flow-main (not one of version 2, and no copy of it is saved)",
+                                  report["blockers"])
+                    self.assertEqual((repo.rulesets, repo.writes), (before, []))
+                self.assertEqual(install(repo, "a/b", policy_v2(), saved_on=5, apply=True)["state"], "repaired")
+                self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "conform")
+
+    def test_a_disabled_one_is_saved_too(self):
+        former = self.version_1()
+        former[1]["enforcement"] = "disabled"
+        repo = FakeRepository(*former)
+        install(repo, "a/b", policy_v2(), saved_on=5, apply=True)
+        self.assertEqual({item["name"] for item in repo.saved()["rulesets"]},
+                         {"flow-develop", "flow-main", "flow-writer"})
+
+    def test_our_own_drift_is_repaired_without_a_copy(self):
+        repo = FakeRepository(GATE)
+        install(repo, "a/b", policy_v2(), apply=True)
+        for item in repo.rulesets.values():
+            if item["name"] != "post-commit":
+                item["bypass_actors"] = [{"actor_type": "RepositoryRole", "actor_id": 5, "bypass_mode": "always"}]
+        self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "repaired")
+        self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "conform")
+
+    def test_a_missing_one_is_created_without_a_copy(self):
+        for name in ("flow-develop", "flow-main", "flow-writer"):
+            repo = FakeRepository(GATE)
+            install(repo, "a/b", policy_v2(), apply=True)
+            repo.rulesets = {number: item for number, item in repo.rulesets.items() if item["name"] != name}
+            self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "repaired")
+
+
+class RestorableTests(unittest.TestCase):
+    def test_a_protection_is_saved_as_github_takes_it_back(self):
+        self.assertEqual(restorable({
+            "url": "u", "enforce_admins": {"url": "u", "enabled": True}, "required_signatures": {"enabled": True},
+            "required_conversation_resolution": {"enabled": True},
+            "required_status_checks": {"url": "u", "strict": True, "contexts": ["test", "bazel"], "checks": [
+                {"context": "test", "app_id": None}, {"context": "bazel", "app_id": ACTIONS}]},
+            "required_pull_request_reviews": {
+                "url": "u", "dismiss_stale_reviews": True, "required_approving_review_count": 1,
+                "dismissal_restrictions": {"url": "u", "users": [{"login": "a"}], "teams": [{"slug": "t"}]}},
+            "restrictions": {"url": "u", "users": [], "teams": [], "apps": [{"slug": "bot"}]}}), {
+                "protection": {
+                    "enforce_admins": True, "required_conversation_resolution": True, "required_linear_history": False,
+                    "allow_force_pushes": False, "allow_deletions": False, "block_creations": False,
+                    "lock_branch": False, "allow_fork_syncing": False,
+                    "required_status_checks": {"strict": True, "contexts": [], "checks": [
+                        {"context": "test", "app_id": -1}, {"context": "bazel", "app_id": ACTIONS}]},
+                    "required_pull_request_reviews": {
+                        "dismiss_stale_reviews": True, "required_approving_review_count": 1,
+                        "dismissal_restrictions": {"users": ["a"], "teams": ["t"], "apps": []}},
+                    "restrictions": {"users": [], "teams": [], "apps": ["bot"]}},
+                "required_signatures": True})
+
+    def test_what_it_does_not_hold_is_null(self):
+        found = restorable({})["protection"]
+        for key in ("required_status_checks", "required_pull_request_reviews", "restrictions"):
+            self.assertIsNone(found[key])
 
 
 class ReconcileTests(unittest.TestCase):

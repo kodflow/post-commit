@@ -152,6 +152,8 @@ class FakeGitHub:
                 (r"GET contents/(.+)", lambda name: self.content(name, query["ref"], endpoint)),
                 (r"GET commits", lambda: self.history(query)),
                 (r"GET commits/(\w+)/pulls", self.pulls_of),
+                (r"GET git/commits/(\w+)", lambda commit: {
+                    "parents": [{"sha": item} for item in self.commits[commit]["parents"]]}),
                 (r"GET commits/(\w+)/statuses", lambda commit: self.statuses.get(commit, [])),
                 (r"POST statuses/(\w+)", lambda commit: self.post_status(commit, payload)),
                 (r"GET pulls", lambda: self.list_pulls(query)),
@@ -163,7 +165,9 @@ class FakeGitHub:
                 (r"POST issues/(\d+)/comments", lambda number: self.comments.setdefault(int(number), []).append(
                     {"user": {"login": BOT_LOGIN}, "body": payload["body"]})),
                 (r"GET actions/runs", lambda: {"workflow_runs": [
-                    run for run in self.runs if run["head_sha"] == query["head_sha"]
+                    run for run in self.runs if run["head_sha"] == query.get("head_sha", run["head_sha"])
+                    and run["head_branch"] == query.get("branch", run["head_branch"])
+                    and run["created_at"] >= query.get("created", "").removeprefix(">=")
                     and run["event"] == query.get("event", run["event"])]}),
                 (r"GET actions/runs/(\d+)/attempts/\d+/jobs", lambda number: {"jobs": self.jobs[int(number)]})):
             match = re.fullmatch(pattern, f"{method} {path}")
@@ -531,6 +535,9 @@ class FollowTests(PromoteCase):
         self.assertEqual(self.api.now - started, timedelta(minutes=30))
         self.assertIn("**refused**, nothing was merged: `full-not-started; check-not-started: post-commit`",
                       self.api.said(number)[0])
+        self.assertEqual(self.api.statuses[self.api.pulls[number]["head"]["sha"]][0], {
+            "context": "flow-promotion", "state": "failure", "creator": {"login": BOT_LOGIN},
+            "description": "full-not-started; check-not-started: post-commit"})
         # The next command does not follow it again for nothing.
         self.assertNotEqual(self.order(), number)
         self.assertEqual(self.api.pulls[number]["state"], "closed")
@@ -575,6 +582,23 @@ class FollowTests(PromoteCase):
         self.assertEqual([call for call in self.api.calls if call[0] != "GET"], [])
 
 
+    def test_a_trunk_that_moves_during_the_merge_is_said_red(self):
+        number = self.api.promotion()
+        self.api.prove()
+        tested, merge = self.api.refs["main"], self.api.merge
+        def pushed_just_before(number, payload):
+            self.api.refs["main"] = self.api.commit("pushed", tested)
+            return merge(number, payload)
+        self.api.merge = pushed_just_before
+        self.assertEqual(self.follow(number), 1)
+        body, = self.api.said(number)
+        self.assertIn(f"**red**: it was tested on {tested}, but `main` had moved to {sha('pushed')}", body)
+        self.assertEqual(self.api.statuses[self.api.pulls[number]["head"]["sha"]][0]["state"], "failure")
+        # A later run finds it again, and does not repeat it.
+        self.assertEqual(self.follow(number), 1)
+        self.assertEqual(len(self.api.said(number)), 1)
+
+
 class PublicationTests(PromoteCase):
     def merged(self):
         number = self.api.promotion()
@@ -597,6 +621,17 @@ class PublicationTests(PromoteCase):
         self.assertEqual(self.follow(number), 1)
         self.assertIn("release", self.api.said(number)[0])
         self.assertNotIn("stranger", self.api.said(number)[0])
+
+    def test_a_release_chained_after_the_trunk_moved_still_counts(self):
+        former = self.merged()
+        push = self.publish(name="ci", status="in_progress")
+        self.api.feature(9)
+        later = self.merged()
+        # It starts on the tip of the trunk, which is now the later promotion.
+        push.update(status="completed", conclusion="success", updated_at=stamp(self.api.now))
+        self.publish("failure", event="workflow_run")
+        self.assertEqual(self.follow(later), 0)
+        self.assertIn("release", self.api.said(former)[0])
 
     def test_a_deployment_that_replaces_its_own_former_run_is_judged_on_the_last(self):
         number = self.merged()

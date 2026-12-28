@@ -169,7 +169,53 @@ def saved_body(former):
     return text
 
 
+def restorable(protection):
+    """What GitHub takes back for a classic protection: it reads as one shape
+    and is written as another. Signatures have an endpoint of their own."""
+    def enabled(key):
+        return bool((protection.get(key) or {}).get("enabled"))
+
+    def people(found):
+        return {"users": [item["login"] for item in found.get("users") or ()],
+                "teams": [item["slug"] for item in found.get("teams") or ()],
+                "apps": [item["slug"] for item in found.get("apps") or ()]}
+    checks, reviews = protection.get("required_status_checks"), protection.get("required_pull_request_reviews")
+    if checks is not None:
+        checks = {"strict": bool(checks.get("strict")), "contexts": [], "checks": [
+            # -1 is any App; left out, GitHub would choose one.
+            {"context": item["context"], "app_id": -1 if item.get("app_id") is None else item["app_id"]}
+            for item in checks.get("checks", ())]}
+    if reviews is not None:
+        reviews = {**{key: reviews[key] for key in (
+            "dismiss_stale_reviews", "require_code_owner_reviews", "required_approving_review_count",
+            "require_last_push_approval") if key in reviews},
+            **{key: people(reviews[key]) for key in ("dismissal_restrictions", "bypass_pull_request_allowances")
+               if reviews.get(key)}}
+    pushes = protection.get("restrictions")
+    return {"protection": {
+        "required_status_checks": checks, "required_pull_request_reviews": reviews,
+        "restrictions": None if pushes is None else people(pushes), "enforce_admins": enabled("enforce_admins"),
+        **{key: enabled(key) for key in (
+            "required_linear_history", "allow_force_pushes", "allow_deletions", "block_creations",
+            "required_conversation_resolution", "lock_branch", "allow_fork_syncing")}},
+        "required_signatures": enabled("required_signatures")}
+
+
 # --- installing ---------------------------------------------------------------
+
+def installed(api, repo, trunk):
+    """Whether install() has already put its rules on this repository.
+
+    It writes flow-writer last, on the trunk alone; version 1 has it on develop
+    too. A flow-* ruleset that differs is then a drift to repair. Before that it
+    is somebody else's, version 1 or by hand, and is saved before it goes.
+    """
+    for item in api.pages(f"repos/{repo}/rulesets", parameters={"includes_parents": "false"}):
+        if item["name"] == "flow-writer":
+            found = api.request("GET", f"repos/{repo}/rulesets/{item['id']}")
+            return found["conditions"]["ref_name"]["include"] == ["refs/heads/" + trunk]
+    return False
+
 
 def without_branches(ruleset, branches, trunk):
     """What to write on a ruleset so that it leaves these branches.
@@ -190,8 +236,9 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
     """Put the version 2 rules on develop and on the trunk.
 
     saved_on is the number of the pull request that receives the former rules;
-    the first copy stays the only one. Without it nothing former is lifted:
-    what blocks a promotion is reported, and the state is blocked.
+    the first copy stays the only one. Without it nothing former is lifted nor
+    replaced: what is in the way is reported, and the state is blocked. A drift
+    of the rules this program installed is repaired either way.
 
     The report: state (conform, drift in a dry run, repaired, blocked, or
     not-locked when GitHub refuses rules for the plan), drift, changes,
@@ -209,10 +256,18 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
     try:
         missing = reconcile_rules(api, endpoint, desired, local_only=True)
         rulesets, applying, protections = read_former(api, repo, ("develop", trunk))
+        replaced = [item for item in missing if item["method"] == "PUT"]
+        former = [] if not replaced or installed(api, repo, trunk) else [
+            "ruleset " + item["payload"]["name"] for item in replaced]
+        for item in replaced:
+            # A disabled one holds no branch, so it is not in there yet.
+            number = int(item["endpoint"].rsplit("/", 1)[1])
+            if number not in rulesets:
+                rulesets[number] = api.request("GET", item["endpoint"])
     except APIError as error:
         if not plan_refuses_rules(error):
             raise
-        locked, missing, rulesets, applying, protections = False, [], {}, {}, {}
+        locked, missing, former, rulesets, applying, protections = False, [], [], {}, {}, {}
 
     own = {item["name"] for item in desired}
     for number, ruleset in rulesets.items():
@@ -235,6 +290,10 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
             lifts.append((f"classic protection of {branch} ({reason})", "DELETE",
                           f"repos/{repo}/branches/{quote(branch, safe='')}/protection", None))
 
+    if former and saved_on is None:
+        # Not even the absent ones: with flow-writer on, these would look like ours.
+        blockers += [name + " (not one of version 2, and no copy of it is saved)" for name in former]
+        missing = []
     if lifts and saved_on is None:
         blockers += [name for name, *_ in lifts]
         lifts = []
@@ -243,7 +302,8 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
         if previous is None and apply and (missing or lifts):
             # Before any write: the rules under our own names are replaced too.
             previous = api.request("POST", f"repos/{repo}/issues/{saved_on}/comments", {"body": saved_body({
-                "rulesets": list(rulesets.values()), "branch_protection": protections,
+                "rulesets": list(rulesets.values()), "branch_protection": {
+                    branch: restorable(found) for branch, found in protections.items()},
                 "allow_merge_commit": metadata.get("allow_merge_commit")})})
             changes.append({"saved_on": saved_on})
         saved = previous and previous.get("html_url")

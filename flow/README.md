@@ -78,6 +78,12 @@ the gate on those files, and `changed_ci_files` lists them.
 `refused` wins over `waiting`, which wins over `red`: failed jobs run again only
 once the run is over. In a red run, a skipped or missing summary counts as red.
 
+**A trunk that moves during the merge.** With the rules on, the App alone updates
+the trunk. Where GitHub refuses rules, anybody may push to it between the last
+look and the merge, and GitHub offers no lock. The merge commit is therefore read
+afterwards: when its first parent is not the trunk that was tested, the promotion
+is said red on its pull request, although it is merged.
+
 **Renaming a promotion check** takes two promotions, since the trunk still asks
 for the old name: first the workflow reports both names and the policy asks for
 the new one, then the old name goes. The same holds for the path of `full`.
@@ -105,7 +111,10 @@ ruleset is reported as a blocker: only its administrator can change it.
 
 The former rules are saved first, as JSON in a comment on the enrolment pull
 request, and the first copy is never replaced. Without a pull request to save
-them on, nothing is lifted and the state is `blocked`.
+them on, nothing is lifted and the state is `blocked`. That holds for a `flow-*`
+ruleset too, until `flow-writer` covers the trunk alone: it is installed last, so
+from then on a difference is a drift of our own rules, which the daily run
+repairs without a copy.
 
 - With a CI, or from version 1, the first promotion installs the rules.
 - Without a CI, once the policy is on the trunk:
@@ -113,10 +122,22 @@ them on, nothing is lifted and the state is `blocked`.
 - The daily run keeps them once the trunk holds a version 2 policy. A `blocked`
   repository makes it red; the command above clears it.
 - Where GitHub refuses rules for the plan, the state is `not-locked`.
-- To go back, take the policy off the trunk first, or the daily run undoes it.
-  Then disable the three rulesets, set the former ones of the saved comment back
-  to `active` (or `PUT` the saved copy when their name was `flow-*` or they were
-  excluded from a branch), and `PUT` the saved classic protection.
+
+**Going back**, by an administrator, in this order:
+
+1. Disable the three `flow-*` rulesets.
+2. Take the version 2 policy off the trunk, or the daily run puts them back. On a
+   repository that was on version 1 (post-commit, ktn-linter), put the version 1
+   policy and every file its `managed_files` pins back on the trunk **and** on
+   `develop`: the version 1 controller skips a repository whose `develop` holds
+   version 2, and its rules would then wait for ever.
+3. Only then, put the saved rules back: set the disabled rulesets to `active`,
+   and `PUT repos/{repo}/rulesets/{id}` the saved copy of those named `flow-*` or
+   that were excluded from a branch.
+4. For each branch under `branch_protection` in the saved copy, `PUT
+   repos/{repo}/branches/{branch}/protection` with its `protection` object, as it
+   is; when its `required_signatures` is true, `POST` to
+   `repos/{repo}/branches/{branch}/protection/required_signatures`.
 
 **Where the fleet stands.** `bash scripts/enforce.sh --audit --all` prints one
 state per repository, forks and empty ones included:
