@@ -38,6 +38,7 @@ from flow_api import APIError, GitHub, plan_refuses_rules, reconcile_rules, repo
 from flow_controller import contents
 from flow_policy import validate_policy
 from promotion import on_version_2
+from public_log import PublicLog, kind
 from rules import reconcile
 
 
@@ -212,7 +213,7 @@ def main(argv=None):
     registry = json.loads(Path(args.registry).read_text())
     targets = args.targets or sorted(registry["projects"])
     original = os.environ.get("GH_TOKEN")
-    failed = False
+    failed, log = False, PublicLog("python3 flow/flow_guarantee.py")
     for repo in targets:
         api = None
         try:
@@ -221,24 +222,33 @@ def main(argv=None):
             if os.environ.get(key):
                 os.environ["GH_TOKEN"] = os.environ[key]
             api = Journal(GitHub())
+            if log.public:
+                log.see(repo, api.request("GET", f"repos/{repo}"))
             # A version 2 policy is an enrolment of its own: no profile.
             if repo not in registry["projects"] and not on_version_2(api, repo, "HEAD"):
                 raise ValueError("project profile not registered")
             result = guarantee(api, repo, apply=args.apply)
             if result["state"] in ("producers-pending", "blocked") or (args.check and result["state"] == "drift"):
                 failed = True
-            print(json.dumps({"repository": repo, **result}))
+            log.record({"repository": repo, **result})
         except (APIError, ValueError, KeyError, TypeError, OSError) as error:
             failed = True
-            report = {"repository": repo, "error": str(error)}
+            report = {"repository": repo, "error": str(error), "kind": kind(error)}
             if api is not None and api.applied:
                 report["applied_before_error"] = api.applied
-            print(json.dumps(report))
+            log.record(report)
+        except Exception as error:
+            # A traceback would quote the repository in the public log.
+            if not log.public:
+                raise
+            failed = True
+            log.record({"repository": repo, "error": str(error), "kind": kind(error)})
         finally:
             if original is None:
                 os.environ.pop("GH_TOKEN", None)
             else:
                 os.environ["GH_TOKEN"] = original
+    log.close()
     return int(failed)
 
 

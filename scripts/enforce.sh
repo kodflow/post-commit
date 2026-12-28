@@ -166,6 +166,61 @@ use_owner_token() {   # use_owner_token <owner[/repo]>: export GH_TOKEN for that
 # skipped part of the fleet must not read as a clean pass.
 FLEET_ERRORS=()
 
+# This repository's Actions logs and summaries are public. There, a repository
+# that is not known to be public is worked on in silence: what it prints goes to
+# a file that is deleted, what it adds to the tables and to the errors is turned
+# into states, which hold no name, no pull request and no text from GitHub. By
+# hand nothing is hidden. conceal opens a repository's turn, reveal closes it.
+PUBLIC_LOG=false; [ "${GITHUB_ACTIONS:-}" = true ] && PUBLIC_LOG=true
+CONCEALED=""; CONCEALED_COUNT=0; CONCEALED_STATES=()
+
+conceal() {   # conceal <owner/repo>
+    $PUBLIC_LOG || return 0
+    [ "$(use_owner_token "$1" 2>/dev/null && gh api "repos/$1" --jq .visibility 2>/dev/null)" = public ] && return 0
+    CONCEALED="$1"; CONCEALED_COUNT=$((CONCEALED_COUNT + 1))
+    CONCEALED_FROM=("${#ROWS[@]}" "${#RT_ROWS[@]}" "${#CR_ROWS[@]}" "${#FLEET_ERRORS[@]}")
+    exec 3>&1 4>&2 > "$WORKDIR/concealed" 2>&1
+}
+
+state_only() {   # state_only <state>: its fixed words, without the detail some states end with
+    [[ "$1" =~ ^[a-z-]+(:[a-z-]+)? ]] && printf '%s' "${BASH_REMATCH[0]}"
+}
+
+reveal() {
+    [ -n "$CONCEALED" ] || return 0
+    local row stub rule state message owner="${CONCEALED%%/*}"
+    exec 1>&3 2>&4 3>&- 4>&-
+    grep -q ' flow=needs-profile$' "$WORKDIR/concealed" && CONCEALED_STATES+=("flow=needs-profile")
+    for row in "${ROWS[@]:${CONCEALED_FROM[0]}}"; do
+        IFS=$'\t' read -r _ _ stub rule _ <<< "$row"
+        CONCEALED_STATES+=("stub=$(state_only "$stub")")
+        [ "$rule" = - ] || CONCEALED_STATES+=("rule=$(state_only "$rule")")
+    done
+    for row in "${RT_ROWS[@]:${CONCEALED_FROM[1]}}"; do
+        IFS=$'\t' read -r _ state _ <<< "$row"; CONCEALED_STATES+=("runner-template-stubs=$(state_only "$state")")
+    done
+    for row in "${CR_ROWS[@]:${CONCEALED_FROM[2]}}"; do
+        IFS=$'\t' read -r _ state _ <<< "$row"; CONCEALED_STATES+=("coderabbit=$(state_only "$state")")
+    done
+    for row in "${!FLEET_ERRORS[@]}"; do
+        [ "$row" -ge "${CONCEALED_FROM[3]}" ] || continue
+        message="${FLEET_ERRORS[$row]#*: }"
+        case "$message" in *error:*) message="${message%%error:*}$(state_only "error:${message#*error:}")" ;; esac
+        FLEET_ERRORS[row]="a repository of $owner, not named: $message"
+    done
+    ROWS=("${ROWS[@]:0:${CONCEALED_FROM[0]}}")
+    RT_ROWS=("${RT_ROWS[@]:0:${CONCEALED_FROM[1]}}")
+    CR_ROWS=("${CR_ROWS[@]:0:${CONCEALED_FROM[2]}}")
+    CONCEALED=""
+}
+
+count_states() {   # count_states <state...>: "a 2, b 1"
+    printf '%s\n' "$@" | sort | uniq -c | awk '{ printf "%s%s %s", sep, $2, $1; sep = ", " } END { print "" }'
+}
+concealed_line() {
+    echo "not named, private or unreadable: $CONCEALED_COUNT ($(count_states "${CONCEALED_STATES[@]}"))"
+}
+
 FLOW=false; APPLY=false; AUDIT=false; SELFTEST=false; REPORT=""; TARGETS=(); ALL=false; LISTED=()
 
 # --all lists as it is read, wherever --audit stands on the line. An audit
@@ -220,7 +275,8 @@ $SELFTEST || [ "${#TARGETS[@]}" -gt 0 ] || [ "${#FLEET_ERRORS[@]}" -gt 0 ] || { 
 STUB_B64="$(base64 -w0 < "$STUB_FILE")"
 STUB_BLOB="$(git hash-object "$STUB_FILE")"
 WORKDIR="$(mktemp -d)"
-trap 'rm -rf "$WORKDIR"' EXIT
+# A run that dies during a silent turn still says so.
+trap '[ -z "$CONCEALED" ] || echo "::error::stopped on a repository of ${CONCEALED%%/*}, not named; run it by hand to see why" >&4; rm -rf "$WORKDIR"' EXIT
 # Real newlines, not `\n`. `gh pr create --body` takes this string literally, so
 # the escapes that used to be here reached the pull request as the two
 # characters backslash and n — every sync body on the fleet rendered as one
@@ -1125,6 +1181,10 @@ report_fleet_errors() {   # -> 1 when part of the fleet was not looked at
     echo ""
     echo "not looked at, or in error: ${#FLEET_ERRORS[@]}"
     printf '  %s\n' "${FLEET_ERRORS[@]}"
+    case "${FLEET_ERRORS[*]}" in *", not named: "*)
+        echo "names and details, by hand outside Actions: bash scripts/enforce.sh$($AUDIT && echo ' --audit')$($FLOW && echo ' --flow') --all"
+        $APPLY && echo "(without --apply it writes nothing; an error on a write needs --apply to show again)" ;;
+    esac
     return 1
 }
 
@@ -1166,14 +1226,13 @@ if $AUDIT; then
         printf '%-40s %-8s %-10s %-12s %-14s %s%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "${7:+ [$7]}"
     }
     audit_error() {   # audit_error <repo> <message>: never the name of a hidden one
-        if $hidden; then FLEET_ERRORS+=("a repository not named: $2"); else FLEET_ERRORS+=("$1: $2"); fi
+        if $hidden; then FLEET_ERRORS+=("a repository of ${1%%/*}, not named: $2"); else FLEET_ERRORS+=("$1: $2"); fi
     }
-    count_states() { printf '%s\n' "$@" | sort | uniq -c | awk '{ printf "%s%s %s", sep, $2, $1; sep = ", " } END { print "" }'; }
     AUDIT_STATES=(); HIDDEN_STATES=()
     printf '%-40s %-8s %-10s %-12s %-14s %s\n' REPOSITORY VISIBLE WORKFLOW REQUIRED BYPASS STATE
     ok=0; advisory=0; total=0
     for repo in "${TARGETS[@]}"; do
-        hidden=false; [ "${GITHUB_ACTIONS:-}" = true ] && hidden=true
+        hidden=$PUBLIC_LOG
         if ! use_owner_token "$repo"; then
             audit_row "$repo" - no-token - - error:no-token
             audit_error "$repo" "no token for its owner"; continue
@@ -1195,7 +1254,7 @@ if $AUDIT; then
         if $FLOW; then
             flow_registry="$SCRIPT_DIR/../flow/projects.json"
             if on_flow "$flow_registry" "$repo" "$db"; then
-                flow_report="$(python3 "$SCRIPT_DIR/../flow/flow_guarantee.py" --registry "$flow_registry" --check -- "$repo")" \
+                flow_report="$(python3 "$SCRIPT_DIR/../flow/flow_guarantee.py" --registry "$flow_registry" --check -- "$repo" 2>&1)" \
                     || audit_error "$repo" "flow guarantee drift"
                 $hidden || printf '%s\n' "$flow_report"
             else
@@ -1245,6 +1304,7 @@ for err in "${FLEET_ERRORS[@]}"; do
     ROWS+=("${err%%:*}/*"$'\t'"-"$'\t'"error:listing"$'\t'"-"$'\t'"")
 done
 for repo in "${TARGETS[@]}"; do
+    reveal; conceal "$repo"
     if ! use_owner_token "$repo"; then
         ROWS+=("$repo"$'\t'"-"$'\t'"error:no-token"$'\t'"-"$'\t'""); echo "$repo: no token for its owner"
         FLEET_ERRORS+=("$repo: no token for its owner"); continue
@@ -1313,6 +1373,8 @@ for repo in "${TARGETS[@]}"; do
         case "$CR_STATE" in error:*) FLEET_ERRORS+=("$repo: coderabbit $CR_STATE") ;; esac
     fi
 done
+reveal
+[ "$CONCEALED_COUNT" -eq 0 ] || concealed_line
 
 # With --all the targets are every repository an owner's listing returned, so
 # a listed owner with stubs and no runner-template among them has nowhere for
@@ -1362,6 +1424,7 @@ if [ -n "$REPORT" ]; then
                 printf '| %s | %s | %s | %s |\n' "$r" "$s" "${p:+[link]($p)}" "$x"
             done
         fi
+        [ "$CONCEALED_COUNT" -eq 0 ] || { echo ""; concealed_line; }
     } >> "$REPORT"
 fi
 

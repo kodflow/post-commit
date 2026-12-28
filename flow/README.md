@@ -129,9 +129,16 @@ state per repository, forks and empty ones included:
 | `empty` | No commit yet |
 | `security-fork` | The private fork of a security advisory, where no CI runs |
 
-`error:*` means the audit could not tell, and it exits 1. Inside GitHub Actions,
-whose logs are public here, it names public repositories only and counts the
-others by state.
+`error:*` means the audit could not tell, and it exits 1.
+
+**Public logs.** Inside GitHub Actions, whose logs and summaries are public here,
+`enforce.sh`, `flow_fleet.py` and `flow_guarantee.py` name public repositories
+only. The others, unreadable ones included, are counted by state, without name,
+pull request or message from GitHub. Their errors still make the run red, with
+the command that shows the detail: run by hand, everything is named. A new
+output goes through `conceal` and `reveal` in `enforce.sh`, `PublicLog` in
+Python. Targets typed when starting a workflow by hand are printed by GitHub
+itself: for a private repository, run the command by hand instead.
 
 ### What the check refuses
 

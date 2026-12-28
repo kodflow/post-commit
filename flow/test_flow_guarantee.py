@@ -10,6 +10,13 @@ from flow_policy import rulesets
 from test_flow_policy import example_policy
 
 
+def setUpModule():
+    # CI runs these inside Actions, where a private repository is not named.
+    environment = patch.dict("os.environ", {"GITHUB_ACTIONS": ""})
+    environment.start()
+    unittest.addModuleCleanup(environment.stop)
+
+
 class FakeRepo:
     """One repository's refs, files, labels, settings and rulesets, in memory."""
 
