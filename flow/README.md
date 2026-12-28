@@ -300,6 +300,69 @@ python3 scripts/coderabbit.py render --root stub/coderabbit --owner <owner> \
 runner-template stubs and `.coderabbit.yaml` with `develop` and opens its pull
 requests there. One still open on the trunk is moved, and marked ready again.
 
+### The command
+
+```sh
+bash scripts/promote.sh owner/name
+```
+
+It starts `promote.yml` in this repository as you, prints the run, then the pull
+request. Nothing else is asked: a green promotion merges by itself, deploying
+repositories included.
+
+| Step | On a person's command | On the run that takes over |
+|---|---|---|
+| 1 | The person is an administrator of the target, or nothing is done. So is whoever runs an old run again | The App opened the pull request it was given as a promotion, or the run stops |
+| 2 | A red left on the trunk by the last promotion is reported, if it was not | |
+| 3 | An open promotion, neither red nor refused, is followed | |
+| 4 | `develop` holds a valid version 2 policy, is ahead of the trunk, and its last pull request has a green `ci-develop` when the policy names `quick` | |
+| 5 | A red or refused promotion is closed, its branch deleted | |
+| 6 | First promotion only: the former rules are saved on the pull request that brought the policy to `develop`, and replaced. A rule only a person can lift stops the command | |
+| 7 | `promote/<12 characters>` is created at the tip of `develop`, and the App opens the pull request | |
+| 8 | It is looked at every minute until it is merged, red, refused or closed | the same |
+| 9 | Once it is merged, its branch is deleted and the runs of that push on the trunk are watched | the same |
+
+A step that fails stops the command there: a red promotion stays open when
+`develop` cannot be promoted. After 50 minutes the run starts itself again
+with the number of the pull request, since the App's token lasts an hour. That
+run only follows: it never opens nor closes a promotion.
+
+**What it says, and where.** A red or refused promotion gets one comment per
+attempt. It mentions the person, gives the reason, links the red jobs, names those the
+quick lane never ran, and lists the pull requests since the last promotion.
+A publication that ends red gets one too: the push of the merge, and the
+workflows that start within two minutes of the end of one of its runs
+(`workflow_run`). A run that waits for an approval is not waited for. The logs
+are public: for a private target they hold its name and the outcome only.
+
+**After a red.** If a machine failed, "Re-run failed jobs" on the pull request,
+then the same command: it follows the same commit. Otherwise correct it on
+`develop`, then the same command: it closes that promotion and takes the new tip.
+Closing the pull request abandons it.
+
+**The run is green** only when the promotion is merged and what it published is
+green, or when another run has taken over. Each error of GitHub is tried five
+times; then the run is red, and the pull request says that nobody follows it any
+more. A newer command for the same target replaces the run in progress, and
+follows the same promotion. The daily `enforce` run is red while a promotion has
+been open for more than a day.
+
+**The App's token**, limited to the target:
+
+| Permission | For |
+|---|---|
+| `metadata: read` (implied) | the repository, the person's permission |
+| `contents: write` | reading commits and the policy, the branch, the merge |
+| `workflows: write` | a branch or a merge that carries changed workflow files |
+| `pull-requests: write` | opening, closing, commenting |
+| `actions: read` | runs and jobs |
+| `statuses: write` | `flow-promotion`; not in the token of steps 1 to 7 |
+| `administration: write` | the rules of step 6; only in the token of steps 1 to 7 |
+
+**When the command itself is broken**, run the repaired one before it is merged:
+`bash scripts/promote.sh owner/name --ref <branch of post-commit>`. The runs that take
+over stay on that branch.
+
 # Version 1
 
 The existing post-commit identity, secret and content gate stays mandatory.

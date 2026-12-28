@@ -1960,6 +1960,13 @@ else
     FAIL=$((FAIL+1)); printf '  FAIL select_test.sh\n%s\n' "$(printf '%s' "$out" | sed 's/^/       /')"
 fi
 
+echo "== promote: the command (tests/promote_test.sh) =="
+if out="$(bash "$ROOT/tests/promote_test.sh" 2>&1)"; then
+    PASS=$((PASS+1)); printf '  ok   promote_test.sh: %s\n' "$(tail -n 1 <<< "$out")"
+else
+    FAIL=$((FAIL+1)); printf '  FAIL promote_test.sh\n%s\n' "$(printf '%s' "$out" | sed 's/^/       /')"
+fi
+
 echo ""
 echo "passed: $PASS  failed: $FAIL"
 [ "$FAIL" -eq 0 ]

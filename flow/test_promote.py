@@ -1,0 +1,705 @@
+"""The promotion command: what it opens, follows, closes, reports, and never does."""
+
+import base64
+import contextlib
+import io
+import json
+import re
+import tempfile
+import types
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qs, unquote
+
+import promote
+from flow_api import APIError
+from flow_controller import blob_sha
+from promote import Promoter, Stop, main, overdue
+from promotion import BOT_LOGIN, branch_name
+from test_flow_policy_v2 import FULL, QUICK, policy_v2
+
+GATE = ".github/workflows/post-commit.yml"
+POLICY = ".github/flow-policy.json"
+V1 = {"version": 1}
+START = datetime(2026, 12, 28, 10, 0, tzinfo=timezone.utc)
+
+
+def sha(name):
+    return blob_sha(name.encode())
+
+
+def stamp(moment):
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class FakeGitHub:
+    """A repository with its commits, pull requests and runs, and a clock.
+
+    main holds m0; develop was cut from it and holds the merges of #1 and #2.
+    A read or a write it does not know fails the test.
+    """
+
+    def __init__(self, private=False):
+        self.now, self.private = START, private
+        self.admins, self.calls, self.failures = {"owner"}, [], []
+        self.commits, self.refs, self.files = {}, {}, {}
+        self.pulls, self.runs, self.jobs = {}, [], {}
+        self.comments, self.statuses, self.on_sleep = {}, {}, []
+        self.policy = policy_v2()
+        base = self.commit("m0", policy=self.policy)
+        self.refs = {"main": base, "develop": base}
+        self.feature(1)
+        self.feature(2)
+
+    # --- building ---
+
+    def commit(self, name, *parents, policy=None):
+        value = sha(name)
+        self.commits[value] = {"parents": list(parents), "date": self.now, "policy": policy}
+        return value
+
+    def feature(self, number, policy=None, quick=(("ci-develop", "success"), ("unit", "success"), ("e2e", "skipped"))):
+        """A pull request merged into develop, with its quick run."""
+        self.now += timedelta(minutes=1)
+        tip = self.refs["develop"]
+        policy = policy or self.commits[tip]["policy"]
+        head = self.commit(f"f{number}", tip, policy=policy)
+        merge = self.commit(f"d{number}", tip, head, policy=policy)
+        self.refs["develop"] = merge
+        self.pulls[number] = self.pull(number, "someone", f"feat/{number}", head, "develop", tip, state="closed",
+                                       merged=True, merged_at=stamp(self.now), merge_commit_sha=merge)
+        if quick:
+            self.run(QUICK, head, dict(quick), branch=f"feat/{number}")
+        return merge
+
+    def pull(self, number, login, ref, head, base, base_sha, **changes):
+        return {"number": number, "state": "open", "merged": False, "merged_at": None, "merge_commit_sha": None,
+                "draft": False, "mergeable": True, "created_at": stamp(self.now), "updated_at": stamp(self.now),
+                "user": {"login": login}, "body": "", "base": {"ref": base, "sha": base_sha},
+                "head": {"ref": ref, "sha": head, "repo": {"full_name": "a/b"}}, **changes}
+
+    def run(self, path, head, jobs, *, event="pull_request", branch=None, status="completed", conclusion=None):
+        number = len(self.runs) + 100
+        self.runs.append({"id": number, "path": path, "name": Path(path).stem, "head_sha": head, "event": event,
+                          "head_branch": branch, "head_repository": {"full_name": "a/b"}, "run_attempt": 1,
+                          "status": status, "html_url": f"https://github.test/runs/{number}",
+                          "conclusion": conclusion or ("failure" if "failure" in jobs.values() else "success")
+                          if status == "completed" else None,
+                          "created_at": stamp(self.now), "updated_at": stamp(self.now)})
+        self.jobs[number] = [{"name": name, "status": "completed" if result else "in_progress", "conclusion": result,
+                              "html_url": f"https://github.test/jobs/{number}/{name}"} for name, result in jobs.items()]
+        return self.runs[-1]
+
+    def prove(self, number=None, **jobs):
+        """The runs of a promotion: green unless a job says otherwise."""
+        pr = self.pulls[number or max(self.pulls)]
+        where = {"branch": pr["head"]["ref"]}
+        self.run(GATE, pr["head"]["sha"], {"post-commit": "success"}, **where)
+        return self.run(FULL, pr["head"]["sha"], {"ci-main": "success", "unit": "success", **jobs}, **where)
+
+    def promotion(self, **changes):
+        """An open promotion of the tip of develop, by the App."""
+        commit, number = self.refs["develop"], max(self.pulls) + 1
+        self.refs[branch_name(commit)] = commit
+        self.pulls[number] = self.pull(number, BOT_LOGIN, branch_name(commit), commit, "main", self.refs["main"],
+                                       body="<!-- promote:by=owner -->", **changes)
+        return number
+
+    # --- answering ---
+
+    def reachable(self, tip):
+        found, left = set(), [tip]
+        while left:
+            item = left.pop()
+            if item not in found:
+                found.add(item)
+                left += self.commits[item]["parents"]
+        return found
+
+    def resolve(self, ref):
+        return self.refs.get(ref, ref)
+
+    def pages(self, endpoint, field=None, parameters=None):
+        path, _, query = endpoint.partition("?")
+        assert not query
+        response = self.request("GET", path + "?" + "&".join(f"{k}={v}" for k, v in (parameters or {}).items()))
+        return response[field] if field else response
+
+    def request(self, method, endpoint, payload=None):
+        self.calls.append((method, endpoint, payload))
+        for index, (pattern, error, after) in enumerate(self.failures):
+            if re.search(pattern, f"{method} {endpoint}"):
+                del self.failures[index]
+                if after:
+                    self.answer(method, endpoint, payload)
+                raise error
+        return self.answer(method, endpoint, payload)
+
+    def answer(self, method, endpoint, payload):
+        path, _, query = endpoint.partition("?")
+        query = {key: values[0] for key, values in parse_qs(query).items()}
+        path = unquote(path.removeprefix("repos/a/b").removeprefix("repos/A/B").strip("/"))
+        for pattern, handler in (
+                (r"GET ", lambda: {"full_name": "a/b", "default_branch": "main", "private": self.private}),
+                (r"GET collaborators/(.+)/permission", self.permission),
+                (r"GET branches/(.+)", self.branch),
+                (r"GET git/ref/heads/(.+)", self.ref),
+                (r"POST git/refs", lambda: self.create_ref(payload)),
+                (r"DELETE git/refs/heads/(.+)", self.delete_ref),
+                (r"GET compare/(\w+)\.\.\.(\w+)", self.compare),
+                (r"GET contents/(.+)", lambda name: self.content(name, query["ref"], endpoint)),
+                (r"GET commits", lambda: self.history(query)),
+                (r"GET commits/(\w+)/pulls", self.pulls_of),
+                (r"GET commits/(\w+)/statuses", lambda commit: self.statuses.get(commit, [])),
+                (r"POST statuses/(\w+)", lambda commit: self.post_status(commit, payload)),
+                (r"GET pulls", lambda: self.list_pulls(query)),
+                (r"POST pulls", lambda: self.open(payload)),
+                (r"GET pulls/(\d+)", lambda number: dict(self.pulls[int(number)])),
+                (r"PATCH pulls/(\d+)", lambda number: self.change(int(number), payload)),
+                (r"PUT pulls/(\d+)/merge", lambda number: self.merge(int(number), payload)),
+                (r"GET issues/(\d+)/comments", lambda number: self.comments.get(int(number), [])),
+                (r"POST issues/(\d+)/comments", lambda number: self.comments.setdefault(int(number), []).append(
+                    {"user": {"login": BOT_LOGIN}, "body": payload["body"]})),
+                (r"GET actions/runs", lambda: {"workflow_runs": [
+                    run for run in self.runs if run["head_sha"] == query["head_sha"]
+                    and run["event"] == query.get("event", run["event"])]}),
+                (r"GET actions/runs/(\d+)/attempts/\d+/jobs", lambda number: {"jobs": self.jobs[int(number)]})):
+            match = re.fullmatch(pattern, f"{method} {path}")
+            if match:
+                return handler(*match.groups())
+        raise AssertionError(f"unexpected call: {method} {endpoint}")
+
+    def permission(self, login):
+        if login.endswith("[bot]"):
+            raise APIError("permission", 404)
+        return {"permission": "admin" if login in self.admins else "write"}
+
+    def branch(self, name):
+        if name not in self.refs:
+            raise APIError("branch", 404)
+        value = self.refs[name]
+        return {"commit": {"sha": value, "commit": {"committer": {"date": stamp(self.commits[value]["date"])}}}}
+
+    def ref(self, name):
+        if name not in self.refs:
+            raise APIError("ref", 404)
+        return {"object": {"sha": self.refs[name]}}
+
+    def create_ref(self, payload):
+        name = payload["ref"].removeprefix("refs/heads/")
+        if name in self.refs:
+            raise APIError("ref", 422, message="Reference already exists")
+        self.refs[name] = payload["sha"]
+
+    def delete_ref(self, name):
+        if self.refs.pop(name, None) is None:
+            raise APIError("ref", 422, message="Reference does not exist")
+
+    def compare(self, base, head):
+        base, head = self.resolve(base), self.resolve(head)
+        before, after = self.reachable(base), self.reachable(head)
+        ahead, behind = after - before, before - after
+        shared = max(before & after, key=lambda item: self.commits[item]["date"])
+        return {"status": "diverged" if ahead and behind else "ahead" if ahead else "behind" if behind else "identical",
+                "ahead_by": len(ahead), "commits": [{"sha": item} for item in ahead],
+                "merge_base_commit": {"commit": {"committer": {"date": stamp(self.commits[shared]["date"])}}}}
+
+    def content(self, name, ref, endpoint):
+        policy = self.commits[self.resolve(ref)]["policy"]
+        if name != POLICY or policy is None:
+            raise APIError(endpoint, 404)
+        data = policy if isinstance(policy, bytes) else json.dumps(policy).encode()
+        return {"path": name, "encoding": "base64", "content": base64.b64encode(data), "sha": blob_sha(data)}
+
+    def history(self, query):
+        """The commits that changed the policy, the latest first, as GitHub
+        simplifies it: the commit of the branch, not its merge."""
+        found = [item for item in self.reachable(query["sha"]) if len(self.commits[item]["parents"]) < 2
+                 and self.commits[item]["policy"] != next(
+                     (self.commits[up]["policy"] for up in self.commits[item]["parents"]), None)]
+        return [{"sha": item} for item in sorted(found, key=lambda item: self.commits[item]["date"], reverse=True)]
+
+    def pulls_of(self, commit):
+        return [pr for pr in self.pulls.values() if commit in (pr["head"]["sha"], pr["merge_commit_sha"])]
+
+    def post_status(self, commit, payload):
+        self.statuses.setdefault(commit, []).insert(0, {**payload, "creator": {"login": BOT_LOGIN}})
+
+    def list_pulls(self, query):
+        found = [pr for pr in self.pulls.values() if pr["state"] == query["state"] and pr["base"]["ref"] == query["base"]]
+        return sorted(found, key=lambda pr: pr["updated_at"], reverse=True)
+
+    def open(self, payload):
+        number = max(self.pulls) + 1
+        self.pulls[number] = self.pull(number, BOT_LOGIN, payload["head"], self.refs[payload["head"]], payload["base"],
+                                       self.refs[payload["base"]], body=payload["body"], title=payload["title"])
+        return self.pulls[number]
+
+    def change(self, number, payload):
+        self.pulls[number].update(payload, updated_at=stamp(self.now))
+        return self.pulls[number]
+
+    def merge(self, number, payload):
+        pr = self.pulls[number]
+        assert payload["sha"] == pr["head"]["sha"]
+        parents = [self.refs["main"]] + ([payload["sha"]] if payload["merge_method"] == "merge" else [])
+        merged = self.commit(f"p{number}", *parents, policy=self.commits[payload["sha"]]["policy"])
+        self.refs["main"] = merged
+        pr.update(state="closed", merged=True, merged_at=stamp(self.now), updated_at=stamp(self.now), merge_commit_sha=merged)
+        return {"merged": True, "sha": merged}
+
+    # --- looking at what happened ---
+
+    def sleep(self, seconds):
+        self.now += timedelta(seconds=seconds)
+        if self.on_sleep:
+            self.on_sleep.pop(0)()
+
+    def writes(self, pattern):
+        return [call for call in self.calls if call[0] != "GET" and re.fullmatch(pattern, f"{call[0]} {call[1]}")]
+
+    def said(self, number):
+        return [item["body"] for item in self.comments.get(number, [])]
+
+
+class PromoteCase(unittest.TestCase):
+    def setUp(self):
+        self.api, self.log = FakeGitHub(), []
+        self.installed, self.blockers = [], []
+
+        def install(api, repo, policy, *, saved_on=None, apply=False):
+            assert apply
+            self.installed.append((policy, saved_on, sorted(api.pulls)))
+            return {"blockers": self.blockers}
+        patcher = patch.dict("sys.modules", rules=types.SimpleNamespace(install=install))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def promoter(self, repo="a/b"):
+        return Promoter(self.api, repo, sleep=self.api.sleep, now=lambda: self.api.now, log=self.log.append)
+
+    def order(self, *logins):
+        return self.promoter().order(logins or ("owner",))
+
+    def follow(self, number):
+        return self.promoter().follow(number)
+
+    def refuses(self, message, *logins):
+        with self.assertRaisesRegex(Stop, message):
+            self.order(*logins)
+        self.assertEqual([call for call in self.api.calls if call[0] != "GET"], [])
+
+    def nothing_opened_or_closed(self):
+        self.assertEqual(self.api.writes("POST .*/(pulls|git/refs)|PATCH .*"), [])
+
+
+class OrderTests(PromoteCase):
+    def test_a_command_opens_a_promotion_of_the_tip_of_develop(self):
+        tip = self.api.refs["develop"]
+        number = self.promoter("A/B").order(("owner",))
+        pr = self.api.pulls[number]
+        self.assertEqual((pr["head"]["ref"], pr["head"]["sha"], pr["base"]["ref"]), ("promote/" + tip[:12], tip, "main"))
+        self.assertEqual(pr["title"], f"chore(flow): promote develop to main ({tip[:12]})")
+        self.assertIn("ordered by @owner", pr["body"])
+        self.assertIn("- #1\n- #2", pr["body"])
+        self.assertIn("### Workflows and policy it changes\n\nNone.", pr["body"])
+        self.assertEqual(self.installed, [])
+
+    def test_the_body_names_only_what_the_last_promotion_did_not_hold(self):
+        first = self.order()
+        self.api.prove()
+        self.assertEqual(self.follow(first), 0)
+        self.api.feature(8, policy=policy_v2(promotion_checks=["ci-main", "more"]))
+        body = self.api.pulls[self.order()]["body"]
+        self.assertIn("since the last promotion\n\n- #8\n\n", body)
+        self.assertIn("it changes\n\n- `.github/flow-policy.json`", body)
+
+    def test_only_an_administrator_orders(self):
+        self.refuses("writer is not an administrator", "writer")
+        self.refuses("github-actions.bot. is not an administrator", "github-actions[bot]")
+        # Somebody else runs the run of an administrator again.
+        self.refuses("writer is not an administrator", "owner", "writer")
+        self.refuses("no usable login", "")
+
+    def test_what_develop_must_be(self):
+        for change, message in (
+                (lambda api: api.refs.pop("develop"), "has no develop"),
+                (lambda api: api.feature(3, policy=V1), "no version 2 policy"),
+                (lambda api: api.feature(3, policy=b"{"), "no version 2 policy"),
+                (lambda api: api.feature(3, policy=policy_v2(more=1)), "not valid"),
+                (lambda api: api.feature(3, policy=policy_v2(trunk="master")), "not valid"),
+                (lambda api: api.refs.update(develop=api.refs["main"]), "nothing to promote"),
+                (lambda api: api.feature(3, quick=[("ci-develop", "failure")]), "no green ci-develop"),
+                (lambda api: api.feature(3, quick=[("unit", "success")]), "no green ci-develop"),
+                (lambda api: api.feature(3, quick=()), "no green ci-develop")):
+            with self.subTest(message=message):
+                self.api = FakeGitHub()
+                change(self.api)
+                self.refuses(message)
+
+    def test_develop_right_after_a_promotion_has_nothing_to_promote(self):
+        number = self.api.promotion()
+        self.api.prove()
+        self.follow(number)
+        self.api.calls.clear()
+        with self.assertRaisesRegex(Stop, "nothing to promote"):
+            self.order()
+        self.nothing_opened_or_closed()
+
+    def test_no_quick_run_is_due_without_a_pull_request_or_without_a_ci(self):
+        tip = self.api.refs["develop"]
+        self.api.refs["develop"] = self.api.commit("direct", tip, policy=policy_v2())
+        self.assertTrue(self.order())
+        self.api = FakeGitHub()
+        self.api.commits[self.api.refs["main"]]["policy"] = {"version": 2}
+        self.api.feature(3, policy={"version": 2}, quick=())
+        self.assertTrue(self.order())
+
+    def test_an_open_promotion_is_followed_unless_it_is_red_or_refused(self):
+        for prove, reopened in ((None, False), ("success", False), ("failure", True)):
+            with self.subTest(prove=prove):
+                self.api = FakeGitHub()
+                number = self.api.promotion()
+                if prove:
+                    self.api.prove(unit=prove, **{"ci-main": prove})
+                self.api.feature(8)
+                self.api.calls.clear()
+                given = self.order()
+                if not reopened:
+                    self.assertEqual(given, number)
+                    self.nothing_opened_or_closed()
+                    continue
+                self.assertGreater(given, number)
+                self.assertEqual(self.api.pulls[number]["state"], "closed")
+                self.assertNotIn(self.api.pulls[number]["head"]["ref"], self.api.refs)
+                self.assertEqual(self.api.pulls[given]["head"]["sha"], self.api.refs["develop"])
+                self.assertIn(f"Replaces #{number}.", self.api.pulls[given]["body"])
+
+    def test_a_refused_promotion_of_the_same_commit_is_opened_again(self):
+        number = self.api.promotion()
+        self.api.refs["main"] = self.api.commit("hotfix", self.api.refs["main"], policy=policy_v2())
+        given = self.order()
+        self.assertEqual(self.api.pulls[number]["state"], "closed")
+        self.assertEqual(self.api.pulls[given]["head"], self.api.pulls[number]["head"])
+        self.assertEqual(self.api.refs[branch_name(self.api.refs["develop"])], self.api.refs["develop"])
+
+    def test_failed_jobs_run_again_are_followed(self):
+        number = self.api.promotion()
+        run = self.api.prove(**{"ci-main": "failure"})
+        self.assertEqual(self.follow(number), 1)
+        run.update(status="in_progress", conclusion=None, run_attempt=2)
+        self.assertEqual(self.order(), number)
+        run.update(status="completed", conclusion="success")
+        for job in self.api.jobs[run["id"]]:
+            job["conclusion"] = "success"
+        self.assertEqual(self.follow(number), 0)
+
+    def test_a_red_promotion_stays_when_develop_cannot_be_promoted(self):
+        number = self.api.promotion()
+        self.api.prove(**{"ci-main": "failure"})
+        self.api.feature(8, quick=[("ci-develop", "failure")])
+        self.refuses("no green ci-develop")
+        self.assertEqual(self.api.pulls[number]["state"], "open")
+
+    def test_pull_requests_of_others_are_left_alone(self):
+        self.api.pulls[5] = self.api.pull(5, "someone", "promote/" + "a" * 12, "a" * 40, "main", self.api.refs["main"])
+        number = self.order()
+        self.assertEqual(number, 6)
+        self.assertEqual(self.api.pulls[5]["state"], "open")
+
+    def test_a_branch_on_another_commit_stops_the_command(self):
+        self.api.refs[branch_name(self.api.refs["develop"])] = self.api.refs["main"]
+        self.refuses("exists on another commit")
+
+
+class EnrolmentTests(PromoteCase):
+    def enrol(self, trunk):
+        self.api = FakeGitHub()
+        for value in self.api.commits.values():
+            value["policy"] = trunk
+        self.api.feature(3, policy=policy_v2())
+        self.api.feature(4)
+        self.api.feature(5, policy=policy_v2(exceptions=[]))
+
+    def test_the_first_promotion_installs_the_rules_before_it_opens(self):
+        for trunk in (None, V1):
+            with self.subTest(trunk=trunk):
+                self.enrol(trunk)
+                self.installed.clear()
+                number = self.order()
+                (policy, saved_on, known), = self.installed
+                self.assertEqual((policy, saved_on), (policy_v2(exceptions=[]), 3))
+                self.assertNotIn(number, known)
+
+    def test_a_first_promotion_already_open_installs_nothing_more(self):
+        self.enrol(None)
+        number = self.order()
+        self.assertEqual(self.order(), number)
+        self.assertEqual(len(self.installed), 1)
+
+    def test_a_policy_nobody_brought_by_a_pull_request_has_no_place_for_the_former_rules(self):
+        self.enrol(None)
+        del self.api.pulls[3]
+        self.refuses("no place to be saved")
+        self.assertEqual(self.installed, [])
+
+    def test_rules_that_cannot_be_installed_stop_the_command_and_say_why_there(self):
+        for error in (ValueError("duplicate ruleset secret-name"), APIError("rules", 403, message="secret-name")):
+            with self.subTest(error=error):
+                self.enrol(None)
+                with patch.object(promote, "install_rules", side_effect=error), \
+                        self.assertRaisesRegex(Stop, "could not be installed") as raised:
+                    self.order()
+                self.assertNotIn("secret-name", str(raised.exception))
+                self.assertIn("secret-name", self.api.said(3)[0])
+                self.nothing_opened_or_closed()
+
+    def test_a_rule_the_app_cannot_lift_stops_the_command_before_a_full_run(self):
+        self.enrol(None)
+        self.blockers = ["organization ruleset x (main: approval required)"]
+        with self.assertRaisesRegex(Stop, "could not be installed"):
+            self.order()
+        self.assertIn("a person must first lift organization ruleset x", self.api.said(3)[0])
+        self.nothing_opened_or_closed()
+
+
+class FollowTests(PromoteCase):
+    def test_a_green_promotion_merges_and_is_published(self):
+        number = self.order()
+        commit = self.api.pulls[number]["head"]["sha"]
+        self.api.on_sleep = [
+            lambda: self.api.prove(),
+            lambda: self.api.run(".github/workflows/release.yml", self.api.refs["main"], {"publish": None},
+                                 event="push", branch="main", status="in_progress"),
+            lambda: self.api.runs[-1].update(status="completed", conclusion="success", updated_at=stamp(self.api.now))]
+        self.assertEqual(self.follow(number), 0)
+        # What the repositories read to prove a tree: the promoted commit is the
+        # second parent of the commit of the trunk.
+        self.assertEqual(self.api.commits[self.api.refs["main"]]["parents"][1], commit)
+        self.assertNotIn(branch_name(commit), self.api.refs)
+        self.assertEqual(self.api.said(number), [])
+        self.assertEqual(self.log, [f"promotion opened: #{number}", "promotion waiting: full-not-started; "
+                                    "check-not-started: post-commit", "promotion merged", "published"])
+
+    def test_a_red_promotion_says_why_once(self):
+        number = self.api.promotion()
+        self.api.prove(unit="failure", e2e="failure", windows="failure", **{"ci-main": "failure"})
+        self.assertEqual(self.follow(number), 1)
+        self.assertEqual(self.follow(number), 1)
+        body, = self.api.said(number)
+        self.assertTrue(body.startswith("@owner this promotion is **red**, nothing was merged: `check-failure: ci-main`"))
+        self.assertRegex(body, r"- \[`windows`\]\(https://github.test/jobs/\d+/windows\): failure")
+        # unit ran in the quick lane, e2e was skipped there, windows is unknown to it.
+        self.assertIn("Never run by the quick lane on these pull requests\n\n- `e2e`\n- `windows`\n\n", body)
+        self.assertIn("since the last promotion\n\n- #1\n- #2\n\n", body)
+        self.assertIn("Re-run failed jobs", body)
+        self.assertEqual(self.api.writes("PUT .*|PATCH .*|DELETE .*"), [])
+
+    def test_a_second_red_attempt_is_said_again(self):
+        number = self.api.promotion()
+        run = self.api.prove(**{"ci-main": "failure"})
+        self.follow(number)
+        run["run_attempt"] = 2
+        self.follow(number)
+        self.assertEqual(len(self.api.said(number)), 2)
+
+    def test_a_refused_promotion_says_why(self):
+        number = self.api.promotion()
+        self.api.prove(**{"ci-main": "skipped"})
+        self.assertEqual(self.follow(number), 1)
+        self.assertIn("**refused**, nothing was merged: `check-skipped: ci-main`", self.api.said(number)[0])
+        number = self.api.promotion()
+        self.api.prove()
+        self.api.failures = [(r"PUT .*/merge", APIError("merge", 405, message="Not allowed"), False)]
+        self.assertEqual(self.follow(number), 1)
+        self.assertIn("merge-refused-405: Not allowed", self.api.said(number)[0])
+
+    def test_closing_it_stops_the_run_without_a_comment(self):
+        number = self.api.promotion()
+        self.api.on_sleep = [lambda: self.api.pulls[number].update(state="closed")]
+        self.assertEqual(self.follow(number), 1)
+        self.assertEqual(self.api.said(number), [])
+        self.assertIn("closed without a merge: this promotion is abandoned", self.log)
+        self.nothing_opened_or_closed()
+
+    def test_when_the_time_is_up_another_run_takes_over(self):
+        number = self.api.promotion()
+        started = self.api.now
+        self.assertIsNone(self.follow(number))
+        self.assertEqual(self.api.now - started, timedelta(minutes=50))
+        self.api.prove()
+        self.assertEqual(self.follow(number), 0)
+
+    def test_a_restart_on_a_merged_promotion_reports_it_and_opens_nothing(self):
+        number = self.api.promotion()
+        self.api.prove()
+        self.api.merge(number, {"sha": self.api.refs["develop"], "merge_method": "merge"})
+        self.api.feature(9)
+        self.api.run(".github/workflows/release.yml", self.api.refs["main"], {"publish": "failure"}, event="push", branch="main")
+        self.api.calls.clear()
+        self.assertEqual(self.follow(number), 1)
+        self.nothing_opened_or_closed()
+        body, = self.api.said(number)
+        self.assertRegex(body, r"^@owner this promotion is merged, but .* `main` .*\n\n- \[`release`\]\(.*\): failure")
+
+    def test_only_a_promotion_of_the_app_is_followed(self):
+        for number in (2, 5):
+            self.api.pulls[5] = self.api.pull(5, "someone", "promote/" + "a" * 12, "a" * 40, "main", self.api.refs["main"])
+            with self.assertRaisesRegex(Stop, "did not open"):
+                self.follow(number)
+        self.assertEqual([call for call in self.api.calls if call[0] != "GET"], [])
+
+
+class PublicationTests(PromoteCase):
+    def merged(self):
+        number = self.api.promotion()
+        self.api.prove()
+        self.api.merge(number, {"sha": self.api.refs["develop"], "merge_method": "merge"})
+        return number
+
+    def publish(self, conclusion="success", name="release", event="push", **more):
+        return self.api.run(f".github/workflows/{name}.yml", self.api.refs["main"], {}, event=event,
+                            branch="main", conclusion=conclusion, **more)
+
+    def test_a_release_chained_to_the_push_counts(self):
+        number = self.merged()
+        self.publish(name="ci")
+        self.api.now += timedelta(seconds=30)
+        self.publish("failure", event="workflow_run")
+        self.api.now += timedelta(minutes=30)
+        # Another workflow of another pull request ended: not ours.
+        self.publish("failure", name="stranger", event="workflow_run")
+        self.assertEqual(self.follow(number), 1)
+        self.assertIn("release", self.api.said(number)[0])
+        self.assertNotIn("stranger", self.api.said(number)[0])
+
+    def test_a_deployment_that_replaces_its_own_former_run_is_judged_on_the_last(self):
+        number = self.merged()
+        self.publish(name="ci")
+        self.publish("cancelled", name="docs")
+        self.publish(name="docs", event="workflow_run")
+        self.assertEqual(self.follow(number), 0)
+        self.assertEqual(self.api.said(number), [])
+
+    def test_a_run_that_waits_for_an_approval_is_not_waited_for(self):
+        number = self.merged()
+        self.publish(status="waiting")
+        self.assertEqual(self.follow(number), 0)
+
+    def test_a_new_command_first_finishes_the_last_report(self):
+        number = self.merged()
+        self.publish("failure")
+        self.api.now += timedelta(hours=5)
+        self.api.feature(9)
+        self.api.calls.clear()
+        self.order()
+        self.assertEqual(len(self.api.said(number)), 1)
+        endpoints = [endpoint for method, endpoint, _ in self.api.calls if method == "POST"]
+        self.assertEqual(endpoints[0], f"repos/a/b/issues/{number}/comments")
+        self.assertIn("repos/a/b/pulls", endpoints)
+        self.order()
+        self.assertEqual(len(self.api.said(number)), 1)
+
+    def test_a_last_report_still_going_on_does_not_hold_the_new_promotion(self):
+        former = self.merged()
+        run = self.publish(status="in_progress")
+        self.api.feature(9)
+        number = self.order()
+        self.assertEqual(self.api.said(former), [])
+        self.api.prove(number)
+        self.api.on_sleep = [lambda: None, lambda: run.update(
+            status="completed", conclusion="failure", updated_at=stamp(self.api.now))]
+        self.assertEqual(self.follow(number), 0)
+        self.assertEqual((len(self.api.said(former)), self.api.said(number)), (1, []))
+
+
+class ErrorTests(PromoteCase):
+    def test_a_lost_answer_never_does_a_thing_twice(self):
+        lost = APIError("lost", 502)
+        for pattern in (r"POST .*/git/refs", r"POST .*/pulls", r"PATCH .*", r"DELETE .*"):
+            for done in (True, False):
+                with self.subTest(pattern=pattern, done=done):
+                    self.api = FakeGitHub()
+                    self.api.promotion(draft=True)
+                    self.api.failures = [(pattern, lost, done)]
+                    number = self.order()
+                    self.assertEqual(self.api.failures, [])
+                    self.assertEqual([pr["number"] for pr in self.api.pulls.values() if pr["state"] == "open"], [number])
+        self.api = FakeGitHub()
+        number = self.api.promotion()
+        self.api.prove(**{"ci-main": "failure"})
+        self.api.failures = [(r"POST .*/comments", lost, True)]
+        self.follow(number)
+        self.assertEqual(len(self.api.said(number)), 1)
+
+    def test_errors_are_tried_again_a_few_times_then_said(self):
+        number = self.api.promotion()
+        self.api.prove()
+        self.api.failures = [(r"GET .*/pulls/\d+$", APIError("x", 503), False), (r"GET .*/actions/runs", OSError(), False)]
+        self.assertEqual(self.follow(number), 0)
+        number = self.api.promotion()
+        self.api.failures = [(r"GET .*/actions/runs.*event=pull_request", APIError("x", 403, message="Resource not accessible"), False)] * 9
+        with self.assertRaisesRegex(Stop, "cannot look at the promotion: HTTP 403 from GitHub, 5 times"):
+            self.follow(number)
+        self.assertEqual(len(self.api.failures), 4)
+        self.assertIn("@owner nobody follows this promotion any more", self.api.said(number)[0])
+        self.assertIn("Resource not accessible", self.api.said(number)[0])
+
+    def test_nothing_about_a_private_target_reaches_the_log(self):
+        self.api = FakeGitHub(private=True)
+        number = self.order()
+        self.api.prove(**{"secret-job": "failure", "ci-main": "failure"})
+        self.assertEqual(self.follow(number), 1)
+        self.assertEqual(self.log, ["promotion opened", "promotion red"])
+
+
+class CommandTests(unittest.TestCase):
+    def run_main(self, api, *arguments):
+        api.now = datetime.now(timezone.utc)
+        text = io.StringIO()
+        with tempfile.NamedTemporaryFile("r") as file, patch.object(promote, "GitHub", lambda: api), \
+                patch.dict("os.environ", {"GITHUB_OUTPUT": file.name}), patch.object(promote.time, "sleep", api.sleep), \
+                contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
+            return main(arguments), file.read(), text.getvalue()
+
+    def test_order_gives_the_number(self):
+        self.assertEqual(self.run_main(FakeGitHub(), "order", "a/b", "owner", "owner")[:2], (0, "number=3\n"))
+
+    def test_the_restart_is_asked_only_when_the_time_is_up(self):
+        for result, expected in ((None, (0, "restart=true\n")), (0, (0, "")), (1, (1, ""))):
+            with patch.object(Promoter, "follow", return_value=result):
+                self.assertEqual(self.run_main(FakeGitHub(), "follow", "a/b", "3")[:2], expected)
+
+    def test_an_error_is_a_red_run_that_says_what_it_may(self):
+        api = FakeGitHub(private=True)
+        api.feature(3, policy=policy_v2(secret_key=1))
+        code, _, text = self.run_main(api, "order", "a/b", "owner")
+        self.assertEqual(code, 1)
+        self.assertIn("::error::the policy on develop is not valid", text)
+        self.assertNotIn("secret_key", text)
+        api.private = False
+        self.assertIn("secret_key", self.run_main(api, "order", "a/b", "owner")[2])
+        with patch.object(Promoter, "order", side_effect=KeyError("secret")):
+            code, _, text = self.run_main(api, "order", "a/b", "owner")
+        self.assertEqual(code, 1)
+        self.assertIn("::error::unexpected KeyError", text)
+        self.assertNotIn("secret", text)
+
+    def test_usage(self):
+        for arguments in ((), ("order", "a/b"), ("follow", "a/b"), ("overdue", "a/b"), ("other", "a/b", "1")):
+            self.assertEqual(self.run_main(FakeGitHub(), *arguments)[0], 2)
+
+    def test_a_promotion_open_for_more_than_a_day_is_overdue(self):
+        api = FakeGitHub()
+        number = api.promotion()
+        self.assertEqual(overdue(api, "a/b", "main", api.now + timedelta(hours=23)), [])
+        self.assertEqual(overdue(api, "a/b", "main", api.now + timedelta(hours=25)), [number])
+        self.assertEqual(self.run_main(api, "overdue", "a/b", "main")[0], int(datetime.now(timezone.utc) - START > timedelta(days=1)))
+        api.pulls[number]["state"] = "closed"
+        self.assertEqual(self.run_main(api, "overdue", "a/b", "main")[0], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

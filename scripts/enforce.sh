@@ -1364,6 +1364,9 @@ for repo in "${TARGETS[@]}"; do
         else
             printf '%-40s flow=needs-profile\n' "$repo"
         fi
+        # Of a promotion nobody finished, only this run would ever speak.
+        overdue="$(python3 "$SCRIPT_DIR/../flow/promote.py" overdue "$repo" "$db")" \
+            || FLEET_ERRORS+=("${overdue:-$repo: open promotions unreadable}")
     fi
     ensure_coderabbit "$repo" "$SYNC_BASE"
     settle_sync "$repo" "$CR_STATE" "$CR_PR"
