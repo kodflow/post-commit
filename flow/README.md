@@ -1,5 +1,89 @@
 # Integration and promotion policy
 
+Two versions of the policy live side by side. A repository is on the first until
+its `develop` holds a `.github/flow-policy.json` of version 2; from then on
+`flow-control.yml` leaves it alone and [version 2](#version-2-promotions-only)
+is all that applies. The other sections of this page describe version 1.
+
+## Version 2: promotions only
+
+Merges into `develop` are ordinary GitHub merges. `promotion.py` judges one kind
+of pull request: a promotion, which the App opens from `promote/<first 12
+characters of a commit of develop>` to the trunk, the default branch.
+
+A repository declares itself in `.github/flow-policy.json`:
+
+```json
+{
+  "version": 2,
+  "quick": ".github/workflows/quick.yml",
+  "full": ".github/workflows/ci.yml",
+  "promotion_checks": ["ci-main"],
+  "exceptions": [
+    {"rule": "timeout", "job": "cross-lint", "minutes": 35, "reason": "12 minutes on average, 26 at most"},
+    {"rule": "extra-workflow", "workflow": ".github/workflows/preview.yml", "reason": "publishes the preview, tests nothing"}
+  ]
+}
+```
+
+| Key | Value |
+|---|---|
+| `version` | `2` |
+| `trunk` | Optional. The default branch, when it is not `main`. Never `develop` |
+| `quick`, `full` | The workflow of pull requests to `develop`, and the one of promotions: two different `.github/workflows/*.yml`. Both, or neither when the repository has no CI |
+| `promotion_checks` | Required with `full`, refused without it: the job names GitHub shows for the summaries of `full`. Not `post-commit`, `ci-develop`, `flow-promotion` nor `flow-admission` |
+| `exceptions` | Optional list, one object for each deviation from the model |
+
+Any other key, or a key written twice, is refused. An exception holds `rule`, a
+one-line `reason`, and exactly the keys of its rule:
+
+| `rule` | Other keys | Allows |
+|---|---|---|
+| `extra-workflow` | `workflow` | This workflow, neither `quick` nor `full`, starts on a pull request |
+| `events` | `workflow` (`quick` or `full`) | It starts on other events than the ones of the model |
+| `summary-needs` | `workflow` (`quick` or `full`), `job` | Its summary does not wait for this job |
+| `timeout` | `job`, `minutes` (31 to 360) | This job of `quick` may run up to `minutes` |
+
+`job` is the id of the job in the file, not its displayed name.
+`flow_policy.exceptions(policy, rule, ...)` reads them.
+
+**Which policy.** The one of the trunk: a commit cannot change the rules it is
+judged by. When the trunk holds none, or a version 1, the repository is being
+enrolled and the promoted commit's is read. The promoted commit must hold a
+valid version 2 policy in both cases.
+
+**What merges.** All of it, whether or not GitHub has rules on the repository:
+
+- the App opened the pull request, from its own repository, and the branch bears
+  the name of its head;
+- `develop` can reach that commit, and the trunk is where it was when the pull
+  request was opened;
+- the last run of `full` for this promotion succeeded, each name of
+  `promotion_checks` being one job at success. Without `full`, `post-commit`
+  alone decides, and a run of an undeclared workflow refuses the promotion;
+- `post-commit` is one job, at success.
+
+The merge names its method, `merge`, and the head it expects. No label is read.
+A changed workflow or policy needs none either: the administrator's promotion is
+the gate on those files, and `changed_ci_files` lists them.
+
+| Outcome | Meaning | Status `flow-promotion` |
+|---|---|---|
+| `ready` | It may merge now | success |
+| `waiting` | A run is absent or going on, or GitHub has not computed the merge | pending |
+| `red` | A job failed, timed out or was cancelled: "re-run failed jobs" may clear it | failure |
+| `refused` | No new run clears it: a skipped, neutral, missing or duplicated check, a moved trunk, a conflict, an invalid policy, a merge GitHub refuses. It takes another promotion | failure |
+| `merged` | Done | unchanged |
+
+`refused` wins over `waiting`, which wins over `red`: failed jobs run again only
+once the run is over. In a red run, a skipped or missing summary counts as red.
+
+**Renaming a promotion check** takes two promotions, since the trunk still asks
+for the old name: first the workflow reports both names and the policy asks for
+the new one, then the old name goes. The same holds for the path of `full`.
+
+# Version 1
+
 The existing post-commit identity, secret and content gate stays mandatory.
 The flow controller adds the common branch contract while retaining each
 project's actual CI commands, runners, matrices and dependencies.
