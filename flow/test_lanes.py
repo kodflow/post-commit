@@ -284,7 +284,7 @@ class WorkflowTests(LaneCase):
     def test_summaries(self):
         quick, full = example("quick"), example("full")
         self.change("no job is named `ci-develop`", "summary", **{QUICK: quick.replace("ci-develop:", "verdict:")})
-        self.assertEqual(self.rules(**{FULL: full.replace("ci-main:", "verdict:")}), ["summary"])
+        self.assertEqual(self.rules(**{FULL: full.replace("ci-main:", "verdict:")}), ["summary", "full-guard"])
         # The displayed name counts, not the id.
         self.assertEqual(self.rules(**{QUICK: quick.replace("ci-develop:", "verdict:\n    name: ci-develop")}), [])
         self.assertEqual(self.rules(**{QUICK: quick.replace("  test:\n", "  test:\n    name: ci-develop\n")}), ["summary"])
@@ -362,6 +362,36 @@ class WorkflowTests(LaneCase):
                          ("        if: >-\n" + condition, "")):
             self.assertEqual(self.rules(**{FULL: full.replace(old, new)}), ["full-guard"], new)
 
+    def test_a_guard_whose_step_may_not_fail(self):
+        full = example("full")
+        echo = re.search(r"          echo .*\n", full).group(0)
+        for line in ("echo ok; exec true", 'echo "$(kill $$)"', "echo ok && exec true", 'echo "a', "echo `x`", "printf x",
+                     'echo "x" | exec true', "exec true"):
+            self.assertEqual(self.rules(**{FULL: full.replace(echo, f"          {line}\n")}), ["full-guard"], line)
+        for line in ("echo 'it goes to develop; exit 0'", 'echo "no" >&2', "# why"):
+            self.assertEqual(self.rules(**{FULL: full.replace(echo, f"          {line}\n")}), [], line)
+        step = "      - name: only a promotion\n"
+        for old, new in ((step, step + "        shell: 'true {0}'\n"), (step, step + "        env: {BASH_ENV: ./x}\n"),
+                         (step, "      - run: echo BASH_ENV=x >> $GITHUB_ENV\n" + step),
+                         ("  promotion:\n", "  promotion:\n    env: {SHELLOPTS: noexec}\n"),
+                         ("jobs:\n", "env: {BASH_ENV: ./x}\njobs:\n"),
+                         ("jobs:\n", "defaults: {run: {shell: 'true {0}'}}\njobs:\n")):
+            self.assertEqual(self.rules(**{FULL: full.replace(old, new, 1)}), ["full-guard"], new)
+        self.assertEqual(self.rules(**{FULL: full.replace("jobs:\n", "env: {GOFLAGS: x}\njobs:\n")}), [])
+
+    def test_a_job_that_starts_after_the_first_failed(self):
+        def rules(condition, needs="[promotion]"):
+            return self.rules(**{FULL: example("full").replace("    needs: [promotion]\n",
+                                                               f'    needs: {needs}\n    if: "{condition}"\n')})
+        for condition in ("always()", "${{ always() }}", "failure()", "cancelled()", "!cancelled()", "Always ()",
+                          "always() && needs.promotion.result != 'success'", "success() || github.actor == 'x'",
+                          "always() || needs.promotion.result == 'success'", "!success()",
+                          "always() && (needs.promotion.result == 'success' || true)"):
+            self.assertEqual(rules(condition), ["full-guard"], condition)
+        for condition in ("github.actor == 'x'", "success()", "success() && (github.actor == 'x' || true)",
+                          "!cancelled() && needs.promotion.result == 'success'", "github.actor != 'always()'"):
+            self.assertEqual(rules(condition), [], condition)
+
     def test_every_job_of_full_needs_the_first(self):
         full = example("full")
         self.change("`test` must need `promotion`", "full-guard", **{FULL: full.replace("    needs: [promotion]\n", "")})
@@ -393,6 +423,19 @@ class PolicyTests(LaneCase):
         self.assertEqual(self.lanes(repo, "feat/x").rules[0], "policy")
         repo.branch("fix/policy", "develop", {POLICY: policy()})
         self.assertGreen(self.lanes(repo, "fix/policy"))
+
+    def test_an_escaped_version_reads_as_the_parser_reads_it(self):
+        escaped = policy().replace('"version"', '"\\u0076ersion"')
+        self.assertEqual(json.loads(escaped)["version"], 2)
+        repo = self.repository(enrolled(**{POLICY: escaped}))
+        repo.branch("feat/x", "develop")
+        self.assertRefused(self.lanes(repo, "feat/x", LANES_ACTION="synchronize"), "new-commit")
+        self.assertEqual(self.lanes(repo, "feat/x", PC_LANES_PYTHON="/nonexistent").code, 1)
+
+    def test_an_escape_in_a_version_1_changes_nothing(self):
+        repo = self.repository({POLICY: '{"version": 1, "note": "\\u00e9"}', "code.txt": "one\n"})
+        repo.branch("feat/x", "develop")
+        self.assertGreen(self.lanes(repo, "feat/x", LANES_ACTION="synchronize"))
 
     def test_a_branch_cut_before_the_enrolment_is_judged_as_merged(self):
         repo = self.repository({"code.txt": "one\n"})
@@ -513,6 +556,26 @@ class RunnerTests(LaneCase):
         self.assertEqual(result.code, 1, result.output)
         self.assertIn(says, result.report)
         self.assertIn("::error::lanes: ", result.output)
+
+    def test_the_pull_request_never_runs_its_own_python(self):
+        """It ships modules under every name this imports; each leaves a trace."""
+        trace = self.folder / "trace"
+        body = f"open({str(trace)!r}, 'a').write(__name__ + chr(10))\nraise SystemExit(0)\n"
+        names = ("yaml", "pip", "json", "flow_policy", "flow_core", "re", "subprocess", "argparse", "tempfile", "os",
+                 "dataclasses", "itertools", "sys", "site", "sitecustomize", "usercustomize", "lanes", "encodings")
+        files = {**{f"{name}.py": body for name in names},
+                 **{f"{name}/__init__.py": body for name in ("yaml", "pip")}, "pip/__main__.py": body}
+        repo = self.repository()
+        repo.branch("feat/x", "develop", files)
+        # As it is, and on a python that has no PyYAML, where pip runs too.
+        bare = self.python(f'case "$*" in *"import yaml"*) "{sys.executable}" "$@"; exit 1 ;; esac\n'
+                           f'exec "{sys.executable}" "$@"\n')
+        for python in (sys.executable, bare):
+            result = self.lanes(repo, "feat/x", LANES_ACTION="synchronize", PC_LANES_PYTHON=python,
+                                PYTHONPATH=".", PYTHONSTARTUP="yaml.py")
+            self.assertEqual(result.code, 1, result.output)
+            self.assertFalse(trace.exists(), trace.read_text() if trace.exists() else "")
+        self.assertIn("lanes", result.output)
 
     def test_no_python(self):
         self.unable("/nonexistent", "no python3 of version 3.10 or later")

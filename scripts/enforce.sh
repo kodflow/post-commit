@@ -739,7 +739,7 @@ sync_branch() {   # sync_branch <owner/repo> <default-branch> -> SYNC_BASE; rc 1
 # and one updated in place is a ready pull request with a new commit. Neither
 # starts the quick CI, so it is moved, then marked ready again.
 settle_sync() {   # settle_sync <owner/repo> <state> <pr-url>
-    local base start=false
+    local base draft start=false
     $APPLY && [ "$SYNC_BASE" != "$db" ] && [ -n "$3" ] || return 0
     case "$2" in
         *"updated(0)"*) ;;
@@ -747,16 +747,22 @@ settle_sync() {   # settle_sync <owner/repo> <state> <pr-url>
         *pr-open*) ;;
         *) return 0 ;;
     esac
-    if ! base="$(gh api "repos/$1/pulls/${3##*/}" --jq .base.ref 2>/dev/null)"; then
+    if ! base="$(gh api "repos/$1/pulls/${3##*/}" --jq '"\(.base.ref) \(.draft)"' 2>/dev/null)"; then
         FLEET_ERRORS+=("$1: base of its sync unreadable"); return
+    fi
+    draft="${base##* }"; base="${base% *}"
+    # A draft is one a former run could not finish. It is drafted before it is
+    # moved, so that a failure at any step leaves the next run something to see.
+    if [ "$base" != "$SYNC_BASE" ] || [ "$draft" = true ]; then start=true; fi
+    $start || return 0
+    if [ "$draft" != true ] && ! gh pr ready "$3" --undo >/dev/null 2>&1; then
+        FLEET_ERRORS+=("$1: sync not marked ready again"); return
     fi
     if [ "$base" != "$SYNC_BASE" ]; then
         gh api "repos/$1/pulls/${3##*/}" -X PATCH -f base="$SYNC_BASE" >/dev/null 2>&1 \
             || { FLEET_ERRORS+=("$1: sync not moved to $SYNC_BASE"); return; }
-        start=true
     fi
-    $start || return 0
-    gh pr ready "$3" --undo >/dev/null 2>&1 && gh pr ready "$3" >/dev/null 2>&1 \
+    gh pr ready "$3" >/dev/null 2>&1 \
         || FLEET_ERRORS+=("$1: sync not marked ready again")
 }
 
