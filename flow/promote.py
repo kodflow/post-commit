@@ -27,8 +27,8 @@ from urllib.parse import quote
 
 from flow_api import APIError, GitHub, repository_name
 from flow_policy import POLICY_PATH, PROMOTION_PREFIX, policy_version
-from promotion import (BOT_LOGIN, GATE_JOB, MERGED, RED, RED_CONCLUSIONS, REFUSED, branch_name, changed_ci_files,
-                       judge, policy_for, read_file, settle)
+from promotion import (BOT_LOGIN, GATE_JOB, MERGED, RED, RED_CONCLUSIONS, REFUSED, WAITING, Decision, Finding,
+                       branch_name, changed_ci_files, judge, policy_for, read_file, settle)
 
 LOOK_EVERY = 60             # seconds between two looks
 FOLLOW_FOR = 50 * 60        # the App's token lasts one hour
@@ -37,6 +37,8 @@ RETRY_AFTER = (10, 20, 40, 60)
 SETTLED_AFTER = timedelta(minutes=3)
 CHAINED_WITHIN = timedelta(minutes=2)
 OVERDUE_AFTER = timedelta(days=1)
+# A run is listed as soon as it is queued, however long it then waits for a machine.
+STARTED_WITHIN = timedelta(minutes=30)
 QUICK_SUMMARY = "ci-develop"
 LOGIN = re.compile(r"[A-Za-z0-9_\[\]-]+")
 ORDERED_BY = re.compile(r"<!-- promote:by=([A-Za-z0-9_-]+) -->")
@@ -67,6 +69,16 @@ def open_promotions(api, repo, trunk):
     """The latest first; there is one at most unless somebody reopened another."""
     listed = api.pages(f"repos/{repo}/pulls", parameters={"state": "open", "base": trunk})
     return sorted((pr for pr in listed if is_promotion(repo, trunk, pr)), key=lambda pr: -pr["number"])
+
+
+def unless_stalled(facts, decision, now):
+    """The decision, or a refusal when the checks never started: no run will
+    ever end the wait."""
+    never = [item for item in decision.findings if item.reason in ("full-not-started", "check-not-started")]
+    if (decision.outcome != WAITING or not never or now - when(facts.pr["created_at"]) < STARTED_WITHIN
+            or any(run["status"] != "completed" for run in facts.runs.values())):
+        return decision
+    return Decision(REFUSED, tuple(Finding(REFUSED, item.reason, item.subject) for item in never))
 
 
 def install_rules(api, repo, policy, saved_on):
@@ -224,9 +236,9 @@ class Promoter:
             self.report(previous)
         dead = []
         for pr in self.retry("list the open promotions", lambda: open_promotions(self.api, self.repo, self.trunk)):
-            _, decision = self.retry("judge the open promotion",
-                                     lambda number=pr["number"]: judge(self.api, self.repo, number))
-            if decision.outcome not in (RED, REFUSED):
+            facts, decision = self.retry("judge the open promotion",
+                                         lambda number=pr["number"]: judge(self.api, self.repo, number))
+            if unless_stalled(facts, decision, self.now()).outcome not in (RED, REFUSED):
                 self.say("a promotion is already open: following it", f"#{pr['number']}")
                 return pr["number"]
             dead.append(pr)
@@ -372,6 +384,7 @@ class Promoter:
             if merged is None:
                 facts, decision = self.retry("look at the promotion",
                                              lambda: settle(self.api, self.repo, number, apply=True))
+                decision = unless_stalled(facts, decision, self.now())
                 self.say(f"promotion {decision.outcome}", "" if decision.reason == decision.outcome else decision.reason)
                 if decision.outcome == MERGED:
                     # Read again: facts was read before the merge.

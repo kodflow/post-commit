@@ -325,7 +325,9 @@ repositories included.
 A step that fails stops the command there: a red promotion stays open when
 `develop` cannot be promoted. After 50 minutes the run starts itself again
 with the number of the pull request, since the App's token lasts an hour. That
-run only follows: it never opens nor closes a promotion.
+run only follows: it never opens nor closes a promotion. When the checks have not
+started 30 minutes after the opening, the promotion counts as refused; a run
+that waits for a machine has started.
 
 **What it says, and where.** A red or refused promotion gets one comment per
 attempt. It mentions the person, gives the reason, links the red jobs, names those the

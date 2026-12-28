@@ -524,12 +524,35 @@ class FollowTests(PromoteCase):
         self.assertIn("closed without a merge: this promotion is abandoned", self.log)
         self.nothing_opened_or_closed()
 
+    def test_checks_that_never_start_are_refused_after_half_an_hour(self):
+        number = self.api.promotion()
+        started = self.api.now
+        self.assertEqual(self.follow(number), 1)
+        self.assertEqual(self.api.now - started, timedelta(minutes=30))
+        self.assertIn("**refused**, nothing was merged: `full-not-started; check-not-started: post-commit`",
+                      self.api.said(number)[0])
+        # The next command does not follow it again for nothing.
+        self.assertNotEqual(self.order(), number)
+        self.assertEqual(self.api.pulls[number]["state"], "closed")
+
+    def test_a_check_still_going_on_is_not_a_check_that_never_started(self):
+        number = self.api.promotion()
+        gate = self.api.run(GATE, self.api.pulls[number]["head"]["sha"], {"post-commit": None}, status="queued",
+                            branch=self.api.pulls[number]["head"]["ref"])
+        self.assertIsNone(self.follow(number))
+        gate.update(status="completed", conclusion="success")
+        self.api.jobs[gate["id"]][0].update(status="completed", conclusion="success")
+        self.assertEqual(self.follow(number), 1)
+        self.assertIn("nothing was merged: `full-not-started`", self.api.said(number)[0])
+
     def test_when_the_time_is_up_another_run_takes_over(self):
         number = self.api.promotion()
+        full = self.api.prove()
+        full.update(status="in_progress", conclusion=None)
         started = self.api.now
         self.assertIsNone(self.follow(number))
         self.assertEqual(self.api.now - started, timedelta(minutes=50))
-        self.api.prove()
+        full.update(status="completed", conclusion="success")
         self.assertEqual(self.follow(number), 0)
 
     def test_a_restart_on_a_merged_promotion_reports_it_and_opens_nothing(self):
