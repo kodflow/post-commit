@@ -97,6 +97,166 @@ state per repository, forks and empty ones included:
 whose logs are public here, it names public repositories only and counts the
 others by state.
 
+### What the check refuses
+
+The `post-commit` check reads the policy of the **base branch**, at its tip. With
+a version 2 there, each line below turns a pull request red. When only the pull
+request brings a version 2, the same findings are warnings: the repository is
+being enrolled. Everywhere else the check says nothing.
+
+| Rule | Refused | Way out |
+|---|---|---|
+| `policy` | The policy the pull request leaves is absent or invalid | Correct it |
+| `trunk-source` | A pull request to the trunk that is not from a `promote/` branch of the repository | `block-merge` moves it to `develop`; then `gh pr ready --undo N && gh pr ready N` |
+| `trunk-commit` | The trunk holds a commit `develop` cannot reach, other than a merge whose second parent it reaches: that one is a promotion | Merge the trunk into a branch cut from `develop`. Its pull request to `develop` is let through; merge it with a merge commit |
+| `new-commit` | A push to a pull request to `develop` already marked ready | `gh pr ready --undo N && gh pr ready N` |
+| `extra-workflow` | Another workflow starts on `pull_request` or `pull_request_target` | Move its jobs, or an exception |
+| `events` | `quick` or `full` starts on other events than the ones below | An exception, if there is a reason |
+| `summary` | A summary is missing, held by two jobs, a matrix or a called workflow, or has another condition than `always()` | |
+| `summary-needs` | No summary of the workflow lists this job in its `needs` | List it, or an exception |
+| `timeout` | A job of `quick` without `timeout-minutes`, or above 30 | Shorten it, move it to `full`, or an exception |
+| `full-guard` | `full` has no first job that fails for anything but a promotion, or a job that does not need it, directly or not | Copy the one below |
+| `workflow` | `quick` or `full` does not exist, or a workflow cannot be read | |
+
+The workflows and the policy are judged as a merge would leave them, so a branch
+cut before the last change of `develop` is not blamed for it. `new-commit` does
+not apply without a `quick`: there is no run to start again.
+
+**Called workflows.** A job that calls a workflow cannot carry
+`timeout-minutes`. When it calls one of this repository (`./.github/workflows/…`),
+every job of that workflow must carry its own, under the same limit; a `timeout`
+exception names the calling job and holds for them all. A workflow of another
+repository cannot be read from here: it always takes the exception.
+
+**Several summaries in `full`.** Each name of `promotion_checks` is required, so
+a job needs to be in the `needs` of one of them only.
+
+**What the runner needs.** git, bash, and for a version 2 repository python3
+3.10 or later. PyYAML is installed for the run, pinned by hash, when it is
+missing. What the check cannot get or read refuses the pull request.
+
+### Writing `quick` and `full`
+
+`quick` starts on a pull request to `develop`: `opened`, `reopened`,
+`ready_for_review`. `full` starts on a pull request to the trunk: `opened`,
+`reopened`. Neither starts on `synchronize`, neither has a `paths` filter, which
+would leave a required check pending for ever. Other events are free (`push` with
+named branches, `workflow_dispatch`, `schedule`).
+
+A complete `quick.yml`:
+
+<!-- example: quick -->
+```yaml
+name: quick
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, reopened, ready_for_review]
+permissions:
+  contents: read
+concurrency:
+  group: quick-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  test:
+    # On a draft only the summary runs, and it is red.
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: make test
+  ci-develop:
+    if: always()
+    needs: [test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS"
+```
+
+The check cannot prove what a summary does with its results. It must be red when
+a job failed, was cancelled or was skipped, a draft included: GitHub shows the
+verdict of the draft until the next run reports. A repository that selects its
+jobs accepts a skipped one only when the selector said so, and must then refuse
+the draft in so many words, for example with
+`[ "${{ github.event.pull_request.draft }}" != true ]` as its first step.
+
+A complete `ci.yml`, for `"full": ".github/workflows/ci.yml"` and
+`"promotion_checks": ["ci-main"]`:
+
+<!-- example: full -->
+```yaml
+name: ci
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened]
+permissions:
+  contents: read
+jobs:
+  promotion:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: only a promotion
+        if: >-
+          github.event_name == 'pull_request'
+          && !(startsWith(github.head_ref, 'promote/')
+          && github.event.pull_request.head.repo.full_name == github.repository)
+        run: |
+          echo "::error::this pull request is not a promotion: it goes to develop"
+          exit 1
+  test:
+    needs: [promotion]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: make test-all
+  ci-main:
+    if: always()
+    needs: [promotion, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS"
+```
+
+The check works out the condition of the first job: any writing is accepted as
+long as the step fails for every pull request but a promotion, uses only the
+fields of the event and of `github` it knows, and its `run` is `echo` lines then
+`exit 1`.
+
+**CodeRabbit.** It reviews the pull requests to `develop`, and by default reads
+the default branch only. The pull request that brings the policy sets this in
+`.coderabbit.local.yaml`:
+
+```yaml
+reviews:
+  auto_review:
+    enabled: true
+    base_branches: ["^develop$"]
+```
+
+and carries the `.coderabbit.yaml` rendered from it, the only file CodeRabbit
+reads:
+
+```bash
+python3 scripts/coderabbit.py render --root stub/coderabbit --owner <owner> \
+    --local <repository>/.coderabbit.local.yaml > <repository>/.coderabbit.yaml
+```
+
+**Syncs.** Once `develop` holds a version 2, `enforce.sh` compares the stub, the
+runner-template stubs and `.coderabbit.yaml` with `develop` and opens its pull
+requests there. One still open on the trunk is moved, and marked ready again.
+
 # Version 1
 
 The existing post-commit identity, secret and content gate stays mandatory.

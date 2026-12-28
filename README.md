@@ -275,7 +275,9 @@ that token to whatever `@main` becomes. See *Moving the block-merge pin*.
 `block-merge` is the fallback for a failed pull request: it comments the
 verdict (one comment, rewritten in place, saying whether a ruleset actually
 enforces it) and puts the pull request back into draft if the head it judged is
-still the head. Its logic lives in `block-merge/action.yml`; only its `if:`
+still the head. A promotion (`promote/<commit>`) is left as it is, and a pull
+request opened on the trunk of a repository on a version 2 policy is moved to
+`develop`, with the command that starts its checks. Its logic lives in `block-merge/action.yml`; only its `if:`
 stays in the stub, because a job that never starts is what keeps its
 `pull-requests: write` token away from push, manual and fork runs, and away
 from the gate job.
@@ -736,6 +738,7 @@ action.yml                    the action (composite): checkout → resolve → g
 block-merge/action.yml        the stub's block-merge job: verdict comment + draft (pinned by SHA)
 select/                       which jobs a pull request reaches (select/README.md)
 scripts/bump-block-merge.sh   move that pin in the stub
+scripts/lanes.sh              the lane rule of version 2 repositories (flow/lanes.py)
 scripts/post-commit.sh        the gate
 scripts/patterns.txt          default forbidden patterns (attribution-shaped)
 scripts/patterns-strict.txt   opt-in keyword patterns
@@ -769,6 +772,16 @@ Edit `scripts/patterns.txt` for a rule about what a commit *says*, or
 `scripts/agent-paths.txt` for one about what it *tracks*. Add a case to
 `tests/run.sh`, open a PR — this repo gates itself with the version under
 review. Once on `main`, the rule is live everywhere on the next run.
+
+## Lanes: quick to develop, full to the trunk
+
+A repository whose base branch holds a version 2 `.github/flow-policy.json` gets
+one more rule in the same check, the same verdict and the same report: which
+branches a pull request may come from, when its workflows start, and what its
+summaries wait for. `scripts/lanes.sh` calls `flow/lanes.py`. The refusals, and
+one complete workflow of each kind, are in
+[flow/README.md](flow/README.md#what-the-check-refuses). A repository without
+that policy, or on version 1, sees no difference.
 
 ## Integration on develop, qualification on main
 

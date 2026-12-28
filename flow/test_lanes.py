@@ -1,0 +1,643 @@
+"""The lane rule, through scripts/lanes.sh, on real repositories: a bare origin
+and the checkout of a pull request's head, as actions/checkout leaves it."""
+
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+import lanes
+
+ROOT = Path(__file__).resolve().parent.parent
+README = (ROOT / "flow/README.md").read_text()
+QUICK, FULL, POLICY = ".github/workflows/quick.yml", ".github/workflows/ci.yml", ".github/flow-policy.json"
+STUB = ".github/workflows/post-commit.yml"
+REPO = "owner/name"
+CLEAN = {**{key: value for key, value in os.environ.items() if not key.startswith(("GITHUB_", "PC_", "LANES_"))},
+         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+
+
+def example(name):
+    return re.search(rf"<!-- example: {name} -->\n```yaml\n(.*?)```", README, re.S).group(1)
+
+
+def policy(**changes):
+    value = {"version": 2, "quick": QUICK, "full": FULL, "promotion_checks": ["ci-main"], **changes}
+    return json.dumps({key: item for key, item in value.items() if item is not None})
+
+
+def enrolled(**files):
+    """The files of an enrolled repository, some replaced or, with None, removed."""
+    found = {POLICY: policy(), QUICK: example("quick"), FULL: example("full"),
+             STUB: (ROOT / "stub/post-commit.yml").read_text(), "code.txt": "one\n"}
+    found.update(files)
+    return {path: text for path, text in found.items() if text is not None}
+
+
+class Repository:
+    """main and develop start on the same commit."""
+
+    def __init__(self, folder, files):
+        self.path = Path(folder) / "work"
+        self.path.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "kodflow")
+        self.git("config", "user.email", "kodflow@users.noreply.github.com")
+        self.git("config", "commit.gpgsign", "false")
+        self.commit(files, "feat: start")
+        self.git("branch", "develop")
+        self.count = 0
+
+    def git(self, *arguments):
+        return subprocess.run(["git", "-C", str(self.path), *arguments], env=CLEAN, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def commit(self, files, message="feat: change"):
+        for path, text in files.items():
+            target = self.path / path
+            if text is None:
+                target.unlink()
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def branch(self, name, start, files=None):
+        self.git("switch", "-q", "-c", name, start)
+        return self.commit(files if files is not None else {"feature.txt": name})
+
+    def merge(self, target, source):
+        self.git("switch", "-q", target)
+        self.git("merge", "-q", "--no-ff", "-m", f"Merge {source}", source)
+
+    def promote(self):
+        name = "promote/" + self.git("rev-parse", "develop")[:12]
+        self.git("branch", name, "develop")
+        self.merge("main", name)
+        return name
+
+    def checkout(self, head):
+        """A clone with the head detached and every branch under origin/."""
+        self.count += 1
+        target = self.path.parent / f"checkout{self.count}"
+        subprocess.run(["git", "clone", "-q", "--no-local", str(self.path), str(target)], env=CLEAN, check=True)
+        subprocess.run(["git", "-C", str(target), "checkout", "-q", "--detach", self.git("rev-parse", head)],
+                       env=CLEAN, check=True)
+        return target
+
+
+class Result:
+    def __init__(self, code, output, report, summary):
+        self.code, self.output, self.report, self.summary = code, output, report, summary
+        self.rules = re.findall(r"^- \*\*([a-z-]+)\*\*: ", report, re.M)
+
+
+class LaneCase(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def repository(self, files=None):
+        return Repository(self.folder, enrolled() if files is None else files)
+
+    def event(self, repo, head, base, **changes):
+        return {"LANES_EVENT": "pull_request", "LANES_ACTION": "opened", "LANES_NUMBER": "7", "LANES_DRAFT": "false",
+                "LANES_REPOSITORY": REPO, "LANES_BASE": base, "LANES_HEAD": head, "LANES_HEAD_REPOSITORY": REPO,
+                "LANES_HEAD_SHA": repo.git("rev-parse", head), "LANES_BASE_SHA": repo.git("rev-parse", base),
+                "PC_LANES_PYTHON": sys.executable, **changes}
+
+    def lanes(self, repo, head, base="develop", **changes):
+        report, summary = self.folder / "report.md", self.folder / "summary.md"
+        report.write_text("## post-commit\n")
+        summary.write_text("")
+        done = subprocess.run(["bash", str(ROOT / "scripts/lanes.sh"), str(report)], cwd=repo.checkout(head),
+                              env={**CLEAN, **self.event(repo, head, base, **changes), "GITHUB_STEP_SUMMARY": str(summary)},
+                              capture_output=True, text=True)
+        return Result(done.returncode, done.stdout + done.stderr, report.read_text(), summary.read_text())
+
+    def assertGreen(self, result):
+        self.assertEqual((result.code, result.output, result.report, result.summary), (0, "", "## post-commit\n", ""))
+
+    def assertRefused(self, result, *rules, says=""):
+        self.assertEqual((result.code, result.rules), (1, list(rules)), result.output + result.report)
+        self.assertIn(says, result.report)
+        self.assertIn(says, result.summary)
+        self.assertTrue(result.report.endswith("## post-commit\n"), "the gate's report must stay whole")
+        self.assertIn("::error::lanes, " + rules[0], result.output)
+
+    def change(self, says, *rules, **files):
+        """A pull request to develop that changes files of an enrolled repository."""
+        repo = self.repository()
+        repo.branch("feat/x", "develop", files)
+        result = self.lanes(repo, "feat/x")
+        self.assertRefused(result, *rules, says=says) if rules else self.assertGreen(result)
+
+
+class BranchTests(LaneCase):
+    def test_the_two_examples_of_the_readme_are_accepted_on_both_branches(self):
+        repo = self.repository()
+        repo.branch("feat/x", "develop")
+        self.assertGreen(self.lanes(repo, "feat/x"))
+        repo.merge("develop", "feat/x")
+        name = "promote/" + repo.git("rev-parse", "develop")[:12]
+        repo.git("branch", name, "develop")
+        self.assertGreen(self.lanes(repo, name, "main"))
+
+    def test_a_pull_request_to_the_trunk_must_be_a_promotion(self):
+        repo = self.repository()
+        repo.branch("feat/x", "main")
+        result = self.lanes(repo, "feat/x", "main")
+        self.assertRefused(result, "trunk-source", says="gh pr ready --undo 7 && gh pr ready 7")
+        self.assertEqual(result.report.splitlines()[0], lanes.MOVE_MARKER)
+
+    def test_a_promotion_from_a_fork_is_not_one_and_cannot_be_moved(self):
+        repo = self.repository()
+        repo.branch("promote/0123456789ab", "main")
+        result = self.lanes(repo, "promote/0123456789ab", "main", LANES_HEAD_REPOSITORY="someone/name")
+        self.assertRefused(result, "trunk-source")
+        self.assertNotIn(lanes.MOVE_MARKER, result.report)
+
+    def test_develop_itself_is_not_moved_to_develop(self):
+        repo = self.repository()
+        repo.git("switch", "-q", "develop")
+        repo.commit({"a": "b"})
+        result = self.lanes(repo, "develop", "main")
+        self.assertRefused(result, "trunk-source", says="order a promotion")
+        self.assertNotIn(lanes.MOVE_MARKER, result.report)
+
+    def test_promotions_leave_nothing_to_merge_back(self):
+        repo = self.repository()
+        for number in range(2):
+            repo.branch(f"feat/{number}", "develop", {f"f{number}": "x"})
+            repo.merge("develop", f"feat/{number}")
+            repo.promote()
+        repo.branch("feat/x", "develop")
+        self.assertGreen(self.lanes(repo, "feat/x"))
+
+    def test_a_commit_made_on_the_trunk_blocks_until_it_is_merged_back(self):
+        repo = self.repository()
+        repo.git("switch", "-q", "main")
+        stray = repo.commit({"hotfix": "x"})
+        repo.branch("feat/x", "develop")
+        self.assertRefused(self.lanes(repo, "feat/x"), "trunk-commit", says=stray[:12])
+        # A promotion on top of it hides nothing.
+        repo.promote()
+        self.assertRefused(self.lanes(repo, "feat/x"), "trunk-commit", says="1 commit(s)")
+        repo.git("switch", "-q", "-c", "chore/back", "develop")
+        repo.git("merge", "-q", "--no-ff", "-m", "Merge main", "main")
+        self.assertGreen(self.lanes(repo, "chore/back"))
+        repo.merge("develop", "chore/back")
+        self.assertGreen(self.lanes(repo, "feat/x"))
+
+    def test_a_feature_merged_into_the_trunk_is_a_stray(self):
+        repo = self.repository()
+        repo.branch("feat/y", "main", {"y": "y"})
+        repo.merge("main", "feat/y")
+        repo.branch("feat/x", "develop")
+        self.assertRefused(self.lanes(repo, "feat/x"), "trunk-commit", says="2 commit(s)")
+
+    def test_a_new_commit_on_a_ready_pull_request(self):
+        repo = self.repository()
+        repo.branch("feat/x", "develop")
+        pushed = self.lanes(repo, "feat/x", LANES_ACTION="synchronize")
+        self.assertRefused(pushed, "new-commit", says="`gh pr ready --undo 7 && gh pr ready 7`")
+        self.assertGreen(self.lanes(repo, "feat/x", LANES_ACTION="synchronize", LANES_DRAFT="true"))
+        self.assertGreen(self.lanes(repo, "feat/x", LANES_ACTION="ready_for_review"))
+
+    def test_without_a_ci_a_new_commit_has_nothing_to_start(self):
+        repo = self.repository(enrolled(**{POLICY: '{"version": 2}', QUICK: None, FULL: None}))
+        repo.branch("feat/x", "develop")
+        self.assertGreen(self.lanes(repo, "feat/x", LANES_ACTION="synchronize"))
+
+    def test_a_trunk_with_another_name(self):
+        repo = self.repository(enrolled(**{POLICY: policy(trunk="stable"),
+                                           FULL: example("full").replace("[main]", "[stable]")}))
+        repo.git("branch", "stable", "main")
+        repo.branch("feat/x", "stable")
+        self.assertRefused(self.lanes(repo, "feat/x", "stable"), "trunk-source", says="`stable`")
+        self.assertGreen(self.lanes(repo, "feat/x"))
+
+
+class WorkflowTests(LaneCase):
+    def test_another_workflow_on_pull_requests(self):
+        extra = ".github/workflows/lint.yaml"
+        body = "jobs: {a: {runs-on: x, steps: []}}\n"
+        for on in ("on: pull_request\n", "on: [push, pull_request]\n", "on:\n  pull_request_target:\n"):
+            with self.subTest(on), tempfile.TemporaryDirectory() as folder:
+                repo = Repository(folder, enrolled())
+                repo.branch("feat/x", "develop", {extra: on + body})
+                self.assertRefused(self.lanes(repo, "feat/x"), "extra-workflow", says=extra)
+        self.change("", **{extra: "on: {push: {branches: [main]}}\n" + body})
+
+    def test_an_extra_workflow_with_its_reason(self):
+        extra = ".github/workflows/preview.yml"
+        allowed = policy(exceptions=[{"rule": "extra-workflow", "workflow": extra, "reason": "publishes the preview"}])
+        self.change("", **{POLICY: allowed, extra: "on: pull_request\njobs: {a: {runs-on: x}}\n"})
+
+    def test_events_of_quick(self):
+        for old, new, says in (
+                ("ready_for_review]", "ready_for_review, synchronize]", "`types` must be"),
+                (", ready_for_review]", "]", "`types` must be"),
+                ("    types: [opened, reopened, ready_for_review]\n", "", "`types` must be"),
+                ("[develop]", "[develop, main]", "`branches` must be `[develop]`"),
+                ("    branches: [develop]\n", "", "`branches` must be `[develop]`"),
+                ("permissions:", "    paths: [src/**]\npermissions:", "pending for ever"),
+                ("permissions:", "  pull_request_target:\npermissions:", "pull_request_target"),
+                ("permissions:", "  push:\npermissions:", "name the branches"),
+                ("permissions:", "  push: {branches: ['**']}\npermissions:", "name the branches"),
+                ("  pull_request:\n    branches: [develop]\n    types: [opened, reopened, ready_for_review]\n",
+                 "  workflow_dispatch:\n", "does not start on `pull_request`")):
+            with self.subTest(new):
+                text = example("quick").replace(old, new)
+                self.assertNotEqual(text, example("quick"))
+                self.assertEqual([rule for rule, _ in self.judged(**{QUICK: text})], ["events"])
+                self.assertIn(says, self.judged(**{QUICK: text})[0][1])
+        for extra in ("  push: {branches: [develop]}\n", "  push: {tags: ['v*']}\n", "  schedule: [{cron: '0 0 * * 0'}]\n"):
+            self.assertEqual(self.judged(**{QUICK: example("quick").replace("permissions:", extra + "permissions:")}), [])
+
+    def test_events_of_full(self):
+        text = example("full").replace("[opened, reopened]", "[opened, reopened, synchronize]")
+        self.change("`types` must be `[opened, reopened]`", "events", **{FULL: text})
+        allowed = policy(exceptions=[{"rule": "events", "workflow": FULL, "reason": "why"}])
+        self.assertEqual(self.judged(**{FULL: text, POLICY: allowed}), [])
+
+    def judged(self, **files):
+        """The workflow rules alone, without a repository."""
+        found = lanes.Findings()
+        files = {path: text.encode() for path, text in enrolled(**files).items() if path.startswith(".github/")}
+        lanes.check_workflows(lanes.parse_policy_v2(files[POLICY]), files, found)
+        return found.items
+
+    def rules(self, **files):
+        return [rule for rule, _ in self.judged(**files)]
+
+    def test_summaries(self):
+        quick, full = example("quick"), example("full")
+        self.change("no job is named `ci-develop`", "summary", **{QUICK: quick.replace("ci-develop:", "verdict:")})
+        self.assertEqual(self.rules(**{FULL: full.replace("ci-main:", "verdict:")}), ["summary"])
+        # The displayed name counts, not the id.
+        self.assertEqual(self.rules(**{QUICK: quick.replace("ci-develop:", "verdict:\n    name: ci-develop")}), [])
+        self.assertEqual(self.rules(**{QUICK: quick.replace("  test:\n", "  test:\n    name: ci-develop\n")}), ["summary"])
+        for condition in ("success()", "!cancelled()", "always() && github.actor != 'x'", "failure()"):
+            self.assertEqual(self.rules(**{QUICK: quick.replace("if: always()", f'if: "{condition}"')}), ["summary"])
+        self.assertEqual(self.rules(**{QUICK: quick.replace("    if: always()\n", "")}), ["summary"])
+        self.assertEqual(self.rules(**{QUICK: quick.replace("if: always()", "if: ${{ always() }}")}), [])
+        self.assertEqual(self.rules(**{QUICK: quick.replace("    if: always()\n", "    if: always()\n    strategy: {matrix: {a: [1]}}\n")}),
+                         ["summary"])
+
+    def test_a_job_left_out_of_the_needs(self):
+        job = "  lint:\n    runs-on: x\n    timeout-minutes: 5\n    steps: []\n  ci-develop:"
+        text = example("quick").replace("  ci-develop:", job)
+        self.change("`ci-develop` must list `lint`", "summary-needs", **{QUICK: text})
+        allowed = policy(exceptions=[{"rule": "summary-needs", "workflow": QUICK, "job": "lint", "reason": "why"}])
+        self.assertEqual(self.rules(**{QUICK: text, POLICY: allowed}), [])
+        full = example("full").replace("needs: [promotion, test]", "needs: [test]")
+        self.assertEqual(self.rules(**{FULL: full}), ["summary-needs"])
+
+    def test_two_summaries_share_the_jobs_of_full(self):
+        second = "  ci-other:\n    if: always()\n    needs: [promotion]\n    runs-on: x\n    steps: []\n"
+        full = example("full").replace("needs: [promotion, test]", "needs: [test]") + second
+        both = policy(promotion_checks=["ci-main", "ci-other"])
+        # ci-main no longer needs promotion itself, but test does.
+        self.assertEqual(self.rules(**{FULL: full, POLICY: both}), [])
+
+    def test_time_limits_of_quick(self):
+        quick = example("quick")
+        self.change("has no `timeout-minutes`", "timeout", **{QUICK: quick.replace("    timeout-minutes: 15\n", "")})
+        for value, expected in (("30", []), ("31", ["timeout"]), ("0", ["timeout"]), ("${{ vars.LIMIT }}", ["timeout"])):
+            self.assertEqual(self.rules(**{QUICK: quick.replace("minutes: 15", f"minutes: {value}")}), expected, value)
+        allowed = policy(exceptions=[{"rule": "timeout", "job": "test", "minutes": 35, "reason": "26 at most"}])
+        for value, expected in (("35", []), ("36", ["timeout"])):
+            text = quick.replace("minutes: 15", f"minutes: {value}")
+            self.assertEqual(self.rules(**{QUICK: text, POLICY: allowed}), expected, value)
+        # full has no limit.
+        self.assertEqual(self.rules(**{FULL: example("full").replace("minutes: 60", "minutes: 350")}), [])
+
+    def test_time_limits_of_a_called_workflow(self):
+        inner = ".github/workflows/called.yml"
+        steps = "    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    steps:\n      - uses: actions/checkout@v7\n      - run: make test\n"
+        def quick(target):
+            text = example("quick").replace(steps, f"    uses: {target}\n")
+            self.assertIn("uses: " + target, text)
+            return text
+        def body(limit):
+            return f"on: workflow_call\njobs: {{unit: {{runs-on: x, {limit}}}}}\n"
+        call = quick("./" + inner)
+        self.assertEqual(self.rules(**{QUICK: call, inner: body("timeout-minutes: 20")}), [])
+        self.assertIn("`test / unit`", self.judged(**{QUICK: call, inner: body("env: {}")})[0][1])
+        self.assertEqual(self.rules(**{QUICK: call, inner: body("timeout-minutes: 45")}), ["timeout"])
+        allowed = policy(exceptions=[{"rule": "timeout", "job": "test", "minutes": 45, "reason": "why"}])
+        self.assertEqual(self.rules(**{QUICK: call, inner: body("timeout-minutes: 45"), POLICY: allowed}), [])
+        self.assertEqual(self.rules(**{QUICK: call}), ["timeout"])
+        self.assertEqual(self.rules(**{QUICK: call, inner: f"on: workflow_call\njobs: {{a: {{uses: ./{inner}}}}}\n"}), ["timeout"])
+        far = quick("owner/other/.github/workflows/x.yml@main")
+        self.assertEqual(self.rules(**{QUICK: far}), ["timeout"])
+        self.assertEqual(self.rules(**{QUICK: far, POLICY: allowed}), [])
+
+    def test_the_first_job_of_full(self):
+        full = example("full")
+        condition = re.search(r"if: >-\n(.*?)        run:", full, re.S).group(1)
+        self.change("its first job must fail", "full-guard", **{FULL: full.replace("exit 1", "exit 0")})
+        ref, own = "startsWith(github.head_ref, 'promote/')", "github.event.pull_request.head.repo.full_name == github.repository"
+        good = (f"!({ref} && {own})", f"!{ref} || {own.replace('==', '!=')}",
+                "${{ !startsWith(github.event.pull_request.head.ref, 'promote/') || github.event.pull_request.head.repo.fork }}")
+        bad = (f"!{ref}", f"!({own})", ref, "always()", "github.head_ref != 'promote/'", f"!({ref} || {own})",
+               f"!contains(github.head_ref, 'promote/') || {own.replace('==', '!=')}",
+               f"github.event.pull_request.draft == false && !({ref} && {own})", f"!({ref} && {own}) && vars.STRICT == 'yes'", "!(")
+        for text, expected in [(item, []) for item in good] + [(item, ["full-guard"]) for item in bad]:
+            self.assertEqual(self.rules(**{FULL: full.replace(condition, f"          {text}\n")}), expected, text)
+        for old, new in (("  promotion:\n", "  promotion:\n    continue-on-error: true\n"),
+                         ("  promotion:\n", "  promotion:\n    if: github.head_ref != 'x' && false\n"),
+                         ("      - name: only a promotion\n", "      - name: only a promotion\n        continue-on-error: true\n"),
+                         ("        if: >-\n" + condition, "")):
+            self.assertEqual(self.rules(**{FULL: full.replace(old, new)}), ["full-guard"], new)
+
+    def test_every_job_of_full_needs_the_first(self):
+        full = example("full")
+        self.change("`test` must need `promotion`", "full-guard", **{FULL: full.replace("    needs: [promotion]\n", "")})
+        deep = full.replace("  ci-main:", "  pack:\n    needs: test\n    runs-on: x\n  ci-main:").replace("[promotion, test]", "[promotion, test, pack]")
+        self.assertEqual(self.rules(**{FULL: deep}), [])
+
+    def test_a_workflow_nobody_can_read(self):
+        self.change("not valid YAML", "workflow", **{QUICK: "on: [\n"})
+        self.assertEqual(self.rules(**{FULL: "on: {pull_request: {branches: [main], types: [opened, reopened]}}\n"}), ["workflow"])
+
+    def test_a_workflow_the_policy_names_and_nobody_wrote(self):
+        self.change("does not exist", "workflow", **{FULL: None})
+
+
+class PolicyTests(LaneCase):
+    def test_the_policy_of_the_pull_request_is_validated(self):
+        self.change("unknown policy key: colour", "policy", **{POLICY: policy(colour="red")})
+
+    def test_a_policy_cannot_be_removed_or_taken_back_to_version_1(self):
+        self.change("it is absent", "policy", **{POLICY: None})
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Repository(folder, enrolled())
+            repo.branch("feat/x", "develop", {POLICY: '{"version": 1}'})
+            self.assertRefused(self.lanes(repo, "feat/x"), "policy", says="version must be 2")
+
+    def test_a_broken_policy_on_the_base_does_not_read_as_none(self):
+        repo = self.repository(enrolled(**{POLICY: '{"version": 2,'}))
+        repo.branch("feat/x", "develop")
+        self.assertEqual(self.lanes(repo, "feat/x").rules[0], "policy")
+        repo.branch("fix/policy", "develop", {POLICY: policy()})
+        self.assertGreen(self.lanes(repo, "fix/policy"))
+
+    def test_a_branch_cut_before_the_enrolment_is_judged_as_merged(self):
+        repo = self.repository({"code.txt": "one\n"})
+        repo.branch("feat/x", "develop")
+        repo.git("switch", "-q", "develop")
+        repo.commit(enrolled())
+        self.assertGreen(self.lanes(repo, "feat/x"))
+
+    def test_a_workflow_changed_on_both_sides_is_judged_as_merged(self):
+        repo = self.repository(enrolled(**{QUICK: "# top\n" + example("quick").replace("minutes: 15", "minutes: 45")}))
+        repo.branch("feat/x", "develop", {QUICK: "# other\n" + example("quick").replace("minutes: 15", "minutes: 45")})
+        self.assertRefused(self.lanes(repo, "feat/x"), "timeout")
+        repo.git("switch", "-q", "develop")
+        repo.commit({QUICK: "# top\n" + example("quick")})
+        self.assertGreen(self.lanes(repo, "feat/x"))
+
+
+class NoChangeTests(LaneCase):
+    """Without a version 2 policy on the base branch, no verdict changes."""
+
+    BAD = {QUICK: "on: pull_request\njobs: {a: {runs-on: x}}\n", "code.txt": "one\n"}
+
+    def silent(self, files):
+        repo = self.repository(files)
+        repo.branch("feat/x", "develop")
+        repo.git("switch", "-q", "main")
+        repo.commit({"direct": "x"})
+        for base in ("main", "develop"):
+            for action in ("opened", "synchronize"):
+                # Not even python3 is needed.
+                self.assertGreen(self.lanes(repo, "feat/x", base, LANES_ACTION=action, PC_LANES_PYTHON="/nonexistent"))
+
+    def test_no_policy(self):
+        self.silent(self.BAD)
+
+    def test_version_1_the_real_policy_of_this_repository(self):
+        text = (ROOT / POLICY).read_text()
+        if json.loads(text)["version"] != 1:
+            text = '{"version": 1}'
+        self.silent({**self.BAD, POLICY: text})
+
+    def test_other_events(self):
+        repo = self.repository(enrolled(**self.BAD))
+        for event in ("push", "merge_group", "workflow_dispatch", "schedule"):
+            self.assertGreen(self.lanes(repo, "develop", LANES_EVENT=event, LANES_BASE="", LANES_HEAD=""))
+
+    def test_the_pull_request_that_enrols_is_only_warned(self):
+        repo = self.repository(self.BAD)
+        extra = ".github/workflows/old.yml"
+        repo.branch("feat/enrol", "develop", {**enrolled(), extra: "on: pull_request\njobs: {a: {runs-on: x}}\n"})
+        for base in ("develop", "main"):
+            result = self.lanes(repo, "feat/enrol", base, LANES_ACTION="synchronize")
+            self.assertEqual(result.code, 0, result.output)
+            self.assertIn("extra-workflow", result.rules)
+            self.assertIn("::warning::lanes, extra-workflow", result.output)
+            self.assertNotIn("::error::", result.output)
+            self.assertNotIn(lanes.MOVE_MARKER, result.report)
+
+    def action(self, repo, head, base, gate_only=False, **event):
+        """The gate's step as action.yml writes it, or without the call of lanes.sh."""
+        step = next(item for item in yaml.safe_load((ROOT / "action.yml").read_text())["runs"]["steps"] if item.get("id") == "gate")
+        script = step["run"]
+        if gate_only:
+            script, count = re.subn(r"^LANES_BASE_SHA=.*\\\n.*lanes\.sh.*\n", "", script, flags=re.M)
+            self.assertEqual(count, 1)
+        head_sha, base_sha = repo.git("rev-parse", head), repo.git("rev-parse", base)
+        for name, value in (("github.action_path", str(ROOT)), ("steps.rev.outputs.head", head_sha),
+                            ("steps.rev.outputs.range", f"{base_sha}..{head_sha}")):
+            script = script.replace("${{ %s }}" % name, value)
+        self.assertNotIn("${{", script)
+        # A fixed delimiter, so that two runs compare byte for byte.
+        script = script.replace("${RANDOM}${RANDOM}", "x")
+        report, output, summary = (self.folder / name for name in ("r.md", "out", "sum"))
+        for path in (report, output, summary):
+            path.write_text("")
+        done = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=repo.checkout(head), capture_output=True, text=True,
+                              env={**CLEAN, **self.event(repo, head, base, **event), "LANES_RANGE": f"{base_sha}..{head_sha}",
+                                   "PC_AUTHORS": "kodflow", "PC_REPORT": str(report), "GITHUB_OUTPUT": str(output),
+                                   "GITHUB_STEP_SUMMARY": str(summary), "PC_REPOSITORY": REPO})
+        return done.returncode, done.stdout, report.read_text(), output.read_text(), summary.read_text()
+
+    def test_the_whole_action_is_byte_for_byte_the_same(self):
+        for files in (self.BAD, {**self.BAD, POLICY: '{"version": 1}'}):
+            with tempfile.TemporaryDirectory() as folder:
+                repo = Repository(folder, files)
+                repo.branch("feat/good", "develop")
+                repo.git("switch", "-q", "-c", "feat/bad", "develop")
+                repo.commit({"b": "b"}, "not conventional")
+                for head, passed in (("feat/good", "true"), ("feat/bad", "false")):
+                    after = self.action(repo, head, "develop", LANES_ACTION="synchronize")
+                    self.assertEqual(after, self.action(repo, head, "develop", gate_only=True, LANES_ACTION="synchronize"))
+                    self.assertIn(f"passed={passed}\n", after[3])
+
+    def test_one_verdict_and_one_report(self):
+        repo = self.repository()
+        repo.branch("feat/x", "develop")
+        code, _, report, output, _ = self.action(repo, "feat/x", "develop", LANES_ACTION="synchronize")
+        self.assertEqual(code, 0)
+        self.assertIn("passed=false\n", output)
+        self.assertIn("**new-commit**", output)
+        self.assertIn("## post-commit\n", report)
+        self.assertIn("passed=true\n", self.action(repo, "feat/x", "develop")[3])
+
+
+class RunnerTests(LaneCase):
+    """What the runner lacks refuses an enrolled repository, in so many words."""
+
+    def python(self, body):
+        path = self.folder / "python"
+        path.write_text("#!/usr/bin/env bash\n" + body)
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return str(path)
+
+    def unable(self, python, says):
+        repo = self.repository()
+        repo.branch("feat/x", "develop")
+        result = self.lanes(repo, "feat/x", PC_LANES_PYTHON=python)
+        self.assertEqual(result.code, 1, result.output)
+        self.assertIn(says, result.report)
+        self.assertIn("::error::lanes: ", result.output)
+
+    def test_no_python(self):
+        self.unable("/nonexistent", "no python3 of version 3.10 or later")
+
+    def test_no_yaml_and_no_network(self):
+        self.unable(self.python('case "$*" in *"import yaml"*|*pip*) exit 1 ;; *) exit 0 ;; esac\n'), "has no PyYAML")
+
+    def test_a_crash_is_not_green(self):
+        self.unable(self.python('case "$*" in *lanes.py*) exit 1 ;; *) exit 0 ;; esac\n'), "an error of its own")
+
+    def test_an_enrolment_is_not_blocked_by_it(self):
+        repo = self.repository({"code.txt": "one\n"})
+        repo.branch("feat/enrol", "develop", enrolled())
+        result = self.lanes(repo, "feat/enrol", PC_LANES_PYTHON="/nonexistent")
+        self.assertEqual(result.code, 0)
+        self.assertIn("::warning::lanes: ", result.output)
+
+
+class ExampleTests(unittest.TestCase):
+    def test_the_summaries_of_the_examples_are_red_unless_every_job_succeeded(self):
+        for name, job in (("quick", "ci-develop"), ("full", "ci-main")):
+            script = yaml.safe_load(example(name))["jobs"][job]["steps"][0]["run"]
+            for results, green in ((["success"], True), (["success", "failure"], False), (["skipped"], False),
+                                   (["cancelled"], False), ([], False)):
+                needs = json.dumps({str(index): {"result": item} for index, item in enumerate(results)})
+                done = subprocess.run(["bash", "-e", "-c", script], env={**CLEAN, "NEEDS": needs}, capture_output=True)
+                self.assertEqual(done.returncode == 0, green, results)
+
+
+class BlockMergeTests(LaneCase):
+    """The scripts of block-merge/action.yml, as they stand, against a fake gh."""
+
+    GH = """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$FAKE/calls"
+case "$*" in
+    "api repos/owner/name/pulls/7 --jq .base.ref") cat "$FAKE/base" ;;
+    "api repos/owner/name/pulls/7 -X PATCH -f base=develop") [ ! -e "$FAKE/refuse" ] && printf develop > "$FAKE/base" ;;
+    "api repos/owner/name/rulesets") echo '[{"name":"post-commit"}]' ;;
+    "api repos/owner/name/issues/7/comments --paginate"*) ;;
+    "api repos/owner/name/issues/7/comments -f body="*) printf '%s' "${4#body=}" > "$FAKE/comment" ;;
+    "pr view 7"*) echo "$JUDGED" ;;
+    "pr ready --undo 7"*) ;;
+    *) echo "unmocked: $*" >&2; exit 97 ;;
+esac
+"""
+
+    def run_action(self, report, head="feat/x", base="main", current=None, refuse=False):
+        fake = self.folder / "fake"
+        fake.mkdir(exist_ok=True)
+        (fake / "gh").write_text(self.GH)
+        (fake / "gh").chmod(0o755)
+        (fake / "base").write_text(current or base)
+        for name in ("calls", "comment"):
+            (fake / name).write_text("")
+        if refuse:
+            (fake / "refuse").touch()
+        values = {"inputs.token": "t", "inputs.report": report, "github.event.pull_request.number": "7",
+                  "github.repository": REPO, "github.base_ref": base, "github.head_ref": head, "github.run_id": "1",
+                  "github.server_url": "https://github.com", "github.event.pull_request.head.sha": "0123456789abcdef"}
+        outputs = {}
+        for step in yaml.safe_load((ROOT / "block-merge/action.yml").read_text())["runs"]["steps"]:
+            if "if" in step:
+                self.assertEqual(step["if"], "steps.lane.outputs.skip != 'true'")
+                if outputs.get("skip") == "true":
+                    continue
+            context = {**values, **{f"steps.lane.outputs.{key}": value for key, value in outputs.items()}}
+            env = {key: re.sub(r"\$\{\{ (.*?) \}\}", lambda match: context.get(match.group(1), ""), value)
+                   for key, value in step["env"].items()}
+            target = self.folder / "output"
+            target.write_text("")
+            done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+                                  env={**CLEAN, "JUDGED": "", **env, "FAKE": str(fake), "GITHUB_OUTPUT": str(target),
+                                       "PATH": f"{fake}:{CLEAN['PATH']}"}, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            outputs.update(line.split("=", 1) for line in target.read_text().splitlines())
+        return (fake / "calls").read_text(), (fake / "comment").read_text()
+
+    def test_a_stray_pull_request_is_moved_to_develop(self):
+        repo = self.repository()
+        repo.branch("feat/x", "main")
+        # The report the check really writes, not one made for this test.
+        calls, comment = self.run_action(self.lanes(repo, "feat/x", "main").report)
+        self.assertIn("-X PATCH -f base=develop", calls)
+        self.assertIn("Moved from `main` to `develop`", comment)
+        self.assertIn("gh pr ready --undo 7 -R owner/name && gh pr ready 7 -R owner/name", comment)
+
+    def test_a_refusal_of_github_is_not_told_as_a_move(self):
+        _, comment = self.run_action(lanes.MOVE_MARKER + "\nx", refuse=True)
+        self.assertNotIn("Moved from", comment)
+
+    def test_a_base_somebody_changed_since_is_kept(self):
+        calls, _ = self.run_action(lanes.MOVE_MARKER + "\nx", current="release")
+        self.assertNotIn("PATCH", calls)
+
+    def test_every_other_red_is_handled_as_before(self):
+        for report in ("## post-commit\nx", "", "## post-commit\n" + lanes.MOVE_MARKER):
+            calls, comment = self.run_action(report)
+            self.assertNotIn("PATCH", calls)
+            self.assertNotIn("Moved from", comment)
+            self.assertIn("pr ready --undo 7", calls)
+            self.assertTrue(comment.startswith("<!-- post-commit-verdict -->\n\n> The `post-commit` ruleset requires"))
+
+    def test_a_promotion_is_left_alone(self):
+        calls, _ = self.run_action("## post-commit\nx", head="promote/0123456789ab")
+        self.assertEqual(calls, "")
+        # A branch that only looks like one is not.
+        self.assertIn("pr ready --undo", self.run_action("## post-commit\nx", head="promote/other")[0])
+
+
+class CodeRabbitTests(unittest.TestCase):
+    def test_the_setting_of_a_version_2_repository_renders_for_every_owner(self):
+        local = re.search(r"\*\*CodeRabbit\.\*\*.*?```yaml\n(.*?)```", README, re.S).group(1)
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml") as handle:
+            handle.write(local)
+            handle.flush()
+            for owner in ("kodflow", "kitsunium", "supervizio"):
+                done = subprocess.run([sys.executable, str(ROOT / "scripts/coderabbit.py"), "render", "--root",
+                                       str(ROOT / "stub/coderabbit"), "--owner", owner, "--local", handle.name],
+                                      capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                review = yaml.safe_load(done.stdout)["reviews"]["auto_review"]
+                self.assertIs(review["enabled"], True)
+                self.assertEqual(review["base_branches"], ["^develop$"])
+                self.assertIn("kodflow-ci[bot]", review["ignore_usernames"])
+
+
+if __name__ == "__main__":
+    unittest.main()

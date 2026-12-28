@@ -1196,6 +1196,8 @@ mgok "block-merge still runs on pull_request only" $?
 n="$(grep 'github\.event\.pull_request' "$ROOT/action.yml" \
       | grep -vF -e 'PR_BASE: ${{ github.event.pull_request.base.sha }}' \
                  -e 'PR_HEAD: ${{ github.event.pull_request.head.sha }}' \
+                 -e 'LANES_DRAFT: ${{ github.event.pull_request.draft }}' \
+                 -e 'LANES_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}' \
                  -e "\${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}" \
       | wc -l | tr -d ' ')"
 mgok "action.yml reads the pull request only where it is guarded or harmless" $(( n == 0 ? 0 : 1 ))
@@ -1785,6 +1787,37 @@ fx="$(efx kodmain/shaker-api private "$STUB")"; EOUT="$(erun "$fx" --apply kodma
 fx="$(crfx kodflow/fresh)"; EOUT="$(erun "$fx" --report "$fx/report.md" kodflow/fresh)"
 grep -q '^### .coderabbit.yaml$' "$fx/report.md" && grep -qF '| kodflow/fresh | create:would-sync(.coderabbit.yaml) |' "$fx/report.md"
 eok "the report carries a .coderabbit.yaml table" $?
+
+# A repository whose develop holds a version 2 policy: every sync is compared
+# with develop and goes there. The trunk only takes promotions.
+echo "== enforce: syncs of a repository on a version 2 policy =="
+V2='{"version": 2}'
+v2fx() {   # v2fx <owner/repo> <stub on develop|->: enrolled, its trunk still on the older stub
+    local d; d="$(efx "$1" private "$OLDSTUB")"; mkdir -p "$d/$1/develop"
+    printf '%s' "$V2" > "$d/$1/develop/policy.json"; printf '%s' "$V2" > "$d/$1/policy.json"
+    [ "$2" = - ] || cp "$2" "$d/$1/develop/workflow.yml"
+    printf '%s' "$d"
+}
+S=someone-else/some-repo
+fx="$(v2fx $S "$OLDSTUB")"; EOUT="$(erun "$fx" --apply $S)"
+grep -q 'stub=sync-created ' <<< "$EOUT" && grep -q "^pr create --repo $S --base develop " "$fx/calls.log"; eok "version 2, stub behind on develop: the sync is opened on develop" $?
+grep -qx "api repos/$S/git/ref/heads/develop --jq .object.sha" "$fx/calls.log"; eok "...from a branch cut from develop" $?
+! grep -q -- '--base main' "$fx/calls.log"; eok "...and nothing on the trunk" $?
+fx="$(v2fx $S "$STUB")"; EOUT="$(erun "$fx" --apply $S)"
+grep -q 'stub=present ' <<< "$EOUT" && ! grep -qE '^pr create|-X PUT.*contents' "$fx/calls.log"; eok "version 2, current on develop, behind on the trunk: a promotion brings it, no sync" $?
+fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$OLDSTUB" "$fx/$S/branch.yml"; EOUT="$(erun "$fx" --apply $S)"
+grep -qx develop "$fx/$S/pr_base"; eok "version 2, a sync left open on the trunk: moved to develop" $?
+grep '^pr ready' "$fx/calls.log" | cmp -s - <(printf 'pr ready %s --undo\npr ready %s\n' "$OPEN" "$OPEN"); eok "...and marked ready again, which starts its checks" $?
+printf 'develop' > "$fx/$S/pr_base"; cp "$STUB" "$fx/$S/branch.yml"; : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"
+! grep -qE '^pr ready|-X PATCH' "$fx/calls.log"; eok "...once it is there and current: left as it is" $?
+fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; EOUT="$(erun "$fx" $S)"
+! grep -qE '^pr ready|-X ' "$fx/calls.log"; eok "...and a dry-run touches nothing" $?
+fx="$(v2fx kodflow/fresh "$STUB")"; EOUT="$(erun "$fx" --apply kodflow/fresh)"
+grep -q '^pr create --repo kodflow/fresh --base develop --head chore/coderabbit' "$fx/calls.log"; eok "version 2: the CodeRabbit sync goes to develop too" $?
+fx="$(efx $S private "$OLDSTUB")"; mkdir "$fx/$S/develop"; printf '{"version": 1}' > "$fx/$S/develop/policy.json"; EOUT="$(erun "$fx" --apply $S)"
+grep -q "^pr create --repo $S --base main " "$fx/calls.log"; eok "version 1 on develop: the sync goes to the default branch, as before" $?
+fx="$(efx $S private "$OLDSTUB")"; mkdir "$fx/$S/develop"; : > "$fx/$S/develop/policy_fails"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
+[ "$rc" -eq 1 ] && grep -q 'flow policy unreadable' <<< "$EOUT" && ! grep -qE '^pr create|-X ' "$fx/calls.log"; eok "develop's policy unreadable: an error, and no sync sent to the trunk" $?
 
 echo "== block-merge pin =="
 # The gate at @main, the token-bearing action at a full SHA — and the script
