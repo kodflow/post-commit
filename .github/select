@@ -1,0 +1,7 @@
+# Which jobs of quick.yml a change reaches (select/README.md). A path named
+# nowhere here runs everything, .github/ included.
+#
+# static always runs. It also claims the documents no test reads: flow/README.md
+# is not one of them, test_lanes.py runs its examples.
+static  *  /README.md  /select/README.md  /coderabbit/README.md
+test    /action.yml  /block-merge/**  /flow/**  /scripts/**  /stub/**  /tests/**  /select/*.sh  /select/action.yml  /coderabbit/*.yaml  /coderabbit/baseline/**

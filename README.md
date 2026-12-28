@@ -764,7 +764,10 @@ tests/promote_test.sh         promote.sh against a fake gh, run by tests/run.sh
 tests/coderabbit_test.py      coderabbit.py: YAML, merge, schema (+ jsonschema oracle), migration
 tests/coderabbit_org_test.py  coderabbit/ against the schema, coderabbit_metrics.py parsers and output
 tests/fixtures/coderabbit/    real hand-written files of public repositories, and a ktn-linter excerpt
-.github/workflows/ci.yml      shellcheck + tests + YAML + dogfood (uses: ./)
+.github/workflows/quick.yml   pull requests to develop; .github/select says when the suites are due
+.github/workflows/ci.yml      promotions: everything
+.github/workflows/checks.yml  what both run: shellcheck + YAML + pin, and the suites
+.github/workflows/post-commit.yml  the check on this repository, with its own action (uses: ./)
 .github/workflows/enforce.yml fleet enforcement from GitHub (kodflow-ci app tokens)
 .github/workflows/promote.yml the promotion scripts/promote.sh starts
 ```
