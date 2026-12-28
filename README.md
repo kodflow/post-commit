@@ -723,6 +723,7 @@ reviewed change in the consumer, like the `block-merge` pin.
 ```
 action.yml                    the action (composite): checkout → resolve → gate
 block-merge/action.yml        the stub's block-merge job: verdict comment + draft (pinned by SHA)
+select/                       which jobs a pull request reaches (select/README.md)
 scripts/bump-block-merge.sh   move that pin in the stub
 scripts/post-commit.sh        the gate
 scripts/patterns.txt          default forbidden patterns (attribution-shaped)
@@ -743,6 +744,7 @@ stub/runner-template-pr-body.md  the PR body of their sync
 stub/coderabbit/              the central CodeRabbit part, per-owner overlays, defaults, pinned schema
 coderabbit/                   the Organization Settings (pasted by hand), their baseline, the runbook
 tests/run.sh                  behaviour tests against real throwaway repos
+tests/select_test.sh          the shared selector, run by tests/run.sh
 tests/coderabbit_test.py      coderabbit.py: YAML, merge, schema (+ jsonschema oracle), migration
 tests/coderabbit_org_test.py  coderabbit/ against the schema, coderabbit_metrics.py parsers and output
 tests/fixtures/coderabbit/    real hand-written files of public repositories, and a ktn-linter excerpt

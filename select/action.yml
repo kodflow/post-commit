@@ -1,0 +1,38 @@
+# kodflow/post-commit/select — which jobs a pull request reaches, from a table
+# the calling repository keeps. A composite action, so that it runs on the
+# caller's own runner whoever owns it. See README.md beside this file.
+name: post-commit select
+description: >-
+  List the jobs a pull request reaches, from a table of path patterns. Every
+  job is due in doubt. Needs git, bash and a checkout with fetch-depth 0.
+
+inputs:
+  table:
+    description: >-
+      Path, from the repository root, of the table: one `<job> <pattern>…` per
+      line.
+    required: true
+  base:
+    description: The commit the changes are compared with.
+    default: ${{ github.event.pull_request.base.sha }}
+
+outputs:
+  jobs:
+    description: JSON array of the job names due.
+    value: ${{ steps.select.outputs.jobs }}
+  all:
+    description: '"true" when every job is due because the selection is in doubt.'
+    value: ${{ steps.select.outputs.all }}
+  reason:
+    description: One line saying how the answer was reached.
+    value: ${{ steps.select.outputs.reason }}
+
+runs:
+  using: composite
+  steps:
+    - id: select
+      shell: bash
+      env:
+        SELECT_TABLE: ${{ inputs.table }}
+        SELECT_BASE: ${{ inputs.base }}
+      run: bash "$GITHUB_ACTION_PATH/select.sh"
