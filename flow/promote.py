@@ -27,7 +27,7 @@ from urllib.parse import quote
 
 from flow_api import APIError, GitHub, repository_name
 from flow_policy import POLICY_PATH, PROMOTION_PREFIX, policy_version
-from promotion import (BOT_LOGIN, GATE_JOB, MERGED, RED, RED_CONCLUSIONS, REFUSED, WAITING, Decision, Finding,
+from promotion import (BOT_LOGIN, GATE_JOB, MERGED, READY, RED, RED_CONCLUSIONS, REFUSED, WAITING, Decision, Finding,
                        Facts, branch_name, changed_ci_files, judge, merged_elsewhere, policy_for, post_status, read_file,
                        settle)
 
@@ -507,9 +507,10 @@ class Promoter:
         number = pr["number"]
         if number not in self.placed:
             parent = self.retry("read the merge commit", lambda: merged_elsewhere(self.api, self.repo, pr))
+            # Said again when it went well: a lost answer had left it pending.
+            decision = Decision(RED, (Finding(RED, "trunk-moved-during-the-merge"),)) if parent else Decision(READY)
+            self.retry("post the status", lambda: post_status(self.api, Facts(self.repo, self.trunk, pr), decision))
             if parent:
-                decision = Decision(RED, (Finding(RED, "trunk-moved-during-the-merge"),))
-                self.retry("post the red", lambda: post_status(self.api, Facts(self.repo, self.trunk, pr), decision))
                 self.comment(number, "<!-- promote:trunk-moved -->",
                              f"{self.author(pr)} this promotion is **red**: it was tested on {pr['base']['sha']}, but "
                              f"`{self.trunk}` had moved to {parent} when it was merged. Nobody tested the two together. "

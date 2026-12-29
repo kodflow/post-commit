@@ -47,7 +47,7 @@ class FakeGitHub:
         self.commits, self.refs, self.files = {}, {}, {}
         self.pulls, self.runs, self.jobs = {}, [], {}
         self.comments, self.statuses, self.on_sleep = {}, {}, []
-        self.policy = policy_v2()
+        self.locked, self.policy = True, policy_v2()
         base = self.commit("m0", policy=self.policy)
         self.refs = {"main": base, "develop": base}
         self.feature(1)
@@ -148,12 +148,16 @@ class FakeGitHub:
                 (r"GET git/ref/heads/(.+)", self.ref),
                 (r"POST git/refs", lambda: self.create_ref(payload)),
                 (r"DELETE git/refs/heads/(.+)", self.delete_ref),
+                (r"GET rules/branches/main", self.rules),
+                (r"POST git/commits", lambda: {"sha": self.commit(payload["message"], *payload["parents"],
+                                                                  policy=self.commits[payload["parents"][1]]["policy"])}),
+                (r"PATCH git/refs/heads/main", lambda: self.move_trunk(payload)),
                 (r"GET compare/(\w+)\.\.\.(\w+)", self.compare),
                 (r"GET contents/(.+)", lambda name: self.content(name, query["ref"], endpoint)),
                 (r"GET commits", lambda: self.history(query)),
                 (r"GET commits/(\w+)/pulls", self.pulls_of),
                 (r"GET git/commits/(\w+)", lambda commit: {
-                    "parents": [{"sha": item} for item in self.commits[commit]["parents"]]}),
+                    "parents": [{"sha": item} for item in self.commits[commit]["parents"]], "tree": {"sha": "tree"}}),
                 (r"GET commits/(\w+)/statuses", lambda commit: self.statuses.get(commit, [])),
                 (r"POST statuses/(\w+)", lambda commit: self.post_status(commit, payload)),
                 (r"GET pulls", lambda: self.list_pulls(query)),
@@ -184,7 +188,7 @@ class FakeGitHub:
         if name not in self.refs:
             raise APIError("branch", 404)
         value = self.refs[name]
-        return {"commit": {"sha": value, "commit": {"committer": {"date": stamp(self.commits[value]["date"])}}}}
+        return {"commit": {"sha": value, "parents": [{"sha": item} for item in self.commits[value]["parents"]], "commit": {"committer": {"date": stamp(self.commits[value]["date"])}}}}
 
     def ref(self, name):
         if name not in self.refs:
@@ -244,6 +248,22 @@ class FakeGitHub:
     def change(self, number, payload):
         self.pulls[number].update(payload, updated_at=stamp(self.now))
         return self.pulls[number]
+
+    def rules(self):
+        if not self.locked:
+            raise APIError("rules", 403, message="Upgrade to GitHub Pro or make this repository public")
+        return []
+
+    def move_trunk(self, payload):
+        assert payload["force"] is False
+        if self.refs["main"] not in self.reachable(payload["sha"]):
+            raise APIError("ref", 422, message="Update is not a fast forward")
+        self.refs["main"] = payload["sha"]
+        # GitHub finds out by itself, a moment later.
+        self.on_sleep.insert(0, lambda: [pr.update(
+            state="closed", merged=True, merged_at=stamp(self.now), updated_at=stamp(self.now),
+            merge_commit_sha=payload["sha"]) for pr in self.pulls.values() if pr["head"]["sha"] == self.commits[
+                payload["sha"]]["parents"][1] and pr["base"]["ref"] == "main"])
 
     def merge(self, number, payload):
         pr = self.pulls[number]
@@ -599,6 +619,27 @@ class FollowTests(PromoteCase):
         self.assertEqual([call for call in self.api.calls if call[0] != "GET"], [])
 
 
+    def test_a_merge_whose_answer_was_lost_ends_with_a_green_status(self):
+        number = self.api.promotion()
+        self.api.prove()
+        self.api.failures = [(r"PUT .*/merge", APIError("merge", 502), True)]
+        self.assertEqual(self.follow(number), 0)
+        states = [item["state"] for item in self.api.statuses[self.api.pulls[number]["head"]["sha"]]]
+        self.assertEqual(states, ["success", "pending", "success"])
+
+    def test_without_rules_the_trunk_is_moved_and_the_promotion_followed(self):
+        self.api.locked = False
+        number = self.api.promotion()
+        pr = self.api.pulls[number]
+        pr["merge_commit_sha"] = self.api.commit("trial", pr["base"]["sha"], pr["head"]["sha"])
+        self.api.prove()
+        self.assertEqual(self.follow(number), 0)
+        self.assertEqual(self.api.writes("PUT .*"), [])
+        self.assertEqual(self.api.refs["main"], pr["merge_commit_sha"])
+        self.assertEqual(self.api.commits[self.api.refs["main"]]["parents"], [pr["base"]["sha"], pr["head"]["sha"]])
+        self.assertEqual([item["state"] for item in self.api.statuses[pr["head"]["sha"]]], ["success"])
+        self.assertNotIn(pr["head"]["ref"], self.api.refs)
+
     def test_a_trunk_that_moves_during_the_merge_is_said_red(self):
         number = self.api.promotion()
         self.api.prove()
@@ -671,7 +712,7 @@ class PublicationTests(PromoteCase):
         self.api.calls.clear()
         self.order()
         self.assertEqual(len(self.api.said(number)), 1)
-        endpoints = [endpoint for method, endpoint, _ in self.api.calls if method == "POST"]
+        endpoints = [endpoint for method, endpoint, _ in self.api.calls if method == "POST" and "/statuses/" not in endpoint]
         self.assertEqual(endpoints[0], f"repos/a/b/issues/{number}/comments")
         self.assertIn("repos/a/b/pulls", endpoints)
         self.order()

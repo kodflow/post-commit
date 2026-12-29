@@ -79,10 +79,13 @@ the gate on those files, and `changed_ci_files` lists them.
 once the run is over. In a red run, a skipped or missing summary counts as red.
 
 **A trunk that moves during the merge.** With the rules on, the App alone updates
-the trunk. Where GitHub refuses rules, anybody may push to it between the last
-look and the merge, and GitHub offers no lock. The merge commit is therefore read
-afterwards: when its first parent is not the trunk that was tested, the promotion
-is said red on its pull request, although it is merged.
+the trunk. Where GitHub refuses rules, anybody may push to it, and GitHub's merge
+does not take the base it expects. There the App writes the merge commit itself,
+with the tree of the trial merge that the CI tested, and moves the trunk to it
+without force: GitHub refuses when the trunk has moved, and shows the pull request
+as merged otherwise. In both cases the merge commit is read afterwards: when its
+first parent is not the trunk that was tested, for example because somebody had
+suspended the rules, the promotion is said red on its pull request.
 
 **Renaming a promotion check** takes two promotions, since the trunk still asks
 for the old name: first the workflow reports both names and the policy asks for

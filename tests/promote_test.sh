@@ -13,7 +13,7 @@ case "$*" in
     *"/dispatches "*) [ -s "$D/run" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }; jq -r "$jq" "$D/run" ;;
     *"/jobs "*) n=$(($(cat "$D/look" 2>/dev/null || echo 0) + 1)); echo "$n" > "$D/look"
         [ -s "$D/job.$n" ] || exit 1; jq -r "$jq" "$D/job.$n" ;;
-    *"/pulls?"*) jq -r "$jq" "$D/pulls" ;;
+    *"/pulls?"*) [ -s "$D/pulls" ] || { echo "gh: Bad gateway (HTTP 502)" >&2; exit 1; }; jq -r "$jq" "$D/pulls" ;;
     *) echo "unmocked: $*" >&2; exit 97 ;;
 esac
 GH
@@ -39,6 +39,8 @@ grep -qF -- '-f ref=main -f inputs[target]=a/b' "$D/calls"; RC=$?; is "...starte
 fresh; job 1 in_progress null in_progress; run a/b --ref fix/promote
 is "nothing open any more" 0 "already merged or closed"
 grep -qF -- '-f ref=fix/promote ' "$D/calls"; RC=$?; is "--ref starts a repair branch" 0 ""
+fresh; : > "$D/pulls"; job 1 in_progress null in_progress; run a/b
+is "a failed lookup is not a closed promotion" 1 "its pull request could not be read"
 fresh; job 1 completed '"failure"' skipped; run a/b; is "a refused command is an error" 1 "the run ended with failure"
 fresh; job 1 completed '"cancelled"' completed; run a/b; is "a cancelled run too" 1 "cancelled"
 fresh; : > "$D/run"; run a/b; is "a workflow that cannot start" 1 "HTTP 404"
