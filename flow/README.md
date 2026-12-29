@@ -295,11 +295,11 @@ jobs:
         run: jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS"
 ```
 
-The check works out the condition of the first job: any writing is accepted as
-long as the step fails for every pull request but a promotion, uses only the
-fields of the event and of `github` it knows, and its `run` is `echo` lines then
-`exit 1`.
-That step is the first of its job. Summaries apart, a job may use `always()` only if it needs the
+The check accepts the condition of the first job as written above, with or without
+its `event_name` part, whatever the spaces and with or without `${{ }}`: nothing
+else. Its `run` is `echo` lines, each of one quoted text without `$`, then
+`exit 1`. That step is the first of its job, whose own `if` is absent or
+`always()`. Summaries apart, another job may use `always()` only if it needs the
 first one and its condition adds `&& needs.<first job>.result == 'success'`.
 
 **CodeRabbit.** It reviews the pull requests to `develop`, and by default reads
