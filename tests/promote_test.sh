@@ -41,7 +41,7 @@ grep -qF -- '-f ref=main -f inputs[target]=a/b' "$D/calls"; RC=$?; is "...starte
 echo 1 > "$D/look"; cp "$D/job.4" "$D/job.2"; { echo '[{"number":200,"user":{"login":"someone"},"head":{"ref":"x"}}]'; cat "$D/pulls"
   echo '[{"number":3,"html_url":"https://x/3","user":{"login":"kodflow-ci[bot]"},"head":{"ref":"promote/old"}}]'; } > "$D/pages"; mv "$D/pages" "$D/pulls"
 run a/b; is "...on whatever page it is, the latest first" 0 "pull request: https://x/9"
-[ "$(wc -l <<< "$OUT")" -eq 2 ]; RC=$?; is "...and only that one" 0 ""
+RC="$(grep -cF https://x/ <<< "$OUT")"; is "...and only that one" 1 ""
 fresh; job 1 in_progress null in_progress; run a/b --ref fix/promote
 is "nothing open any more" 0 "already merged or closed"
 grep -qF -- '-f ref=fix/promote ' "$D/calls"; RC=$?; is "--ref starts a repair branch" 0 ""
