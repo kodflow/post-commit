@@ -122,6 +122,9 @@ class PublicLogTests(unittest.TestCase):
         log = PublicLog("command")
         log.see("o/a", {"visibility": "public"})
         self.assertEqual(log.named, {"o/a"})
+        # Made private while the run goes on.
+        log.see("o/a", {"visibility": "private"})
+        self.assertEqual(log.named, set())
 
 
 if __name__ == "__main__":

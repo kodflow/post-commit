@@ -277,7 +277,12 @@ class PromoteCase(unittest.TestCase):
             assert apply
             self.installed.append((policy, saved_on, sorted(api.pulls)))
             return {"blockers": self.blockers}
-        patcher = patch.dict("sys.modules", rules=types.SimpleNamespace(install=install))
+        def reconcile(api, repo, trunk, *, apply=False):
+            assert apply
+            self.kept.append((trunk, [number for number, pr in api.pulls.items() if pr["state"] == "open"]))
+            return {"blockers": self.blockers}
+        self.kept = []
+        patcher = patch.dict("sys.modules", rules=types.SimpleNamespace(install=install, reconcile=reconcile))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -416,6 +421,18 @@ class OrderTests(PromoteCase):
     def test_a_branch_on_another_commit_stops_the_command(self):
         self.api.refs[branch_name(self.api.refs["develop"])] = self.api.refs["main"]
         self.refuses("exists on another commit")
+
+
+    def test_the_rules_of_the_trunk_are_put_back_before_anything_is_closed(self):
+        # The former promotion may have changed the policy they come from.
+        red = self.api.promotion()
+        self.api.prove(**{"ci-main": "failure"})
+        self.order()
+        self.assertEqual((self.kept, self.installed), ([("main", [red])], []))
+
+    def test_rules_that_would_refuse_it_stop_the_command(self):
+        self.blockers = ["ruleset main (main: check required: old)"]
+        self.refuses("the branch rules would refuse this promotion")
 
 
 class EnrolmentTests(PromoteCase):
@@ -660,6 +677,49 @@ class PublicationTests(PromoteCase):
         self.order()
         self.assertEqual(len(self.api.said(number)), 1)
 
+    def test_the_same_command_again_follows_what_is_being_published(self):
+        number = self.merged()
+        run = self.publish(status="in_progress")
+        self.assertEqual(self.order(), number)
+        self.api.on_sleep = [lambda: run.update(status="completed", conclusion="failure", updated_at=stamp(self.api.now))]
+        self.assertEqual(self.follow(number), 1)
+        self.assertIn("release", self.api.said(number)[0])
+        with self.assertRaisesRegex(Stop, "nothing to promote"):
+            self.order()
+
+    def test_a_command_that_stops_first_ends_the_reports_that_are_due(self):
+        number = self.merged()
+        run = self.publish(status="in_progress")
+        self.api.feature(9, quick=(("ci-develop", "failure"),))
+        self.api.on_sleep = [lambda: None, lambda: run.update(
+            status="completed", conclusion="failure", updated_at=stamp(self.api.now))]
+        with self.assertRaisesRegex(Stop, "no green ci-develop"):
+            self.order()
+        self.assertIn("release", self.api.said(number)[0])
+        # It does not wait for ever.
+        run.update(status="in_progress")
+        started = self.api.now
+        with self.assertRaises(Stop):
+            self.order()
+        self.assertEqual(self.api.now - started, timedelta(minutes=50))
+
+    def test_a_red_promotion_ends_the_run_once_the_former_one_is_reported(self):
+        former = self.merged()
+        run = self.publish(status="in_progress")
+        self.api.feature(9)
+        number = self.api.promotion()
+        self.api.prove(number, **{"ci-main": "failure"})
+        self.api.on_sleep = [lambda: None, lambda: run.update(
+            status="completed", conclusion="failure", updated_at=stamp(self.api.now))]
+        self.assertEqual(self.follow(number), 1)
+        self.assertEqual((len(self.api.said(former)), len(self.api.said(number))), (1, 1))
+        # Out of time, the run that takes over keeps the red.
+        run.update(status="in_progress")
+        self.assertIsNone(self.follow(number))
+        run.update(status="completed", conclusion="success")
+        self.assertEqual(self.follow(number), 1)
+        self.assertEqual(len(self.api.said(number)), 1)
+
     def test_a_third_command_still_reports_the_first_promotion(self):
         first = self.merged()
         run = self.publish(status="in_progress")
@@ -747,7 +807,8 @@ class CommandTests(unittest.TestCase):
             return main(arguments), file.read(), text.getvalue()
 
     def test_order_gives_the_number(self):
-        self.assertEqual(self.run_main(FakeGitHub(), "order", "a/b", "owner", "owner")[:2], (0, "number=3\n"))
+        with patch.object(promote, "install_rules"):
+            self.assertEqual(self.run_main(FakeGitHub(), "order", "a/b", "owner", "owner")[:2], (0, "number=3\n"))
 
     def test_the_restart_is_asked_only_when_the_time_is_up(self):
         for result, expected in ((None, (0, "restart=true\n")), (0, (0, "")), (1, (1, ""))):

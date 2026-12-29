@@ -44,7 +44,7 @@ while [ "$look" -lt "$LOOKS" ]; do
             echo "pull request: ${pr:-already merged or closed}"
             exit 0 ;;
         "completed "*)
-            echo "the run ended without a merge: $(set -- $state; echo "$2"). Its log or the pull request says why." >&2
+            echo "the run ended with $(set -- $state; echo "$2"). Its log or the pull request says why, and whether it was merged." >&2
             exit 1 ;;
     esac
     sleep "$EVERY"
