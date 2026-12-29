@@ -217,11 +217,16 @@ being enrolled. Everywhere else the check says nothing.
 | `timeout` | A job of `quick` without `timeout-minutes`, or above 30 | Shorten it, move it to `full`, or an exception |
 | `continue-on-error` | A job or a step of `quick`, `full` or a workflow of this repository they call, with any value but `false` | Remove it, or an exception on the job of `quick` or `full` |
 | `full-guard` | `full` has no first job that fails for anything but a promotion, or a job that does not need it, directly or not | Copy the one below |
-| `workflow` | `quick` or `full` does not exist, or a workflow cannot be read | |
+| `pinned` | A `uses` of a workflow or of an `action.yml` / `action.yaml` under `.github` that is neither `./…`, `owner/repo[/path]@<40 hex>` nor `docker://image@sha256:<64 hex>` | Pin it, the version in a comment. No exception |
+| `workflow` | `quick` or `full` does not exist, or a workflow or an action file cannot be read | |
 
 The workflows and the policy are judged as a merge would leave them, so a branch
 cut before the last change of `develop` is not blamed for it. `new-commit` does
 not apply without a `quick`: there is no run to start again.
+
+**Pinned actions.** `pinned` has no exception in the policy. One use is let
+through, written in the code: `kodflow/post-commit@main`, in
+`.github/workflows/post-commit.yml` alone.
 
 **Called workflows.** A job that calls a workflow cannot carry
 `timeout-minutes`. When it calls one of this repository (`./.github/workflows/…`),
@@ -270,7 +275,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: make test
   ci-develop:
     if: always()
@@ -321,7 +326,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - run: make test-all
   ci-main:
     if: always()

@@ -81,7 +81,7 @@ runs:
     # head, not GitHub's synthetic merge commit, so `base..head` is exactly
     # the PR's own commits.
     - name: Checkout caller (full history)
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       with:
         fetch-depth: 0
         # Tags are not optional here: the push and manual paths scan every
