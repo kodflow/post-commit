@@ -58,10 +58,12 @@ runs:
         BASE: ${{ github.base_ref }}
         HEAD: ${{ github.head_ref }}
         HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        AUTHOR: ${{ github.event.pull_request.user.login }}
         JUDGED: ${{ github.event.pull_request.head.sha }}
       run: |
-        # A fork may give its branch the same name: that is no promotion.
-        if [ "$HEAD_REPO" = "$REPO" ] && [ "$HEAD" = "promote/${JUDGED:0:12}" ]; then
+        # Anybody may give a branch that name, in a fork or here: only the App
+        # opens a promotion.
+        if [ "$AUTHOR" = 'kodflow-ci[bot]' ] && [ "$HEAD_REPO" = "$REPO" ] && [ "$HEAD" = "promote/${JUDGED:0:12}" ]; then
             echo "::notice::$HEAD is a promotion: left as it is."
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
