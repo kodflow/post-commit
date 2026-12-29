@@ -73,7 +73,7 @@ the gate on those files, and `changed_ci_files` lists them.
 | `waiting` | A run is absent or going on, or GitHub has not computed the merge | pending |
 | `red` | A job failed, timed out or was cancelled: "re-run failed jobs" may clear it | failure |
 | `refused` | No new run clears it: a skipped, neutral, missing or duplicated check, a moved trunk, a conflict, an invalid policy, a merge GitHub refuses. It takes another promotion | failure |
-| `merged` | Done | success; failure when somebody else than the App merged it, or when the trunk had moved |
+| `merged` | Done | success; failure when somebody else than the App merged it |
 
 `refused` wins over `waiting`, which wins over `red`: failed jobs run again only
 once the run is over. In a red run, a skipped or missing summary counts as red.
@@ -82,11 +82,9 @@ once the run is over. In a red run, a skipped or missing summary counts as red.
 the trunk. Where GitHub refuses rules, anybody may push to it, and GitHub's merge
 does not take the base it expects. There the App writes the merge commit itself,
 with the tree of the trial merge that the CI tested, and moves the trunk to it
-without force: GitHub refuses when the trunk has moved, and shows the pull request
-as merged otherwise. In both cases the merge commit is read afterwards: when its
-first parent is not the trunk that was tested, for example because somebody had
-suspended the rules, the promotion is said red on its pull request. So is one that
-a person merged: the App merges what is proved, and only that.
+naming the commit it expects there: GitHub refuses when the trunk has moved, and
+shows the pull request as merged otherwise. A promotion that a person merged is said red on its pull
+request: the App merges what is proved, and only that.
 
 **Renaming a promotion check** takes two promotions, since the trunk still asks
 for the old name: first the workflow reports both names and the policy asks for
@@ -105,8 +103,9 @@ never on its organization:
 | `promotion-writer` | the trunk | Updates by the App alone, through a pull request |
 
 Neither branch asks for an approval, resolved conversations or an up-to-date
-branch. `install` also cuts `develop` from the trunk when it is missing and
-allows merge commits.
+branch. `install` also allows merge commits, and first of all cuts `develop` from
+the trunk when it is missing. When GitHub refuses that branch nothing is changed
+and the state is `blocked`: an administrator creates it, then runs it again.
 
 It replaces what would hold a promotion back: another required check, squash
 only, required conversations or approvals, an up-to-date branch, signed commits,
@@ -120,7 +119,8 @@ The former rules are saved first, as JSON in a comment on the enrolment pull
 request. That copy is never replaced; a former rule that appears later is saved
 in a comment of its own before it goes. A copy counts when the App or an
 administrator wrote it and it reads back whole. Without a pull request to save
-them on, nothing is lifted and the state is `blocked`. The version 1 rulesets
+them on, nothing former is changed, the merge setting included, and the state is
+`blocked`. The version 1 rulesets
 (`flow-develop`, `flow-main`, `flow-writer`) are former rules like the others. The
 three names above belong to this program: a difference in one of them is a drift,
 which the daily run repairs without a copy.
@@ -394,7 +394,8 @@ quick lane never ran, and lists the pull requests since the last promotion.
 A publication that ends red gets one too: the push of the merge, and the
 workflows that start within two minutes of the end of one of its runs
 (`workflow_run`). A run that waits for an approval is not waited for. A deployment
-that the push of a later promotion cancelled is said red too. The logs are public:
+that the push of a later promotion cancelled is said red too, and two promotions
+merged within two minutes may each report a release of the other. The logs are public:
 for a private target they hold its name and the outcome only.
 
 **After a red.** If a machine failed, "Re-run failed jobs" on the pull request,

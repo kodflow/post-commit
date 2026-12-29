@@ -31,8 +31,7 @@ from urllib.parse import quote
 from flow_api import APIError, GitHub, repository_name
 from flow_policy import POLICY_PATH, PROMOTION_PREFIX, policy_version
 from promotion import (BOT_LOGIN, GATE_JOB, MERGED, READY, RED, RED_CONCLUSIONS, REFUSED, WAITING, Decision, Finding,
-                       Facts, branch_name, changed_ci_files, judge, merged_elsewhere, policy_for, post_status, read_file,
-                       settle)
+                       Facts, branch_name, changed_ci_files, judge, policy_for, post_status, read_file, settle)
 
 LOOK_EVERY = 60             # seconds between two looks
 FOLLOW_FOR = 50 * 60        # the App's token lasts one hour
@@ -102,7 +101,7 @@ def install_rules(api, repo, trunk, policy=None, saved_on=None):
               else reconcile(api, repo, trunk, apply=True))
     # A full run would end on a merge GitHub refuses.
     if report.get("blockers"):
-        raise ValueError("a person must first lift " + "; ".join(report["blockers"]))
+        raise ValueError("a person must first settle " + "; ".join(report["blockers"]))
 
 
 def bullets(items):
@@ -217,13 +216,14 @@ class Promoter:
             page += 1
 
     def push_runs(self, pr):
-        """The last run of each workflow that the push of a merged promotion
-        started on the trunk: a deployment may cancel its own former run.
+        """The runs that the push of a merged promotion started on the trunk,
+        without those a later run of the same workflow cancelled.
 
         A release or a deployment is often chained to them (workflow_run). Such
         a run does not say what started it, and its commit is the tip of the
         trunk when it starts, which a later promotion may have moved: it counts
-        when it starts right after one ends, whatever its commit.
+        when it starts right after one ends, whatever its commit. Two promotions
+        merged within CHAINED_WITHIN may each count a release of the other.
         """
         endpoint = f"repos/{self.repo}/actions/runs"
         kept = [run for run in self.api.pages(endpoint, "workflow_runs", {
@@ -236,7 +236,8 @@ class Promoter:
                    and timedelta(0) <= when(run["created_at"]) - when(parent["updated_at"]) <= CHAINED_WITHIN
                    for parent in kept):
                 kept.append(run)
-        return list({run["path"]: run for run in sorted(kept, key=lambda run: run["id"])}.values())
+        last = {run["path"]: run["id"] for run in sorted(kept, key=lambda run: run["id"])}
+        return [run for run in kept if run["conclusion"] != "cancelled" or run["id"] == last[run["path"]]]
 
     # --- a person's command ---
 
@@ -382,7 +383,7 @@ class Promoter:
                 "title": f"chore(flow): promote develop to {self.trunk} ({commit[:12]})",
                 "head": branch, "base": self.trunk, "body": body})["number"]
 
-        self.retry("create the branch of the promotion", create_branch)
+        self.retry("create the branch of the promotion, which a branch rule may refuse", create_branch)
         number = self.retry("open the promotion", create_pull_request)
         self.say("promotion opened", f"#{number}")
         return number
@@ -442,7 +443,7 @@ class Promoter:
             previous = self.due(previous)
             if merged is None and ended is None:
                 facts, decision = self.retry("look at the promotion",
-                                             lambda: settle(self.api, self.repo, number, apply=True))
+                                             lambda: settle(self.api, self.repo, number))
                 judged, decision = decision, unless_stalled(facts, decision, self.now())
                 if decision is not judged:
                     # settle() has just posted that it waits.
@@ -518,27 +519,19 @@ class Promoter:
         return placed and not red
 
     def well_placed(self, pr):
-        """Whether the App merged it, which it does once it is proved, on the
-        trunk it was tested on."""
+        """Whether the App merged it, which it does once it is proved."""
         number = pr["number"]
         if number not in self.placed:
             # A list does not say who merged.
             by = (self.retry("read the promotion", lambda: self.get(f"pulls/{number}")).get("merged_by") or {}).get("login")
-            parent = self.retry("read the merge commit", lambda: merged_elsewhere(self.api, self.repo, pr))
-            reason, text = "", ""
-            if by != BOT_LOGIN:
-                reason = "merged-by-somebody-else"
-                text = (f"@{by or 'ghost'} merged it, not the App, so nothing says that its checks were green. "
-                        "Look at them, and correct what is red on `develop`.")
-            elif parent:
-                reason = "trunk-moved-during-the-merge"
-                text = (f"it was tested on {pr['base']['sha']}, but `{self.trunk}` had moved to {parent} when it was merged. "
-                        f"Nobody tested the two together. Bring `{self.trunk}` back into `develop`, then promote again.")
+            reason = "" if by == BOT_LOGIN else "merged-by-somebody-else"
             # Said again when it went well: a lost answer had left it pending.
             decision = Decision(RED, (Finding(RED, reason),)) if reason else Decision(READY)
             self.retry("post the status", lambda: post_status(self.api, Facts(self.repo, self.trunk, pr), decision))
             if reason:
-                self.comment(number, f"<!-- promote:{reason} -->", f"{self.author(pr)} this promotion is **red**: {text}")
+                self.comment(number, f"<!-- promote:{reason} -->", f"{self.author(pr)} this promotion is **red**: @{by or 'ghost'} "
+                             "merged it, not the App, so nothing says that its checks were green. "
+                             "Look at them, and correct what is red on `develop`.")
             self.placed[number] = not reason
         return self.placed[number]
 

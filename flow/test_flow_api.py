@@ -1,7 +1,9 @@
 import copy
+import subprocess
 import unittest
+from unittest.mock import patch
 
-from flow_api import GitHub, authorized_label, reconcile_rules
+from flow_api import APIError, GitHub, authorized_label, reconcile_rules
 from flow_policy import rulesets
 from test_flow_policy import example_policy
 
@@ -28,6 +30,15 @@ class FakeAPI:
 
 
 class APITests(unittest.TestCase):
+    def test_a_graphql_error_has_a_message_and_no_status(self):
+        # gh exits 1 on it, and names no HTTP status: the answer was a 200.
+        for body, message in ((b'{"data":null,"errors":[{"type":"FORBIDDEN","message":"no"},{"message":"odd"}]}', "FORBIDDEN: no; odd"),
+                              (b'{"errors":["odd"]}', ""), (b'[]', ""), (b"", "")):
+            done = subprocess.CompletedProcess([], 1, body, b"gh: no")
+            with patch("subprocess.run", return_value=done), self.assertRaises(APIError) as raised:
+                GitHub().request("POST", "graphql", {})
+            self.assertEqual((raised.exception.status, raised.exception.message), (None, message))
+
     def test_rules_dry_run_never_writes(self):
         api = FakeAPI()
         self.assertEqual(len(reconcile_rules(api, "repos/a/b/rulesets", rulesets(example_policy()))), 3)

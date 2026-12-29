@@ -75,7 +75,6 @@ class Facts:
     # The trunk is the merge of this promotion, which GitHub does not show yet.
     landed: bool = False
     policy: dict = None
-    policy_from: str = ""      # "trunk" or "commit"
     policy_errors: tuple = ()
     in_develop: bool = False   # develop can reach the promoted commit
     # The latest pull_request run of each workflow on this promotion, by path;
@@ -273,8 +272,8 @@ def latest_runs(api, repo, pr, since):
     jobs of its last attempt.
 
     A commit may carry other runs: a develop to trunk pull request, or an
-    abandoned promotion of the same commit, tested against an older trunk.
-    since leaves the second out until the new run is listed.
+    earlier opening of a promotion, tested against an older trunk. since, the
+    last opening, leaves the second out until the new run is listed.
     """
     latest = {}
     for run in api.pages(f"repos/{repo}/actions/runs", "workflow_runs",
@@ -300,12 +299,12 @@ def read_facts(api, repo, number):
         return Facts(repo, trunk, pr)
     commit = pr["head"]["sha"]
     tip = api.request("GET", f"repos/{repo}/branches/{quote(trunk, safe='')}")["commit"]
-    policy, origin, errors = effective_policy(api, repo, trunk, tip["sha"], commit)
-    since = max(datetime.fromisoformat(pr["created_at"]),
-                datetime.fromisoformat(tip["commit"]["committer"]["date"]))
+    policy, _, errors = effective_policy(api, repo, trunk, tip["sha"], commit)
+    since = max(datetime.fromisoformat(item["created_at"]) for item in [
+        pr, *(event for event in api.pages(f"repos/{repo}/issues/{number}/events") if event["event"] == "reopened")])
     landed = [item["sha"] for item in tip.get("parents", ())] == [pr["base"]["sha"], commit]
-    return Facts(repo, trunk, pr, trunk_sha=tip["sha"], landed=landed, policy=policy, policy_from=origin, policy_errors=errors,
-                 in_develop=reachable_from_develop(api, repo, commit),
+    return Facts(repo, trunk, pr, trunk_sha=tip["sha"], landed=landed, policy=policy,
+                 policy_errors=errors, in_develop=reachable_from_develop(api, repo, commit),
                  runs=latest_runs(api, repo, pr, since))
 
 
@@ -335,20 +334,9 @@ def changed_ci_files(api, repo, trunk_ref, commit):
     return sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
 
 
-def merged_elsewhere(api, repo, pr):
-    """The commit of the trunk a promotion was merged on, when it is not the one
-    it was judged on; None when it is.
-
-    With the rules on, the App alone updates the trunk, and without any the
-    trunk only moves from the commit judged: this is for what is in between,
-    rules that somebody suspended.
-    """
-    parent = api.request("GET", f"repos/{repo}/git/commits/{pr['merge_commit_sha']}")["parents"][0]["sha"]
-    return None if parent == pr["base"]["sha"] else parent
-
-
 # --- writing ------------------------------------------------------------------
 
+MOVE_REF = "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }"
 STATES = {READY: "success", WAITING: "pending", RED: "failure", REFUSED: "failure"}
 
 
@@ -369,14 +357,14 @@ def post_status(api, facts, decision):
 
 def refusal(error):
     """What an error of GitHub on a merge says; None when it says nothing sure."""
-    text = error.message.lower()
+    text = error.message.lower().replace("_", " ")
     # 403 for a rate limit, 405 while another merge is written: a minute is enough.
-    if error.status == 403 and "rate limit" in text or error.status == 405 and "base branch was modified" in text:
+    if error.status in (None, 403) and "rate limit" in text or error.status == 405 and "base branch was modified" in text:
         return Decision(WAITING, (Finding(WAITING, "merge-to-retry", error.message),))
-    if error.status == 422 and "fast forward" in text.replace("-", " "):
-        return Decision(REFUSED, (Finding(REFUSED, "trunk-moved"),))
-    if error.status in (403, 404, 405, 409, 422):
-        return Decision(REFUSED, (Finding(REFUSED, f"merge-refused-{error.status}", error.message),))
+    # Without a status but with a message, GraphQL answered: it moved nothing.
+    if error.status in (403, 404, 405, 409, 422) or error.status is None and text:
+        reason = f"merge-refused-{error.status}" if error.status else "merge-refused"
+        return Decision(REFUSED, (Finding(REFUSED, reason, error.message),))
     return None
 
 
@@ -420,10 +408,10 @@ def rules_refused(api, repo, trunk):
 def land(api, facts):
     """Merge a ready promotion where nothing holds the trunk.
 
-    GitHub's merge takes the head it expects, not the base. A branch that is
-    moved without force does: GitHub refuses it when the trunk is no longer the
-    first parent. The tree is the one of the trial merge, which the CI tested.
-    GitHub shows the pull request as merged once its head is on the trunk.
+    GitHub's merge takes the head it expects, not the base. updateRefs does, in
+    beforeOid: a trunk that has moved stays where it is. The tree is the one of
+    the trial merge, which the CI tested. GitHub shows the pull request as
+    merged once its head is on the trunk.
     """
     repo = facts.repo
     pr = api.request("GET", f"repos/{repo}/pulls/{facts.pr['number']}")
@@ -441,7 +429,9 @@ def land(api, facts):
         commit = api.request("POST", f"repos/{repo}/git/commits", {
             "message": f"Merge pull request #{pr['number']} from {repo.split('/')[0]}/{pr['head']['ref']}",
             "tree": trial["tree"]["sha"], "parents": parents})["sha"]
-        api.request("PATCH", f"repos/{repo}/git/refs/heads/{facts.trunk}", {"sha": commit, "force": False})
+        api.request("POST", "graphql", {"query": MOVE_REF, "variables": {"input": {
+            "repositoryId": pr["base"]["repo"]["node_id"], "refUpdates": [{
+                "name": "refs/heads/" + facts.trunk, "beforeOid": facts.trunk_sha, "afterOid": commit, "force": False}]}}})
         return Decision(WAITING, (Finding(WAITING, NOT_SHOWN),))
     except APIError as error:
         if said := refusal(error):
@@ -451,16 +441,15 @@ def land(api, facts):
     return Decision(WAITING, (Finding(WAITING, "merge-outcome-unknown"),))
 
 
-def settle(api, repo, number, *, apply=False):
+def settle(api, repo, number):
     """Judge one promotion, say it on its commit, and merge it when it is ready.
 
-    (facts, decision), decision being merged after a merge. Without apply,
-    nothing is written and a promotion that could merge stays ready.
+    (facts, decision), decision being merged after a merge.
     """
     facts, decision = judge(api, repo, number)
     # Only a promotion of the App gets a status: not a pull request it did not
     # open, nor one that is over.
-    if not apply or decision.outcome == MERGED or facts.landed or source_findings(repo, facts.trunk, facts.pr):
+    if decision.outcome == MERGED or facts.landed or source_findings(repo, facts.trunk, facts.pr):
         return facts, decision
     # The rules of the trunk require this status: it goes on before the merge.
     post_status(api, facts, decision)
