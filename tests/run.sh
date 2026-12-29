@@ -1900,6 +1900,12 @@ grep -q "^pr create --repo $S --base main " "$fx/calls.log"; eok "version 1 on d
 fx="$(efx $S private "$OLDSTUB")"; mkdir "$fx/$S/develop"; : > "$fx/$S/develop/policy_fails"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
 [ "$rc" -eq 1 ] && grep -q 'flow policy unreadable' <<< "$EOUT" && ! grep -qE '^pr create|-X ' "$fx/calls.log"; eok "develop's policy unreadable: an error, and no sync sent to the trunk" $?
 
+fx="$(crfx kodflow/fresh)"; printf '.coderabbit.yaml <- settings.yaml\n' > "$fx/kodflow/fresh/cr-branch-exists"
+EOUT="$(erun "$fx" --apply kodflow/fresh)"; rc=$?
+[ "$rc" -eq 1 ] && grep -q 'coderabbit=error:stale-branch' <<< "$EOUT" && [ -e "$fx/kodflow/fresh/cr-branch-exists" ]; eok "chore/coderabbit that renames another file: kept, an error" $?
+fx="$(efx $S private "$OLDSTUB")"; mkdir "$fx/$S/develop"; printf '{"version": "2"}' > "$fx/$S/develop/policy.json"; EOUT="$(erun "$fx" --apply $S)"
+grep -q "^pr create --repo $S --base main " "$fx/calls.log"; eok "a version written as text is no version 2, as for the check" $?
+
 echo "== enforce: what could not be read is said =="
 fx="$(efx $S private "$STUB" view_fails)"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
 [ "$rc" -eq 1 ] && grep -q "$S: default branch unreadable" <<< "$EOUT" && ! grep -q 'empty, skipped' <<< "$EOUT"; eok "the default branch unreadable: an error, not an empty repository" $?
