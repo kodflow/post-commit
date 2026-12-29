@@ -67,7 +67,9 @@ def desired_rules(policy, trunk):
                     "required_review_thread_resolution": False, "allowed_merge_methods": methods}},
                 {"type": "required_status_checks", "parameters": {
                     # A promotion never holds the merge commit of the one before.
-                    "strict_required_status_checks_policy": False, "do_not_enforce_on_create": False,
+                    "strict_required_status_checks_policy": False,
+                    # They would refuse a develop that has to be cut again.
+                    "do_not_enforce_on_create": True,
                     "required_status_checks": [{"context": name, "integration_id": app}
                                                for name, app in required_contexts(policy, trunk)[branch].items()]}}]
     return [ruleset("promotion-develop", "develop", gate("develop", METHODS)),
@@ -99,6 +101,12 @@ def rule_blocks(rule, contexts):
             return "approval required"
         return ""
     return "rule " + kind
+
+
+def refuses_creation(rule):
+    """Whether a rule that holds no merge back may still refuse a new branch."""
+    return rule["type"] == "creation" or (rule["type"] == "required_status_checks" and not (
+        rule.get("parameters") or {}).get("do_not_enforce_on_create"))
 
 
 def protection_blocks(protection, contexts):
@@ -294,22 +302,28 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
         local = ruleset.get("source_type") == "Repository"
         if local and ruleset["name"] in own:
             continue
-        reasons = {}
+        reasons, creation = {}, False
         for branch in contexts:
             for rule in applying.get((number, branch), ()):
                 reason = ("rule of version 1" if local and ruleset["name"] in VERSION_1
-                          else "branch creation refused" if rule["type"] == "creation" and absent and branch == "develop"
                           else rule_blocks(rule, contexts[branch]))
                 if reason:
                     reasons[branch] = reason
-        if not reasons:
+                elif absent and branch == "develop" and refuses_creation(rule):
+                    creation = True
+        if creation and not reasons:
+            # It holds no merge back: develop alone leaves it.
+            why, payload = "develop: branch creation refused", excluding(ruleset, ["develop"])
+        else:
+            why = "; ".join(f"{branch}: {reason}" for branch, reason in reasons.items())
+            payload = without_branches(ruleset, reasons, trunk)
+        creation = creation or "develop" in reasons
+        if not why:
             continue
-        why = "; ".join(f"{branch}: {reason}" for branch, reason in reasons.items())
         if local:
-            lifts.append((f"ruleset {ruleset['name']} ({why})", "PUT", f"{endpoint}/{number}",
-                          without_branches(ruleset, reasons, trunk)))
+            lifts.append((f"ruleset {ruleset['name']} ({why})", "PUT", f"{endpoint}/{number}", payload))
             lifted.add(number)
-            if "develop" in reasons:
+            if creation:
                 on_develop.append((number, ruleset))
         else:
             # Only an administrator of the organization can change it.

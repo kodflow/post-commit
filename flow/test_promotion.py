@@ -247,6 +247,20 @@ class CheckTests(PromotionCase):
                 self.api.runs[1], self.api.jobs[2] = run, jobs
                 self.verdict(outcome, reason)
 
+    def test_a_gate_that_is_not_listed_yet_is_waited_for(self):
+        # It is a workflow of its own: a quick full may end before it is listed.
+        for conclusion in ("success", "failure"):
+            self.api = FakeGitHub()
+            self.api.runs = [self.api.run(1, FULL, conclusion)]
+            self.verdict(WAITING, "check-not-started: post-commit")
+
+    def test_a_queued_gate_is_not_an_undeclared_ci(self):
+        bare = {"version": 2}
+        self.api.files = {(TRUNK, POLICY): bare, (HEAD, POLICY): bare}
+        self.api.runs = [self.api.run(2, GATE, None, status="queued")]
+        self.api.jobs[2] = []
+        self.verdict(WAITING, "check-not-started: post-commit")
+
     def test_post_commit_reported_twice_is_refused(self):
         self.api.jobs[1].append(self.api.job("post-commit"))
         self.verdict(REFUSED, "check-duplicated: post-commit")

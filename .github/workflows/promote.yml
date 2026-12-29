@@ -93,13 +93,14 @@ jobs:
           TARGET: ${{ inputs.target }}
           PROMOTION: ${{ inputs.follow || steps.order.outputs.number }}
         run: python3 flow/promote.py follow "$TARGET" "$PROMOTION"
-      # The last step: the run it starts cancels what is left of this one.
+      # The last step: the run it starts cancels what is left of this one. An
+      # order that stopped may leave a merged promotion to follow.
       - name: hand over to a new run
-        if: steps.follow.outputs.restart == 'true'
+        if: (!cancelled()) && (steps.follow.outputs.restart == 'true' || steps.order.outputs.due != '')
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ inputs.target }}
-          PROMOTION: ${{ inputs.follow || steps.order.outputs.number }}
+          PROMOTION: ${{ inputs.follow || steps.order.outputs.number || steps.order.outputs.due }}
         run: |
           for pause in 10 30 60 0; do
               gh workflow run promote.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \

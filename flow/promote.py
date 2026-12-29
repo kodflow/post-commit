@@ -56,6 +56,7 @@ class Stop(Exception):
     def __init__(self, message, detail=""):
         super().__init__(message)
         self.detail = detail
+        self.due = None     # a merged promotion another run has to follow
 
 
 class NothingToPromote(Stop):
@@ -247,8 +248,8 @@ class Promoter:
         """The number of the promotion to follow, opened when there is none."""
         for login in dict.fromkeys(logins):
             self.require_administrator(login)
-        # This run replaced the one that followed them. It ends, whatever it ends
-        # on, when none of their reports is due any more.
+        # This run replaced the one that followed them: whatever it ends on, it
+        # follows those whose report is due, or hands them over.
         due = self.due(self.retry("read the last promotions", self.recently_merged))
         try:
             return self.promote(logins[-1])
@@ -258,12 +259,7 @@ class Promoter:
             self.say("nothing new to promote: following the last promotion", f"#{due[0]['number']}")
             return due[0]["number"]
         except Stop as error:
-            if due:
-                self.say(str(error), error.detail)
-            until = self.now() + timedelta(seconds=FOLLOW_FOR)
-            while due and self.now() < until:
-                self.sleep(LOOK_EVERY)
-                due = self.due(due)
+            error.due = due[0]["number"] if due else None
             raise
 
     def due(self, merged):
@@ -558,6 +554,8 @@ def main(argv=None):
     except Stop as error:
         detail = f" ({error.detail})" if error.detail and promoter and promoter.public else ""
         print(f"::error::{error}{detail}".replace("\n", " "))
+        if error.due:
+            output("due", error.due)
     except Exception as error:  # noqa: BLE001 - its text may hold what a private target answered
         print("".join(traceback.format_tb(error.__traceback__)), file=sys.stderr)
         print(f"::error::unexpected {type(error).__name__}")

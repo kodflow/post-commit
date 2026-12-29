@@ -687,21 +687,19 @@ class PublicationTests(PromoteCase):
         with self.assertRaisesRegex(Stop, "nothing to promote"):
             self.order()
 
-    def test_a_command_that_stops_first_ends_the_reports_that_are_due(self):
+    def test_a_command_that_stops_hands_over_the_reports_that_are_due(self):
         number = self.merged()
-        run = self.publish(status="in_progress")
+        self.publish(status="in_progress")
         self.api.feature(9, quick=(("ci-develop", "failure"),))
-        self.api.on_sleep = [lambda: None, lambda: run.update(
-            status="completed", conclusion="failure", updated_at=stamp(self.api.now))]
-        with self.assertRaisesRegex(Stop, "no green ci-develop"):
-            self.order()
-        self.assertIn("release", self.api.said(number)[0])
-        # It does not wait for ever.
-        run.update(status="in_progress")
         started = self.api.now
-        with self.assertRaises(Stop):
+        with self.assertRaisesRegex(Stop, "no green ci-develop") as raised:
             self.order()
-        self.assertEqual(self.api.now - started, timedelta(minutes=50))
+        self.assertEqual((raised.exception.due, self.api.now), (number, started))
+        self.api.runs[-2].update(status="completed", conclusion="success", updated_at=stamp(started))
+        self.api.now += timedelta(minutes=5)
+        with self.assertRaises(Stop) as raised:
+            self.order()
+        self.assertIsNone(raised.exception.due)
 
     def test_a_red_promotion_ends_the_run_once_the_former_one_is_reported(self):
         former = self.merged()
@@ -809,6 +807,19 @@ class CommandTests(unittest.TestCase):
     def test_order_gives_the_number(self):
         with patch.object(promote, "install_rules"):
             self.assertEqual(self.run_main(FakeGitHub(), "order", "a/b", "owner", "owner")[:2], (0, "number=3\n"))
+
+    def test_a_stopped_order_names_what_is_left_to_follow(self):
+        for due, written in ((7, "due=7\n"), (None, "")):
+            stop = Stop("no")
+            stop.due = due
+            with patch.object(Promoter, "order", side_effect=stop):
+                self.assertEqual(self.run_main(FakeGitHub(), "order", "a/b", "owner")[:2], (1, written))
+
+    def test_the_workflow_hands_over_after_a_failed_order_too(self):
+        workflow = (Path(promote.__file__).parent.parent / ".github/workflows/promote.yml").read_text()
+        step = workflow.split("- name: hand over to a new run")[1]
+        self.assertIn("if: (!cancelled()) && (steps.follow.outputs.restart == 'true' || steps.order.outputs.due != '')", step)
+        self.assertIn("inputs.follow || steps.order.outputs.number || steps.order.outputs.due", step)
 
     def test_the_restart_is_asked_only_when_the_time_is_up(self):
         for result, expected in ((None, (0, "restart=true\n")), (0, (0, "")), (1, (1, ""))):

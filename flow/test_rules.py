@@ -158,6 +158,11 @@ class DesiredTests(unittest.TestCase):
         self.assertEqual(self.contexts(develop), {"post-commit": ACTIONS})
         self.assertEqual(self.contexts(trunk), {"post-commit": ACTIONS, "flow-promotion": APP_ID})
 
+    def test_our_checks_let_develop_be_created_again(self):
+        for item in desired_rules(policy_v2(), "main")[:2]:
+            rule = next(rule for rule in item["rules"] if rule["type"] == "required_status_checks")
+            self.assertIs(rule["parameters"]["do_not_enforce_on_create"], True)
+
     def test_the_rules_do_not_block_themselves(self):
         for item in desired_rules(policy_v2(), "main")[:2]:
             for rule in item["rules"]:
@@ -450,6 +455,23 @@ class MissingDevelopTests(unittest.TestCase):
                           "/rulesets/2"])
         self.assertIn("Protect", repo.on("feature"))
         self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "conform")
+
+    def test_a_check_that_holds_on_creation_lets_develop_alone_go(self):
+        everywhere = ("refs/heads/main", "refs/heads/develop")
+        exempt = checks("post-commit")
+        exempt["parameters"]["do_not_enforce_on_create"] = True
+        for rule, creating, left in ((checks("post-commit"), True, {"all"}), (exempt, False, {"all"})):
+            repo = FakeRepository(ruleset("all", rule, include=everywhere), develop=False)
+            report = install(repo, "a/b", policy_v2(), saved_on=5, apply=True)
+            self.assertEqual(report["state"], "repaired")
+            self.assertEqual(any("branch creation refused" in item for item in report["drift"]), creating)
+            # It holds no merge back: the trunk keeps it.
+            self.assertEqual(repo.on("main"), left | {"promotion-trunk", "promotion-writer"})
+            self.assertEqual("all" in repo.on("develop"), not creating)
+            self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "conform")
+        repo = FakeRepository(ruleset("all", checks("post-commit"), include=everywhere), develop=False)
+        self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "blocked")
+        self.assertEqual(repo.writes, [])
 
     def test_the_trunk_keeps_its_rules_when_the_branch_is_refused(self):
         for include in (("~ALL",), ("refs/heads/main", "refs/heads/develop")):

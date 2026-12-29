@@ -346,13 +346,14 @@ repositories included.
 | 9 | Once it is merged, its branch is deleted and the runs of that push on the trunk are watched | the same |
 
 A step that fails stops the command there: a red promotion stays open when
-`develop` cannot be promoted. Whatever it ends on, a run ends once the promotions
-merged before it are reported, since it replaced the run that followed them; a
-command that finds nothing new to promote follows the last one. After 50 minutes the run starts itself again
-with the number of the pull request, since the App's token lasts an hour. That
-run only follows: it never opens nor closes a promotion. When the checks have not
-started 30 minutes after the opening, the promotion counts as refused; a run
-that waits for a machine has started.
+`develop` cannot be promoted. A command replaces the run in progress, so it also
+follows the promotions merged before it until they are reported. When it stops
+before that, it starts a run that does; when it finds nothing new to promote, it
+follows the last one. After 50 minutes the run starts itself again with the
+number of the pull request, since the App's token lasts an hour. That run only
+follows: it never opens nor closes a promotion. When the checks have not started
+30 minutes after the opening, the promotion counts as refused; a run that waits
+for a machine has started.
 
 **What it says, and where.** A red or refused promotion gets one comment per
 attempt. It mentions the person, gives the reason, links the red jobs, names those the

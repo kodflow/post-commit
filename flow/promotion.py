@@ -22,7 +22,7 @@ from urllib.parse import quote
 
 from flow_api import APIError, repository_name
 from flow_controller import contents
-from flow_policy import (POLICY_PATH, PROMOTION_PREFIX, exceptions, parse_policy_v2, policy_version,
+from flow_policy import (POLICY_PATH, PROMOTION_PREFIX, STUB_WORKFLOW, exceptions, parse_policy_v2, policy_version,
                          trunk_branch, validate_policy)
 
 BOT_LOGIN = "kodflow-ci[bot]"
@@ -137,21 +137,25 @@ def full_findings(policy, run):
 
 
 def gate_findings(runs):
-    """post-commit must be one job, in one workflow, and green."""
+    """post-commit must be one job, in one workflow, and green.
+
+    It is missing only once its own workflow ended without it. Until that one is
+    listed it is waited for, even when full is over; promote.py bounds the wait.
+    """
     holders = [(run, job) for run in runs.values() for job in run["jobs"] if job["name"] == GATE_JOB]
     if holders:
         found = check_finding(GATE_JOB, [job for _, job in holders], holders[0][0])
         return [found] if found else []
-    if not runs or any(run["status"] != "completed" for run in runs.values()):
+    own = runs.get(STUB_WORKFLOW)
+    if own is None or own["status"] != "completed":
         return [Finding(WAITING, "check-not-started", GATE_JOB)]
-    failed = any(run["conclusion"] in RED_CONCLUSIONS for run in runs.values())
-    return [Finding(RED if failed else REFUSED, "check-missing", GATE_JOB)]
+    return [check_finding(GATE_JOB, [], own)]
 
 
 def undeclared_ci(policy, runs):
     """Without full, post-commit alone decides: only for a repository without CI."""
     return [Finding(REFUSED, "ci-without-full", path) for path, run in sorted(runs.items())
-            if not any(job["name"] == GATE_JOB for job in run["jobs"])
+            if path != STUB_WORKFLOW and not any(job["name"] == GATE_JOB for job in run["jobs"])
             and not exceptions(policy, "extra-workflow", workflow=path)]
 
 

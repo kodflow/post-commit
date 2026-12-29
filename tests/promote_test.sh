@@ -43,6 +43,8 @@ fresh; job 1 completed '"failure"' skipped; run a/b; is "a refused command is an
 fresh; job 1 completed '"cancelled"' completed; run a/b; is "a cancelled run too" 1 "cancelled"
 fresh; : > "$D/run"; run a/b; is "a workflow that cannot start" 1 "HTTP 404"
 fresh; echo '{}' > "$D/run"; run a/b; is "a run GitHub does not name" 1 "did not say which run"
+fresh; for n in $(seq 1 120); do job "$n" queued null pending; done
+run a/b; is "a run that does not start in time" 1 "has not started to follow"
 for args in "" "a" "a/b c/d" "a/b --ref" "--other a/b" "a/b;c"; do
     # shellcheck disable=SC2086
     run $args; is "usage: '$args'" 2 "usage:"
