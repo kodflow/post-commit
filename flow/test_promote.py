@@ -660,6 +660,30 @@ class PublicationTests(PromoteCase):
         self.order()
         self.assertEqual(len(self.api.said(number)), 1)
 
+    def test_a_third_command_still_reports_the_first_promotion(self):
+        first = self.merged()
+        run = self.publish(status="in_progress")
+        for number in (9, 10):
+            self.api.feature(number)
+            if number == 9:
+                self.merged()
+        # This command replaced the run that was still watching the first one.
+        number = self.order()
+        self.api.prove(number)
+        self.api.on_sleep = [lambda: None, lambda: run.update(
+            status="completed", conclusion="failure", updated_at=stamp(self.api.now))]
+        self.assertEqual(self.follow(number), 0)
+        self.assertIn("release", self.api.said(first)[0])
+
+    def test_an_old_promotion_is_not_looked_at_for_ever(self):
+        old = self.merged()
+        self.api.now += timedelta(days=2)
+        self.api.feature(9)
+        last = self.merged()
+        self.api.now += timedelta(days=2)
+        self.assertEqual([pr["number"] for pr in self.promoter().recently_merged()], [last])
+        self.assertEqual([pr["number"] for pr in self.promoter().recently_merged(other_than=last)], [old])
+
     def test_a_last_report_still_going_on_does_not_hold_the_new_promotion(self):
         former = self.merged()
         run = self.publish(status="in_progress")

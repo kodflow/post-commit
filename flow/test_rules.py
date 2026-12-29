@@ -173,8 +173,8 @@ class InstallTests(unittest.TestCase):
         repo = FakeRepository(GATE, ruleset("main", pull(allowed_merge_methods=["squash"]), checks("CI Summary")))
         report = self.install(repo)
         self.assertEqual((report["state"], report["saved"], report["blockers"]), ("repaired", "url", []))
-        self.assertEqual(repo.on("develop"), {"flow-develop"})
-        self.assertEqual(repo.on("main"), {"post-commit", "flow-main", "flow-writer"})
+        self.assertEqual(repo.on("develop"), {"promotion-develop"})
+        self.assertEqual(repo.on("main"), {"post-commit", "promotion-trunk", "promotion-writer"})
         self.assertEqual({item["name"] for item in repo.saved()["rulesets"]}, {"post-commit", "main"})
         self.assert_settled(repo)
 
@@ -183,21 +183,19 @@ class InstallTests(unittest.TestCase):
         report = self.install(repo, BARE)
         self.assertEqual(report["state"], "repaired")
         self.assertEqual(repo.refs["develop"], repo.refs["main"])
-        self.assertEqual(repo.on("main"), {"post-commit", "flow-main", "flow-writer"})
+        self.assertEqual(repo.on("main"), {"post-commit", "promotion-trunk", "promotion-writer"})
         self.assert_settled(repo, BARE)
 
     def test_enrolment_from_version_1(self):
-        # Saved under the names they share with the new ones, before the change.
         former = [{**item, "source_type": "Repository"} for item in rulesets_v1(
             example_policy() | {"integration_checks": {"[lint]": ACTIONS}})]
         guard = ruleset("flow-branch-guard", {"type": "deletion"}, include=("refs/heads/develop", "refs/heads/main"))
         repo = FakeRepository(GATE, guard, *former)
         self.assertEqual(self.install(repo)["state"], "repaired")
-        self.assertEqual(len(repo.rulesets), 5, "replaced in place, never stacked")
-        self.assertEqual(repo.on("develop"), {"flow-develop", "flow-branch-guard"})
+        self.assertEqual(repo.on("develop"), {"promotion-develop", "flow-branch-guard"})
         saved = next(item for item in repo.saved()["rulesets"] if item["name"] == "flow-develop")
         self.assertIn("flow-admission", json.dumps(saved))
-        self.assertNotIn("flow-admission", json.dumps(repo.rulesets))
+        self.assertEqual(repo.on("main"), {"promotion-trunk", "promotion-writer", "flow-branch-guard", "post-commit"})
         self.assert_settled(repo)
 
     def test_each_blocking_rule_is_replaced(self):
@@ -253,7 +251,7 @@ class InstallTests(unittest.TestCase):
         report = self.install(repo)
         self.assertEqual((report["state"], report["blockers"]),
                          ("blocked", ["organization ruleset shared (main: check required: legal)"]))
-        self.assertEqual(repo.on("main"), {"shared", "flow-main", "flow-writer"})
+        self.assertEqual(repo.on("main"), {"shared", "promotion-trunk", "promotion-writer"})
 
     def test_a_classic_protection_is_saved_then_deleted(self):
         for protection, reason in (
@@ -333,14 +331,14 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(report["blockers"], ["ruleset main (main: check required: old)",
                                               "classic protection of main (branch locked)"])
         self.assertEqual((repo.rulesets[1]["enforcement"], len(repo.protections), repo.comments), ("active", 1, []))
-        self.assertIn("flow-main", repo.on("main"))
+        self.assertIn("promotion-trunk", repo.on("main"))
 
     def test_a_dry_run_writes_nothing(self):
         repo = FakeRepository(ruleset("main", checks("old")), develop=False)
         report = self.install(repo, apply=False)
         self.assertEqual((report["state"], report["changes"], repo.writes), ("drift", [], []))
-        self.assertEqual(report["drift"], ["develop-missing", "ruleset-missing:flow-develop",
-                                           "ruleset-missing:flow-main", "ruleset-missing:flow-writer",
+        self.assertEqual(report["drift"], ["develop-missing", "ruleset-missing:promotion-develop",
+                                           "ruleset-missing:promotion-trunk", "ruleset-missing:promotion-writer",
                                            "blocks: ruleset main (main: check required: old)"])
 
     def test_a_plan_without_rules_is_a_state_and_the_rest_goes_on(self):
@@ -369,49 +367,78 @@ class InstallTests(unittest.TestCase):
         self.assert_settled(repo, named)
 
 
-class FormerFlowRulesTests(unittest.TestCase):
-    """A flow-* ruleset that install() did not write is not a drift."""
+class VersionOneTests(unittest.TestCase):
+    """The rules of version 1 are former rules, never a drift of ours."""
 
     def version_1(self):
         return [{**item, "source_type": "Repository"} for item in rulesets_v1(example_policy())]
 
-    def test_version_1_rules_are_not_replaced_without_a_copy(self):
-        for former in (self.version_1(), self.version_1()[:2], self.version_1()[1:2]):
+    def test_they_are_not_lifted_without_a_copy(self):
+        for former in (self.version_1(), self.version_1()[1:2]):
             with self.subTest(names=[item["name"] for item in former]):
                 repo = FakeRepository(GATE, *former)
                 before = copy.deepcopy(repo.rulesets)
                 for _ in range(2):
                     report = install(repo, "a/b", policy_v2(), apply=True)
                     self.assertEqual(report["state"], "blocked")
-                    self.assertIn("ruleset flow-main (not one of version 2, and no copy of it is saved)",
-                                  report["blockers"])
-                    self.assertEqual((repo.rulesets, repo.writes), (before, []))
+                    self.assertIn("ruleset flow-main (main: rule of version 1)", report["blockers"])
+                    self.assertLessEqual(before.items(), repo.rulesets.items())
                 self.assertEqual(install(repo, "a/b", policy_v2(), saved_on=5, apply=True)["state"], "repaired")
+                self.assertEqual({repo.rulesets[number]["enforcement"] for number in before if number > 1}, {"disabled"})
                 self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "conform")
 
-    def test_a_disabled_one_is_saved_too(self):
-        former = self.version_1()
-        former[1]["enforcement"] = "disabled"
-        repo = FakeRepository(*former)
-        install(repo, "a/b", policy_v2(), saved_on=5, apply=True)
-        self.assertEqual({item["name"] for item in repo.saved()["rulesets"]},
-                         {"flow-develop", "flow-main", "flow-writer"})
+    def test_any_drift_of_ours_is_repaired_without_a_copy(self):
+        everywhere = {"ref_name": {"include": ["refs/heads/main", "refs/heads/develop"], "exclude": []}}
+        for change in ({"conditions": everywhere}, {"enforcement": "disabled"}, {"rules": [{"type": "update"}]},
+                       {"bypass_actors": [{"actor_type": "RepositoryRole", "actor_id": 5, "bypass_mode": "always"}]}):
+            with self.subTest(change=change):
+                repo = FakeRepository(GATE)
+                install(repo, "a/b", policy_v2(), apply=True)
+                for item in repo.rulesets.values():
+                    if item["name"] != "post-commit":
+                        item.update(copy.deepcopy(change))
+                self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "repaired")
+                self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "conform")
 
-    def test_our_own_drift_is_repaired_without_a_copy(self):
-        repo = FakeRepository(GATE)
-        install(repo, "a/b", policy_v2(), apply=True)
-        for item in repo.rulesets.values():
-            if item["name"] != "post-commit":
-                item["bypass_actors"] = [{"actor_type": "RepositoryRole", "actor_id": 5, "bypass_mode": "always"}]
-        self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "repaired")
+
+class MissingDevelopTests(unittest.TestCase):
+    """GitHub refuses a branch that a rule on its name keeps from being created."""
+
+    def repository(self, **changes):
+        repo = FakeRepository(GATE, ruleset("Protect", {"type": "creation"}, include=("~ALL",), **changes), develop=False)
+        write = repo.write
+        def guarded(method, path, payload):
+            if path == "/git/refs" and any(repo.applies(item, "develop") for item in repo.rulesets.values()):
+                raise APIError("refs", 422, message="Repository rule violations found")
+            return write(method, path, payload)
+        repo.write = guarded
+        return repo
+
+    def test_it_is_cut_after_the_copy_and_the_lift_and_before_our_rules(self):
+        repo = self.repository()
+        report = install(repo, "a/b", policy_v2(), saved_on=5, apply=True)
+        self.assertEqual(report["state"], "repaired")
+        self.assertIn("develop", repo.refs)
+        self.assertEqual([path for _, path, _ in repo.writes],
+                         ["/issues/5/comments", "/rulesets/2", "/git/refs", "/rulesets", "/rulesets", "/rulesets"])
+        self.assertIn("Protect", repo.on("feature"))
         self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "conform")
 
-    def test_a_missing_one_is_created_without_a_copy(self):
-        for name in ("flow-develop", "flow-main", "flow-writer"):
-            repo = FakeRepository(GATE)
-            install(repo, "a/b", policy_v2(), apply=True)
-            repo.rulesets = {number: item for number, item in repo.rulesets.items() if item["name"] != name}
-            self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "repaired")
+    def test_a_rule_that_stays_is_a_blocker_not_an_error(self):
+        for changes, saved_on in (({}, None), ({"source_type": "Organization"}, 5)):
+            repo = self.repository(**changes)
+            # Lifted without ours in its place, it would leave the trunk bare.
+            repo.rulesets[9] = ruleset("main", checks("old"))
+            report = install(repo, "a/b", policy_v2(), saved_on=saved_on, apply=True)
+            self.assertEqual(report["state"], "blocked")
+            self.assertIn("Protect (develop: branch creation refused)", report["blockers"][0])
+            # Our own rules would refuse the branch next time.
+            self.assertEqual(repo.writes, [])
+
+    def test_with_develop_there_the_rule_is_harmless(self):
+        repo = FakeRepository(ruleset("Protect", {"type": "creation"}, include=("~ALL",)))
+        self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "repaired")
+        self.assertIn("Protect", repo.on("develop"))
 
 
 class RestorableTests(unittest.TestCase):
@@ -448,9 +475,9 @@ class ReconcileTests(unittest.TestCase):
         repo = FakeRepository(GATE)
         repo.files["trunk"] = policy_v2()
         self.assertEqual(reconcile(repo, "a/b", "main", apply=True)["state"], "repaired")
-        number = next(n for n, item in repo.rulesets.items() if item["name"] == "flow-main")
+        number = next(n for n, item in repo.rulesets.items() if item["name"] == "promotion-trunk")
         repo.rulesets[number]["enforcement"] = "disabled"
-        self.assertEqual(reconcile(repo, "a/b", "main")["drift"], ["ruleset-altered:flow-main"])
+        self.assertEqual(reconcile(repo, "a/b", "main")["drift"], ["ruleset-altered:promotion-trunk"])
         self.assertEqual(reconcile(repo, "a/b", "main", apply=True)["state"], "repaired")
         self.assertEqual(reconcile(repo, "a/b", "main", apply=True)["state"], "conform")
 

@@ -28,6 +28,7 @@ METHODS = ["merge", "squash", "rebase"]
 SAVED_MARKER = "<!-- flow-former-rules -->"
 # GitHub refuses a longer comment.
 COMMENT_LIMIT = 65536
+VERSION_1 = {"flow-develop", "flow-main", "flow-writer"}
 # They hold no merge back. Any rule this file does not know is taken as one
 # that does.
 HARMLESS_RULES = {"deletion", "non_fast_forward", "creation", "copilot_code_review"}
@@ -48,8 +49,11 @@ def required_contexts(policy, trunk):
 def desired_rules(policy, trunk):
     """The three rulesets of a version 2 repository.
 
-    They bear the names of the version 1 ones, so that installing them replaces
-    those. The App's bypass is apart from the checks: it cannot skip them.
+    Their names are theirs alone: whatever bears one was installed here, and is
+    repaired when it differs; whatever bears another, version 1 included, is a
+    former rule, which only goes once it is saved.
+
+    The App's bypass is apart from the checks: it cannot skip them.
     """
     def ruleset(name, branch, rules, bypass=()):
         return {"name": name, "target": "branch", "enforcement": "active", "bypass_actors": list(bypass),
@@ -66,9 +70,9 @@ def desired_rules(policy, trunk):
                     "strict_required_status_checks_policy": False, "do_not_enforce_on_create": False,
                     "required_status_checks": [{"context": name, "integration_id": app}
                                                for name, app in required_contexts(policy, trunk)[branch].items()]}}]
-    return [ruleset("flow-develop", "develop", gate("develop", METHODS)),
-            ruleset("flow-main", trunk, gate(trunk, ["merge"])),
-            ruleset("flow-writer", trunk, [{"type": "update"}], [
+    return [ruleset("promotion-develop", "develop", gate("develop", METHODS)),
+            ruleset("promotion-trunk", trunk, gate(trunk, ["merge"])),
+            ruleset("promotion-writer", trunk, [{"type": "update"}], [
                 {"actor_type": "Integration", "actor_id": APP_ID, "bypass_mode": "pull_request"}])]
 
 
@@ -203,20 +207,6 @@ def restorable(protection):
 
 # --- installing ---------------------------------------------------------------
 
-def installed(api, repo, trunk):
-    """Whether install() has already put its rules on this repository.
-
-    It writes flow-writer last, on the trunk alone; version 1 has it on develop
-    too. A flow-* ruleset that differs is then a drift to repair. Before that it
-    is somebody else's, version 1 or by hand, and is saved before it goes.
-    """
-    for item in api.pages(f"repos/{repo}/rulesets", parameters={"includes_parents": "false"}):
-        if item["name"] == "flow-writer":
-            found = api.request("GET", f"repos/{repo}/rulesets/{item['id']}")
-            return found["conditions"]["ref_name"]["include"] == ["refs/heads/" + trunk]
-    return False
-
-
 def without_branches(ruleset, branches, trunk):
     """What to write on a ruleset so that it leaves these branches.
 
@@ -250,38 +240,47 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
     if trunk_branch(policy) != trunk:
         raise ValueError(f"trunk is {trunk_branch(policy)}, but the default branch is {trunk}")
     endpoint, desired = f"repos/{repo}/rulesets", desired_rules(policy, trunk)
-    contexts, drift, changes, blockers, lifts = required_contexts(policy, trunk), [], [], [], []
+    contexts, drift, changes, blockers = required_contexts(policy, trunk), [], [], []
+    lifts, on_develop = [], []
     saved, locked = None, True
 
     try:
         missing = reconcile_rules(api, endpoint, desired, local_only=True)
         rulesets, applying, protections = read_former(api, repo, ("develop", trunk))
-        replaced = [item for item in missing if item["method"] == "PUT"]
-        former = [] if not replaced or installed(api, repo, trunk) else [
-            "ruleset " + item["payload"]["name"] for item in replaced]
-        for item in replaced:
-            # A disabled one holds no branch, so it is not in there yet.
-            number = int(item["endpoint"].rsplit("/", 1)[1])
-            if number not in rulesets:
-                rulesets[number] = api.request("GET", item["endpoint"])
     except APIError as error:
         if not plan_refuses_rules(error):
             raise
-        locked, missing, former, rulesets, applying, protections = False, [], [], {}, {}, {}
+        locked, missing, rulesets, applying, protections = False, [], {}, {}, {}
+
+    try:
+        api.request("GET", f"repos/{repo}/git/ref/heads/develop")
+        absent = False
+    except APIError as error:
+        if error.status != 404:
+            raise
+        absent = True
+        drift.append("develop-missing")
 
     own = {item["name"] for item in desired}
     for number, ruleset in rulesets.items():
         local = ruleset.get("source_type") == "Repository"
         if local and ruleset["name"] in own:
             continue
-        reasons = {branch: reason for branch in contexts for rule in applying.get((number, branch), ())
-                   if (reason := rule_blocks(rule, contexts[branch]))}
+        reasons = {}
+        for branch in contexts:
+            for rule in applying.get((number, branch), ()):
+                reason = ("rule of version 1" if local and ruleset["name"] in VERSION_1
+                          else "branch creation refused" if rule["type"] == "creation" and absent and branch == "develop"
+                          else rule_blocks(rule, contexts[branch]))
+                if reason:
+                    reasons[branch] = reason
         if not reasons:
             continue
         why = "; ".join(f"{branch}: {reason}" for branch, reason in reasons.items())
         if local:
-            lifts.append((f"ruleset {ruleset['name']} ({why})", "PUT", f"{endpoint}/{number}",
-                          without_branches(ruleset, reasons, trunk)))
+            (on_develop if "develop" in reasons else lifts).append((
+                f"ruleset {ruleset['name']} ({why})", "PUT", f"{endpoint}/{number}",
+                without_branches(ruleset, reasons, trunk)))
         else:
             # Only an administrator of the organization can change it.
             blockers.append(f"organization ruleset {ruleset['name']} ({why})")
@@ -290,17 +289,16 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
             lifts.append((f"classic protection of {branch} ({reason})", "DELETE",
                           f"repos/{repo}/branches/{quote(branch, safe='')}/protection", None))
 
-    if former and saved_on is None:
-        # Not even the absent ones: with flow-writer on, these would look like ours.
-        blockers += [name + " (not one of version 2, and no copy of it is saved)" for name in former]
-        missing = []
-    if lifts and saved_on is None:
-        blockers += [name for name, *_ in lifts]
-        lifts = []
+    if saved_on is None:
+        blockers += [name for name, *_ in on_develop + lifts]
+        lifts, on_develop = [], []
+    if absent and blockers:
+        # develop comes before our rules, which would refuse a new branch, and
+        # something may refuse it already: a person's to lift before anything.
+        missing, lifts, on_develop = [], [], []
     if saved_on is not None:
         previous = saved_comment(api, repo, saved_on)
-        if previous is None and apply and (missing or lifts):
-            # Before any write: the rules under our own names are replaced too.
+        if previous is None and apply and (missing or lifts or on_develop):
             previous = api.request("POST", f"repos/{repo}/issues/{saved_on}/comments", {"body": saved_body({
                 "rulesets": list(rulesets.values()), "branch_protection": {
                     branch: restorable(found) for branch, found in protections.items()},
@@ -308,12 +306,17 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
             changes.append({"saved_on": saved_on})
         saved = previous and previous.get("html_url")
 
-    try:
-        api.request("GET", f"repos/{repo}/git/ref/heads/develop")
-    except APIError as error:
-        if error.status != 404:
-            raise
-        drift.append("develop-missing")
+    def lift(items):
+        for name, method, target, payload in items:
+            drift.append("blocks: " + name)
+            if apply:
+                api.request(method, target, payload)
+                changes.append({"lifted": name})
+
+    if absent and not blockers:
+        # Cut after the former rules that may refuse it, and before ours.
+        lift(on_develop)
+        on_develop = []
         if apply:
             tip = api.request("GET", f"repos/{repo}/git/ref/heads/{trunk}")["object"]["sha"]
             api.request("POST", f"repos/{repo}/git/refs", {"ref": "refs/heads/develop", "sha": tip})
@@ -324,16 +327,12 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
             api.request("PATCH", f"repos/{repo}", {"allow_merge_commit": True})
             changes.append({"setting": "allow_merge_commit", "value": True})
 
-    # The new rules go on before the former ones go: the branches are never bare.
+    # The new rules go on before the former ones go: the trunk is never bare.
     drift += [f"ruleset-{'missing' if item['method'] == 'POST' else 'altered'}:{item['payload']['name']}"
               for item in missing]
     if apply and missing:
         changes += reconcile_rules(api, endpoint, desired, apply=True, local_only=True)
-    for name, method, target, payload in lifts:
-        drift.append("blocks: " + name)
-        if apply:
-            api.request(method, target, payload)
-            changes.append({"lifted": name})
+    lift(on_develop + lifts)
     drift += ["blocks: " + name for name in blockers]
 
     state = ("not-locked" if not locked else "blocked" if blockers
