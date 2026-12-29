@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
 # ============================================================================
-# bump-block-merge.sh — move the stub's pin on kodflow/post-commit/block-merge.
+# bump-block-merge.sh — move the pin on kodflow/post-commit/block-merge in the stub
+# of the repositories on a version 2 policy, stub/post-commit-v2.yml.
+#
+# That pin and no other. stub/post-commit.yml, for every other repository, keeps
+# the commit it has: moving it would open a pull request in each of them. The
+# workflow of this repository, .github/workflows/post-commit.yml, is moved by hand.
 #
 # The gate is called at @main on purpose: it holds contents: read and nothing
 # else, and a rule fixed here must be live everywhere on the next run. The
 # block-merge action is the opposite case. Its job holds `pull-requests: write`,
 # and a mutable reference would hand that token to whatever @main becomes. So
 # the stub pins it to a full commit SHA, and the pin only ever moves through a
-# reviewed change to stub/post-commit.yml — this script writes that change.
+# reviewed change to stub/post-commit-v2.yml — this script writes that change.
 #
-# Rolling it out needs nothing more: enforce.sh compares every repository with
-# the stub, so once the new pin is on main the next enforce run (nightly, or
-# `scripts/enforce.sh --apply --all`) opens a sync pull request everywhere.
+# Rolling it out needs nothing more: enforce.sh compares every enrolled repository
+# with that stub, so once the new pin is on main the next enforce run (nightly, or
+# `scripts/enforce.sh --apply --all`) opens a sync pull request in each.
 #
 # The SHA must be on main, not on a branch that may be squashed away: a pin to
 # a commit main does not contain works only as long as some ref keeps it alive.
@@ -25,7 +30,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
-STUB="$ROOT/stub/post-commit.yml"
+STUB="$ROOT/stub/post-commit-v2.yml"
 REF="${REF:-origin/main}"
 ACTION="kodflow/post-commit/block-merge"
 CHECK=false; WANT=""

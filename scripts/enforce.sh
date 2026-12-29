@@ -74,6 +74,9 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 STUB_FILE="$SCRIPT_DIR/../stub/post-commit.yml"
+# The same file but for its block-merge pin, for a repository on a version 2 policy:
+# that commit moves a pull request opened on the trunk to develop.
+STUB_V2_FILE="$SCRIPT_DIR/../stub/post-commit-v2.yml"
 STUB_PATH=".github/workflows/post-commit.yml"
 BRANCH="chore/post-commit"
 LEGACY_BRANCHES=("chore/commit-guard")
@@ -275,9 +278,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 $SELFTEST || [ "${#TARGETS[@]}" -gt 0 ] || [ "${#FLEET_ERRORS[@]}" -gt 0 ] || { echo "usage: enforce.sh [--apply] [--audit] [--flow] [--report FILE] (--all | owner/repo ...)" >&2; exit 2; }
-[ -r "$STUB_FILE" ] || { echo "stub not found: $STUB_FILE" >&2; exit 2; }
-STUB_B64="$(base64 -w0 < "$STUB_FILE")"
-STUB_BLOB="$(git hash-object "$STUB_FILE")"
+[ -r "$STUB_FILE" ] && [ -r "$STUB_V2_FILE" ] || { echo "stub not found: $STUB_FILE or $STUB_V2_FILE" >&2; exit 2; }
 WORKDIR="$(mktemp -d)"
 # A run that dies during a silent turn still says so.
 trap '[ -z "$CONCEALED" ] || echo "::error::stopped on a repository of ${CONCEALED%%/*}, not named; run it by hand to see why" >&4; rm -rf "$WORKDIR"' EXIT
@@ -487,7 +488,9 @@ ensure_stub() {   # -> sets STUB_STATE, PR_URL, STUB_NOTE
     # rendered for it, and that rendered copy is also what a sync would write —
     # so --apply can never push the stub's runner back onto a private repo and
     # quietly restart the meter it was moved off.
-    local label="" want_blob="$STUB_BLOB" want_b64="$STUB_B64" want_file="$STUB_FILE" vis scope
+    local label="" want_blob want_b64 stub="$STUB_FILE" want_file vis scope
+    [ "$FLOW_VERSION" != 2 ] || stub="$STUB_V2_FILE"
+    want_file="$stub"
     label="$(runner_override "$repo")"; scope=$?
     if [ "$scope" -ne 1 ]; then
         # Covered is not enough: the override is for a PRIVATE repository, and
@@ -511,11 +514,11 @@ ensure_stub() {   # -> sets STUB_STATE, PR_URL, STUB_NOTE
     fi
     if [ -n "$label" ]; then
         want_file="$WORKDIR/rendered.yml"
-        render_stub "$STUB_FILE" "$label" "$want_file" "${STUB_JOBS[@]}" \
+        render_stub "$stub" "$label" "$want_file" "${STUB_JOBS[@]}" \
             || { STUB_STATE="error:render"; return; }
-        want_blob="$(git hash-object "$want_file")"
-        want_b64="$(base64 -w0 < "$want_file")"
     fi
+    want_blob="$(git hash-object "$want_file")"
+    want_b64="$(base64 -w0 < "$want_file")"
 
     local deployed verb title current="" rc
     deployed="$(workflow_blob "$repo" "${STUB_PATH##*/}" "$db")"; rc=$?
@@ -612,7 +615,7 @@ ensure_stub() {   # -> sets STUB_STATE, PR_URL, STUB_NOTE
     if [ -n "$PR_URL" ]; then STUB_STATE="${pending}updated"; return; fi
     if [ "$verb" = sync ]; then
         PR_URL="$(gh pr create --repo "$repo" --base "$db" --head "$BRANCH" --title "$title" \
-            --body "$SYNC_BODY${label:+$OVERRIDE_NOTE}${STUB_NOTE:+$REFUSED_NOTE}" 2>&1 | grep -oE 'https://[^ ]+' | head -1)"
+            --body "${SYNC_BODY/post-commit.yml/${stub##*/}}${label:+$OVERRIDE_NOTE}${STUB_NOTE:+$REFUSED_NOTE}" 2>&1 | grep -oE 'https://[^ ]+' | head -1)"
         [ -n "$PR_URL" ] && STUB_STATE="sync-created" || STUB_STATE="error:pr"
     else
         PR_URL="$(gh pr create --repo "$repo" --base "$db" --head "$BRANCH" --title "$title" \
@@ -726,16 +729,19 @@ ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STAT
 # The branch a sync starts from, is compared with and goes to. It is develop once
 # develop holds a version 2 policy: the trunk then takes promotions only, and a
 # commit made there would have to be merged back. Everywhere else, the default
-# branch. A failed read is not "no policy": it could send a sync to the trunk.
+# branch, whose own policy counts when develop has none. A failed read is not "no
+# policy": it could send a sync to the trunk, or the stub of the other version.
 sync_branch() {   # sync_branch <owner/repo> <default-branch> -> SYNC_BASE, FLOW_VERSION ("" without a policy); rc 1 lookup failed
-    local json
+    local json ref
     SYNC_BASE="$2"; FLOW_VERSION=""
-    if json="$(gh api "repos/$1/contents/.github/flow-policy.json?ref=develop" 2>"$WORKDIR/sync-branch.err")"; then
-        FLOW_VERSION="$(printf '%s' "$json" | jq -r .content | base64 -d 2>/dev/null | jq -c .version 2>/dev/null)" || return 1
-        [ "$FLOW_VERSION" != 2 ] || SYNC_BASE=develop
-        return 0
-    fi
-    grep -q 'HTTP 404' "$WORKDIR/sync-branch.err"
+    for ref in develop "$2"; do
+        if json="$(gh api "repos/$1/contents/.github/flow-policy.json?ref=$ref" 2>"$WORKDIR/sync-branch.err")"; then
+            FLOW_VERSION="$(printf '%s' "$json" | jq -r .content | base64 -d 2>/dev/null | jq -c .version 2>/dev/null)" || return 1
+            [ "$FLOW_VERSION" != 2 ] || SYNC_BASE="$ref"
+            return 0
+        fi
+        grep -q 'HTTP 404' "$WORKDIR/sync-branch.err" || return 1
+    done
 }
 
 # The sync open on a branch of this repository. --head matches a branch NAME,
