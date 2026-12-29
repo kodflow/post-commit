@@ -44,6 +44,6 @@ jobs:
     permissions:
       pull-requests: write
     steps:
-      - uses: kodflow/post-commit/block-merge@3f12265f15b9ca4b2543e63978c447ba1dc27516  # 2026-12-28
+      - uses: kodflow/post-commit/block-merge@eb7ec5edfffb1f309ab5cf12af4d9350c7d035fc  # 2026-12-29
         with:
           report: ${{ needs['post-commit'].outputs.report }}
