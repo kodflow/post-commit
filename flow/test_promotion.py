@@ -507,6 +507,9 @@ class UnlockedTests(PromotionCase):
         for parents in ([TRUNK], [HEAD, TRUNK], ["2" * 40, HEAD], [TRUNK, "2" * 40]):
             self.api.trial["parents"] = [{"sha": item} for item in parents]
             self.assertEqual(self.settle().reason, "mergeability-pending")
+        # GitHub is computing it again.
+        self.api.pr["merge_commit_sha"] = None
+        self.assertEqual(self.settle().reason, "mergeability-pending")
         self.assertEqual(self.writes(), [])
 
     def test_another_refusal_is_said_and_a_lost_answer_is_looked_at_again(self):

@@ -420,7 +420,9 @@ def land(api, facts):
     if found := source_findings(repo, facts.trunk, pr):
         return Decision(REFUSED, tuple(found))
     parents = [facts.trunk_sha, pr["head"]["sha"]]
-    trial = api.request("GET", f"repos/{repo}/git/commits/{pr['merge_commit_sha']}")
+    # Null while GitHub computes it again.
+    tested = pr.get("merge_commit_sha")
+    trial = api.request("GET", f"repos/{repo}/git/commits/{tested}") if tested else {"parents": []}
     if [item["sha"] for item in trial["parents"]] != parents:
         return Decision(WAITING, (Finding(WAITING, "mergeability-pending"),))
     try:
