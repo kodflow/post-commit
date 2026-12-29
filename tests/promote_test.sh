@@ -6,14 +6,16 @@ D="$(mktemp -d)"; trap 'rm -rf "$D"' EXIT
 OK=0; BAD=0
 cat > "$D/gh" <<'GH'
 #!/usr/bin/env bash
-# Answers from $D: run (the dispatch), job.<n> (the n-th look), pulls.
+# Answers from $D: run (the dispatch), job.<n> (the n-th look), pulls (one array a page).
 printf '%s\n' "$*" >> "$D/calls"
 jq=""; for a in "$@"; do [ "$prev" = --jq ] && jq="$a"; prev="$a"; done 2>/dev/null
 case "$*" in
     *"/dispatches "*) [ -s "$D/run" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }; jq -r "$jq" "$D/run" ;;
     *"/jobs "*) n=$(($(cat "$D/look" 2>/dev/null || echo 0) + 1)); echo "$n" > "$D/look"
         [ -s "$D/job.$n" ] || exit 1; jq -r "$jq" "$D/job.$n" ;;
-    *"/pulls?"*) [ -s "$D/pulls" ] || { echo "gh: Bad gateway (HTTP 502)" >&2; exit 1; }; jq -r "$jq" "$D/pulls" ;;
+    *"/pulls?"*) [ -s "$D/pulls" ] || { echo "gh: Bad gateway (HTTP 502)" >&2; exit 1; }
+        # gh runs the filter on each page, and reads the first alone unless told otherwise.
+        case "$*" in *--paginate*) jq -r "$jq" "$D/pulls" ;; *) jq -s '.[0]' "$D/pulls" | jq -r "$jq" ;; esac ;;
     *) echo "unmocked: $*" >&2; exit 97 ;;
 esac
 GH
@@ -36,6 +38,10 @@ run a/b
 is "prints the run" 0 "https://github.com/kodflow/post-commit/actions/runs/42"
 is "...then the promotion, through a failed look" 0 "pull request: https://x/9"
 grep -qF -- '-f ref=main -f inputs[target]=a/b' "$D/calls"; RC=$?; is "...started on main" 0 ""
+echo 1 > "$D/look"; cp "$D/job.4" "$D/job.2"; { echo '[{"number":200,"user":{"login":"someone"},"head":{"ref":"x"}}]'; cat "$D/pulls"
+  echo '[{"number":3,"html_url":"https://x/3","user":{"login":"kodflow-ci[bot]"},"head":{"ref":"promote/old"}}]'; } > "$D/pages"; mv "$D/pages" "$D/pulls"
+run a/b; is "...on whatever page it is, the latest first" 0 "pull request: https://x/9"
+RC="$(grep -cF https://x/ <<< "$OUT")"; is "...and only that one" 1 ""
 fresh; job 1 in_progress null in_progress; run a/b --ref fix/promote
 is "nothing open any more" 0 "already merged or closed"
 grep -qF -- '-f ref=fix/promote ' "$D/calls"; RC=$?; is "--ref starts a repair branch" 0 ""

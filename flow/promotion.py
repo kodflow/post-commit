@@ -76,6 +76,7 @@ class Facts:
     landed: bool = False
     policy: dict = None
     policy_errors: tuple = ()
+    since: datetime = None     # the last opening
     in_develop: bool = False   # develop can reach the promoted commit
     # The latest pull_request run of each workflow on this promotion, by path;
     # each one carries its jobs under "jobs".
@@ -303,7 +304,7 @@ def read_facts(api, repo, number):
     since = max(datetime.fromisoformat(item["created_at"]) for item in [
         pr, *(event for event in api.pages(f"repos/{repo}/issues/{number}/events") if event["event"] == "reopened")])
     landed = [item["sha"] for item in tip.get("parents", ())] == [pr["base"]["sha"], commit]
-    return Facts(repo, trunk, pr, trunk_sha=tip["sha"], landed=landed, policy=policy,
+    return Facts(repo, trunk, pr, trunk_sha=tip["sha"], landed=landed, since=since, policy=policy,
                  policy_errors=errors, in_develop=reachable_from_develop(api, repo, commit),
                  runs=latest_runs(api, repo, pr, since))
 
