@@ -417,6 +417,8 @@ def land(api, facts):
     """
     repo = facts.repo
     pr = api.request("GET", f"repos/{repo}/pulls/{facts.pr['number']}")
+    if pr.get("merged"):
+        return Decision(MERGED)
     if found := source_findings(repo, facts.trunk, pr):
         return Decision(REFUSED, tuple(found))
     parents = [facts.trunk_sha, pr["head"]["sha"]]

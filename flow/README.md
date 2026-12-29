@@ -136,10 +136,12 @@ which the daily run repairs without a copy.
    policy and every file its `managed_files` pins back on the trunk **and** on
    `develop`: the version 1 controller skips a repository whose `develop` holds
    version 2, and its rules would then wait for ever.
-3. Only then, put the saved rules back: set the disabled rulesets to `active`,
-   and `PUT repos/{repo}/rulesets/{id}` the saved copy of those that were excluded
-   from a branch.
-4. For each branch under `branch_protection` in the saved copy, `PUT
+3. Only then, put the former rules back, from every saved comment of the enrolment
+   pull request: the first, and those of the rules that appeared later. Each
+   ruleset they hold was active: set it to `active` if it is now disabled, or
+   `PUT repos/{repo}/rulesets/{id}` its saved copy if a branch was excluded from
+   it. No other ruleset changes: the `promotion-*` ones stay disabled.
+4. For each branch under `branch_protection` in any of these comments, `PUT
    repos/{repo}/branches/{branch}/protection` with its `protection` object, as it
    is; when its `required_signatures` is true, `POST` to
    `repos/{repo}/branches/{branch}/protection/required_signatures`.

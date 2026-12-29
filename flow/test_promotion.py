@@ -493,15 +493,19 @@ class UnlockedTests(PromotionCase):
         self.assertEqual((decision.outcome, decision.reason), (REFUSED, "trunk-moved"))
         self.assertEqual((self.api.trunk_sha, self.api.statuses[0]["state"]), ("2" * 40, "failure"))
 
-    def test_a_promotion_closed_at_the_last_moment_is_not_landed(self):
-        request = self.api.request
-        def closing(method, endpoint, payload=None):
-            if "/rules/" in endpoint:
-                self.api.pr.update(state="closed")
-            return request(method, endpoint, payload)
-        self.api.request = closing
-        self.assertEqual(self.settle().reason, "pull-request-closed")
-        self.assertEqual(self.writes(), [])
+    def test_a_promotion_closed_or_merged_at_the_last_moment_is_not_landed(self):
+        for merged, outcome, reason in ((False, REFUSED, "pull-request-closed"), (True, MERGED, "merged")):
+            self.api = FakeGitHub()
+            self.api.locked = False
+            request = self.api.request
+            def closing(method, endpoint, payload=None, api=self.api, request=request, merged=merged):
+                if "/rules/" in endpoint:
+                    api.pr.update(state="closed", merged=merged)
+                return request(method, endpoint, payload)
+            self.api.request = closing
+            decision = self.settle()
+            self.assertEqual((decision.outcome, decision.reason), (outcome, reason))
+            self.assertEqual(self.writes(), [])
 
     def test_a_trial_merge_of_something_else_is_waited_for(self):
         for parents in ([TRUNK], [HEAD, TRUNK], ["2" * 40, HEAD], [TRUNK, "2" * 40]):

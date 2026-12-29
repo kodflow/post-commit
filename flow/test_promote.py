@@ -891,9 +891,13 @@ class CommandTests(unittest.TestCase):
         number = api.promotion()
         self.assertEqual(overdue(api, "a/b", "main", api.now + timedelta(hours=23)), [])
         self.assertEqual(overdue(api, "a/b", "main", api.now + timedelta(hours=25)), [number])
-        self.assertEqual(self.run_main(api, "overdue", "a/b", "main")[0], int(datetime.now(timezone.utc) - START > timedelta(days=1)))
-        api.pulls[number]["state"] = "closed"
-        self.assertEqual(self.run_main(api, "overdue", "a/b", "main")[0], 0)
+        opened = datetime.fromisoformat(api.pulls[number]["created_at"])
+        with patch.object(promote, "datetime", wraps=datetime) as clock:
+            for age, code in ((timedelta(days=1), 0), (timedelta(days=1, seconds=1), 1)):
+                clock.now.return_value = opened + age
+                self.assertEqual(self.run_main(api, "overdue", "a/b", "main")[0], code)
+            api.pulls[number]["state"] = "closed"
+            self.assertEqual(self.run_main(api, "overdue", "a/b", "main")[0], 0)
 
 
 if __name__ == "__main__":
