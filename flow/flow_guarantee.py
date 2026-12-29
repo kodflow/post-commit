@@ -23,6 +23,8 @@ policy is on main) it reads the installed state and makes sure that:
 Where GitHub refuses rulesets for the repository's plan, the rest is still
 guaranteed and the result says "rules": "unavailable:plan".
 
+A repository on the version 2 policy gets the rules of rules.py instead.
+
 Default is a dry run that reports drift; --check exits non-zero on drift;
 --apply repairs it. Unrelated rulesets and settings are left alone.
 """
@@ -35,6 +37,9 @@ from pathlib import Path
 from flow_api import APIError, GitHub, plan_refuses_rules, reconcile_rules, repository_name
 from flow_controller import contents
 from flow_policy import validate_policy
+from promotion import on_version_2
+from public_log import PublicLog, kind
+from rules import reconcile
 
 
 POLICY_PATH = ".github/flow-policy.json"
@@ -127,7 +132,13 @@ class Journal:
 def guarantee(api, repo, *, apply=False):
     repository_name(repo)
     metadata = api.request("GET", f"repos/{repo}")
-    if metadata.get("archived") or metadata.get("fork"):
+    if metadata.get("archived"):
+        return {"state": "skipped-archived-or-fork"}
+    # Version 2 has its own rules, and the ones below would undo them. main may
+    # still hold the version 1 policy, while the repository is being enrolled.
+    if on_version_2(api, repo) or on_version_2(api, repo, "HEAD"):
+        return reconcile(api, repo, metadata["default_branch"], apply=apply)
+    if metadata.get("fork"):
         return {"state": "skipped-archived-or-fork"}
     if metadata.get("default_branch") != "main":
         raise ValueError(f"{repo}: main must remain the default branch")
@@ -202,32 +213,42 @@ def main(argv=None):
     registry = json.loads(Path(args.registry).read_text())
     targets = args.targets or sorted(registry["projects"])
     original = os.environ.get("GH_TOKEN")
-    failed = False
+    failed, log = False, PublicLog("python3 flow/flow_guarantee.py")
     for repo in targets:
         api = None
         try:
             repository_name(repo)
-            if repo not in registry["projects"]:
-                raise ValueError("project profile not registered")
             key = "FLEET_TOKEN_" + repo.split("/")[0].upper().replace("-", "_")
             if os.environ.get(key):
                 os.environ["GH_TOKEN"] = os.environ[key]
             api = Journal(GitHub())
+            if log.public:
+                log.see(repo, api.request("GET", f"repos/{repo}"))
+            # A version 2 policy is an enrolment of its own: no profile.
+            if repo not in registry["projects"] and not on_version_2(api, repo, "HEAD"):
+                raise ValueError("project profile not registered")
             result = guarantee(api, repo, apply=args.apply)
-            if result["state"] == "producers-pending" or (args.check and result["state"] == "drift"):
+            if result["state"] in ("producers-pending", "blocked") or (args.check and result["state"] == "drift"):
                 failed = True
-            print(json.dumps({"repository": repo, **result}))
+            log.record({"repository": repo, **result})
         except (APIError, ValueError, KeyError, TypeError, OSError) as error:
             failed = True
-            report = {"repository": repo, "error": str(error)}
+            report = {"repository": repo, "error": str(error), "kind": kind(error)}
             if api is not None and api.applied:
                 report["applied_before_error"] = api.applied
-            print(json.dumps(report))
+            log.record(report)
+        except Exception as error:
+            # A traceback would quote the repository in the public log.
+            if not log.public:
+                raise
+            failed = True
+            log.record({"repository": repo, "error": str(error), "kind": kind(error)})
         finally:
             if original is None:
                 os.environ.pop("GH_TOKEN", None)
             else:
                 os.environ["GH_TOKEN"] = original
+    log.close()
     return int(failed)
 
 

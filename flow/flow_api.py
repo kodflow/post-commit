@@ -29,8 +29,11 @@ class GitHub:
             match = re.search(rb"HTTP (\d{3})", result.stderr)
             body = result.stdout.decode("utf-8", "replace")
             try:
-                message = json.loads(body).get("message", "")
-            except (ValueError, AttributeError):
+                answer = json.loads(body)
+                # GraphQL says what it refuses in a 200, for which gh names no status.
+                message = answer.get("message") or "; ".join(
+                    ": ".join(filter(None, (item.get("type"), item.get("message")))) for item in answer.get("errors", ()))
+            except (ValueError, AttributeError, TypeError):
                 message = ""
             raise APIError(endpoint, int(match[1]) if match else None, body=body,
                            message=message if isinstance(message, str) else "")

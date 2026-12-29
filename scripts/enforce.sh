@@ -46,6 +46,9 @@
 #             against the pinned schema and writes the PR body's semantic diff;
 #             what a person must fix is `refused` with a warning, never forced.
 #
+# In a repository whose develop holds a version 2 flow policy, "the default
+# branch" above reads "develop" for 1, 3 and 4: the trunk takes promotions only.
+#
 # All four are idempotent; re-running never duplicates a PR or a ruleset.
 # Re-run after the stub PR merges to put the ruleset on: until then the repo
 # is reported as `deferred:stub-not-merged`.
@@ -163,7 +166,67 @@ use_owner_token() {   # use_owner_token <owner[/repo]>: export GH_TOKEN for that
 # skipped part of the fleet must not read as a clean pass.
 FLEET_ERRORS=()
 
+# This repository's Actions logs and summaries are public. There, a repository
+# that is not known to be public is worked on in silence: what it prints goes to
+# a file that is deleted, what it adds to the tables and to the errors is turned
+# into states, which hold no name, no pull request and no text from GitHub. By
+# hand nothing is hidden. conceal opens a repository's turn, reveal closes it.
+PUBLIC_LOG=false; [ "${GITHUB_ACTIONS:-}" = true ] && PUBLIC_LOG=true
+CONCEALED=""; CONCEALED_COUNT=0; CONCEALED_STATES=()
+
+conceal() {   # conceal <owner/repo>
+    $PUBLIC_LOG || return 0
+    [ "$(use_owner_token "$1" 2>/dev/null && gh api "repos/$1" --jq .visibility 2>/dev/null)" = public ] && return 0
+    CONCEALED="$1"; CONCEALED_COUNT=$((CONCEALED_COUNT + 1))
+    CONCEALED_FROM=("${#ROWS[@]}" "${#RT_ROWS[@]}" "${#CR_ROWS[@]}" "${#FLEET_ERRORS[@]}")
+    exec 3>&1 4>&2 > "$WORKDIR/concealed" 2>&1
+}
+
+state_only() {   # state_only <state>: its fixed words, without the detail some states end with
+    [[ "$1" =~ ^[a-z-]+(:[a-z-]+)? ]] && printf '%s' "${BASH_REMATCH[0]}"
+}
+
+reveal() {
+    [ -n "$CONCEALED" ] || return 0
+    local row stub rule state message owner="${CONCEALED%%/*}"
+    exec 1>&3 2>&4 3>&- 4>&-
+    grep -q ' flow=needs-profile$' "$WORKDIR/concealed" && CONCEALED_STATES+=("flow=needs-profile")
+    for row in "${ROWS[@]:${CONCEALED_FROM[0]}}"; do
+        IFS=$'\t' read -r _ _ stub rule _ <<< "$row"
+        CONCEALED_STATES+=("stub=$(state_only "$stub")")
+        [ "$rule" = - ] || CONCEALED_STATES+=("rule=$(state_only "$rule")")
+    done
+    for row in "${RT_ROWS[@]:${CONCEALED_FROM[1]}}"; do
+        IFS=$'\t' read -r _ state _ <<< "$row"; CONCEALED_STATES+=("runner-template-stubs=$(state_only "$state")")
+    done
+    for row in "${CR_ROWS[@]:${CONCEALED_FROM[2]}}"; do
+        IFS=$'\t' read -r _ state _ <<< "$row"; CONCEALED_STATES+=("coderabbit=$(state_only "$state")")
+    done
+    for row in "${!FLEET_ERRORS[@]}"; do
+        [ "$row" -ge "${CONCEALED_FROM[3]}" ] || continue
+        message="${FLEET_ERRORS[$row]#*: }"
+        case "$message" in *error:*) message="${message%%error:*}$(state_only "error:${message#*error:}")" ;; esac
+        FLEET_ERRORS[row]="a repository of $owner, not named: $message"
+    done
+    ROWS=("${ROWS[@]:0:${CONCEALED_FROM[0]}}")
+    RT_ROWS=("${RT_ROWS[@]:0:${CONCEALED_FROM[1]}}")
+    CR_ROWS=("${CR_ROWS[@]:0:${CONCEALED_FROM[2]}}")
+    CONCEALED=""
+}
+
+count_states() {   # count_states <state...>: "a 2, b 1"
+    printf '%s\n' "$@" | sort | uniq -c | awk '{ printf "%s%s %s", sep, $2, $1; sep = ", " } END { print "" }'
+}
+concealed_line() {
+    echo "not named, private or unreadable: $CONCEALED_COUNT ($(count_states "${CONCEALED_STATES[@]}"))"
+}
+
 FLOW=false; APPLY=false; AUDIT=false; SELFTEST=false; REPORT=""; TARGETS=(); ALL=false; LISTED=()
+
+# --all lists as it is read, wherever --audit stands on the line. An audit
+# accounts for every repository, forks and empty ones included; the other runs
+# leave those alone.
+for arg in "$@"; do [ "$arg" = --audit ] && AUDIT=true; done
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -184,7 +247,7 @@ while [ $# -gt 0 ]; do
                     # failed listing (401, 403, a 5xx) is an empty list, and
                     # the owner would be skipped without a word.
                     if ! listing="$(gh api --paginate installation/repositories \
-                            --jq '.repositories[] | select(.archived==false and .fork==false) | .full_name')"; then
+                            --jq ".repositories[] | select(.archived==false and (.fork==false or $AUDIT)) | .full_name")"; then
                         echo "::error::cannot list the repositories of the $o installation" >&2
                         FLEET_ERRORS+=("$o: installation repositories unreadable")
                         continue
@@ -194,14 +257,18 @@ while [ $# -gt 0 ]; do
                 done
                 shift; continue
             fi
-            OWNER="$(gh api user --jq .login)"
-            mapfile -t ORGS < <(gh api user/orgs --jq '.[].login')
-            LISTED=("$OWNER" "${ORGS[@]}")
-            for o in "$OWNER" "${ORGS[@]}"; do
-                while IFS= read -r r; do TARGETS+=("$r"); done < <(
-                    gh repo list "$o" --limit 1000 --json nameWithOwner,isArchived,isFork,defaultBranchRef \
-                        --jq '.[] | select(.isArchived==false and .isFork==false and .defaultBranchRef!=null) | .nameWithOwner')
-            done ;;
+            # As above: a listing that fails is said, never read as an empty one.
+            OWNER="$(gh api user --jq .login)" || { echo "cannot tell whose repositories to list" >&2; exit 2; }
+            orgs="$(gh api --paginate user/orgs --jq '.[].login')" || { orgs=""; FLEET_ERRORS+=("organizations: list unreadable"); }
+            while IFS= read -r o; do
+                [ -n "$o" ] || continue
+                if ! listing="$(gh repo list "$o" --limit 1000 --json nameWithOwner,isArchived,isFork,defaultBranchRef \
+                        --jq ".[] | select(.isArchived==false and ($AUDIT or (.isFork==false and .defaultBranchRef!=null))) | .nameWithOwner")"; then
+                    FLEET_ERRORS+=("$o: repositories unreadable"); continue
+                fi
+                while IFS= read -r r; do [ -n "$r" ] && TARGETS+=("$r"); done <<< "$listing"
+                LISTED+=("$o")
+            done <<< "$OWNER"$'\n'"$orgs" ;;
         -*) echo "unknown option: $1" >&2; exit 2 ;;
         *) TARGETS+=("$1") ;;
     esac
@@ -212,7 +279,8 @@ $SELFTEST || [ "${#TARGETS[@]}" -gt 0 ] || [ "${#FLEET_ERRORS[@]}" -gt 0 ] || { 
 STUB_B64="$(base64 -w0 < "$STUB_FILE")"
 STUB_BLOB="$(git hash-object "$STUB_FILE")"
 WORKDIR="$(mktemp -d)"
-trap 'rm -rf "$WORKDIR"' EXIT
+# A run that dies during a silent turn still says so.
+trap '[ -z "$CONCEALED" ] || echo "::error::stopped on a repository of ${CONCEALED%%/*}, not named; run it by hand to see why" >&4; rm -rf "$WORKDIR"' EXIT
 # Real newlines, not `\n`. `gh pr create --body` takes this string literally, so
 # the escapes that used to be here reached the pull request as the two
 # characters backslash and n — every sync body on the fleet rendered as one
@@ -472,14 +540,10 @@ ensure_stub() {   # -> sets STUB_STATE, PR_URL, STUB_NOTE
     # copy of the stub as it was when the PR was opened, and a stub that moved
     # since (kitsunium/sdk#345, which would have taken merge_group back out)
     # must not be left for someone to merge.
-    # --head matches a branch NAME, whoever's it is: a fork's pull request from
-    # its own chore/post-commit would come back too. Only one whose head is in
-    # this repository is ours to update or close.
     local pr_branch="" b lookup=ok
     for b in "$BRANCH" "${LEGACY_BRANCHES[@]}"; do
-        PR_URL="$(gh pr list --repo "$repo" --head "$b" --state open --json url,isCrossRepository \
-                    --jq '[.[] | select(.isCrossRepository | not)][0].url // empty' 2>/dev/null)" \
-            || { lookup=failed; PR_URL=""; break; }
+        find_sync "$repo" "$b" || { lookup=failed; PR_URL=""; break; }
+        PR_URL="$FOUND_PR"
         [ -n "$PR_URL" ] && { pr_branch="$b"; break; }
     done
 
@@ -510,11 +574,16 @@ ensure_stub() {   # -> sets STUB_STATE, PR_URL, STUB_NOTE
         onbranch="$(workflow_blob "$repo" "${STUB_PATH##*/}" "$target")"; rc=$?
         [ "$rc" -eq 2 ] && { STUB_STATE="error:read"; return; }
         [ "$verb" = sync ] && pending="stale:pr-" || pending="pr-open:"
-        if [ "$onbranch" = "$want_blob" ]; then
+        if [ "$onbranch" = "$want_blob" ] && ! misplaced; then
             [ "$verb" = sync ] && STUB_STATE="stale:pr-open" || STUB_STATE="pr-open"
             return
         fi
         if ! $APPLY; then STUB_STATE="${pending}would-update"; return; fi
+        if [ "$FLOW_VERSION" = 2 ] || misplaced; then
+            if [ -z "${3:-}" ] && close_replaced "$repo" "$PR_URL"; then ensure_stub "$repo" "$db" replaced
+            else STUB_STATE="error:close"; fi
+            return
+        fi
     else
         if ! $APPLY; then
             [ "$verb" = sync ] && STUB_STATE="stale:would-sync" || STUB_STATE="would-open-pr"
@@ -604,11 +673,8 @@ ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STAT
 
     # A failed lookup is not "no pull request": read as one, it would open a
     # second sync next to the first.
-    # Same-repository only, as for the gate's sync: --head matches a fork's
-    # branch of the same name too.
-    RT_PR="$(gh pr list --repo "$repo" --head "$RT_BRANCH" --state open --json url,isCrossRepository \
-               --jq '[.[] | select(.isCrossRepository | not)][0].url // empty' 2>/dev/null)" \
-        || { RT_STATE="error:pr-lookup"; RT_PR=""; return; }
+    find_sync "$repo" "$RT_BRANCH" || { RT_STATE="error:pr-lookup"; return; }
+    RT_PR="$FOUND_PR"
 
     if [ "${#drift[@]}" -eq 0 ]; then
         # Current on the default branch, and a sync still open: its branch
@@ -628,6 +694,7 @@ ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STAT
         return
     fi
 
+    if [ -n "$RT_PR" ] && misplaced; then replace_rt "$@"; return; fi
     if [ -z "$RT_PR" ]; then
         sha="$(gh api "repos/$repo/git/ref/heads/$db" --jq .object.sha 2>/dev/null)" || { RT_STATE="error:no-sha"; return; }
         gh api "repos/$repo/git/refs" -X POST -f ref="refs/heads/$RT_BRANCH" -f sha="$sha" >/dev/null 2>&1 \
@@ -642,6 +709,7 @@ ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STAT
         [ "$rc" -eq 2 ] && { RT_STATE="error:read:$name@$RT_BRANCH"; return; }
         [ "$onbranch" = "$want" ] && continue
         [ -n "$onbranch" ] && args=(-f "sha=$onbranch")
+        if [ -n "$RT_PR" ] && [ "$FLOW_VERSION" = 2 ]; then replace_rt "$@"; return; fi
         out="$(gh api "repos/$repo/contents/.github/workflows/$name" -X PUT \
                 -f message="ci(runner-template): sync $name with the central stub" \
                 -f content="$(base64 -w0 < "$f")" -f branch="$RT_BRANCH" "${args[@]}" 2>&1)" \
@@ -653,6 +721,51 @@ ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STAT
         --title "ci(runner-template): sync the stubs with kodflow/post-commit" \
         --body-file "$SCRIPT_DIR/../stub/runner-template-pr-body.md" 2>&1 | grep -oE 'https://[^ ]+' | head -1)"
     [ -n "$RT_PR" ] && RT_STATE="sync-created(${drift[*]})" || RT_STATE="error:pr"
+}
+
+# The branch a sync starts from, is compared with and goes to. It is develop once
+# develop holds a version 2 policy: the trunk then takes promotions only, and a
+# commit made there would have to be merged back. Everywhere else, the default
+# branch. A failed read is not "no policy": it could send a sync to the trunk.
+sync_branch() {   # sync_branch <owner/repo> <default-branch> -> SYNC_BASE, FLOW_VERSION ("" without a policy); rc 1 lookup failed
+    local json
+    SYNC_BASE="$2"; FLOW_VERSION=""
+    if json="$(gh api "repos/$1/contents/.github/flow-policy.json?ref=develop" 2>"$WORKDIR/sync-branch.err")"; then
+        FLOW_VERSION="$(printf '%s' "$json" | jq -r .content | base64 -d 2>/dev/null | jq -c .version 2>/dev/null)" || return 1
+        [ "$FLOW_VERSION" != 2 ] || SYNC_BASE=develop
+        return 0
+    fi
+    grep -q 'HTTP 404' "$WORKDIR/sync-branch.err"
+}
+
+# The sync open on a branch of this repository. --head matches a branch NAME,
+# whoever's it is: a fork's pull request from a branch of the same name is not ours
+# to update or close.
+find_sync() {   # find_sync <owner/repo> <branch> -> FOUND_PR ("" when none), FOUND_BASE; rc 1 lookup failed
+    FOUND_PR=""; FOUND_BASE=""
+    FOUND_PR="$(gh pr list --repo "$1" --head "$2" --state open --json url,isCrossRepository,baseRefName \
+        --jq '[.[] | select(.isCrossRepository | not)][0] // empty | "\(.url) \(.baseRefName)"' 2>/dev/null)" || return 1
+    FOUND_BASE="${FOUND_PR##* }"; FOUND_PR="${FOUND_PR%% *}"
+}
+
+# Opening a pull request starts the quick CI of a version 2 repository; a push or a
+# change of base does not. So a sync there is never touched: one that is behind, or
+# on another base than the one asked, is closed, and a new one opened. A run cut
+# short in between leaves no open sync, and the next one opens it.
+# On version 1, the controller moves a sync to develop and merges it there: that
+# base is left alone.
+misplaced() { [ "$FOUND_BASE" != "$SYNC_BASE" ] && [ "$FLOW_VERSION" != 1 ]; }   # of the last find_sync
+close_replaced() {   # close_replaced <owner/repo> <pr-url>
+    gh pr close "$2" --repo "$1" --delete-branch \
+        --comment "Replaced by kodflow/post-commit's enforce: a new pull request starts the checks that a push or a change of base does not." \
+        >/dev/null 2>&1
+}
+# One attempt: a closed sync that is still listed is an error, not a loop.
+replace_rt() {   # replace_rt <arguments of ensure_rt_stubs>
+    if [ -z "${3:-}" ] && close_replaced "$1" "$RT_PR"; then ensure_rt_stubs "$1" "$2" replaced; else RT_STATE="error:close"; fi
+}
+replace_cr() {   # replace_cr <arguments of ensure_coderabbit>
+    if [ -z "${3:-}" ] && close_replaced "$1" "$CR_PR"; then ensure_coderabbit "$1" "$2" replaced; else CR_STATE="error:close"; fi
 }
 
 # --- CodeRabbit ---------------------------------------------------------------
@@ -711,9 +824,8 @@ ensure_coderabbit() {   # ensure_coderabbit <owner/repo> <default-branch> -> CR_
     for f in .coderabbit.local.yaml .coderabbit.yaml; do [ -f "$d/plan/write/$f" ] && names+=("$f"); done
     while IFS= read -r f; do [ -n "$f" ] && del+=("$f"); done < "$d/plan/delete"
 
-    CR_PR="$(gh pr list --repo "$repo" --head "$CR_BRANCH" --state open --json url,isCrossRepository \
-               --jq '[.[] | select(.isCrossRepository | not)][0].url // empty' 2>/dev/null)" \
-        || { CR_STATE="error:pr-lookup"; CR_PR=""; return; }
+    find_sync "$repo" "$CR_BRANCH" || { CR_STATE="error:pr-lookup"; return; }
+    CR_PR="$FOUND_PR"
 
     if [ "$kind" = present ]; then
         if [ -z "$CR_PR" ]; then CR_STATE="present"; return; fi
@@ -730,11 +842,15 @@ ensure_coderabbit() {   # ensure_coderabbit <owner/repo> <default-branch> -> CR_
         return
     fi
 
+    if [ -n "$CR_PR" ] && misplaced; then replace_cr "$@"; return; fi
     if [ -z "$CR_PR" ]; then
-        # No sync open, so the branch must not exist: one that does was left
-        # behind by hand (enforce closes its own with --delete-branch) and may
-        # carry anything. It is never reused for a new pull request.
+        # No sync open, so the branch must not exist. One that does was left by a
+        # run cut short, or by a person, and may carry anything: it is made again
+        # when it changes nothing but the files of a sync, and kept otherwise.
         sha="$(gh api "repos/$repo/git/ref/heads/$db" --jq .object.sha 2>/dev/null)" || { CR_STATE="error:no-sha"; return; }
+        if [ "$(gh api "repos/$repo/compare/$db...$CR_BRANCH" --jq '.files | map(.filename, .previous_filename // empty) - [".coderabbit.yaml", ".coderabbit.local.yaml", ".coderabbit.yml"] | length' 2>/dev/null)" = 0 ]; then
+            gh api "repos/$repo/git/refs/heads/$CR_BRANCH" -X DELETE >/dev/null 2>&1
+        fi
         if ! gh api "repos/$repo/git/refs" -X POST -f ref="refs/heads/$CR_BRANCH" -f sha="$sha" >/dev/null 2>&1; then
             if gh api "repos/$repo/git/refs/heads/$CR_BRANCH" >/dev/null 2>&1; then
                 CR_STATE="error:stale-branch"
@@ -757,6 +873,7 @@ ensure_coderabbit() {   # ensure_coderabbit <owner/repo> <default-branch> -> CR_
             .coderabbit.local.yaml) msg="ci(coderabbit): keep this repository's own settings in .coderabbit.local.yaml" ;;
             *) msg="ci(coderabbit): render .coderabbit.yaml from the central template" ;;
         esac
+        if [ -n "$CR_PR" ] && [ "$FLOW_VERSION" = 2 ]; then replace_cr "$@"; return; fi
         out="$(gh api "repos/$repo/contents/$f" -X PUT -f message="$msg" \
                 -f content="$(base64 -w0 < "$d/plan/write/$f")" -f branch="$CR_BRANCH" "${args[@]}" 2>&1)" \
             || { CR_STATE="error:put:$f:${out:0:60}"; return; }
@@ -766,6 +883,7 @@ ensure_coderabbit() {   # ensure_coderabbit <owner/repo> <default-branch> -> CR_
         cr_get "$repo" "$f" "$CR_BRANCH" "$d/branch/$f"; rc=$?
         [ "$rc" -eq 2 ] && { CR_STATE="error:read:$f@$CR_BRANCH"; return; }
         [ "$rc" -eq 1 ] && continue
+        if [ -n "$CR_PR" ] && [ "$FLOW_VERSION" = 2 ]; then replace_cr "$@"; return; fi
         out="$(gh api "repos/$repo/contents/$f" -X DELETE \
                 -f message="ci(coderabbit): drop $f, superseded by the rendered .coderabbit.yaml" \
                 -f sha="$(cat "$d/branch/$f.sha")" -f branch="$CR_BRANCH" 2>&1)" \
@@ -1057,11 +1175,29 @@ PY
     [ "$t_fail" -eq 0 ]; exit $?
 fi
 
+# Whether the flow keeps the rules of a repository: it has a version 1 profile,
+# or its default branch holds a version 2 policy. A failed read is reported and
+# reads as no.
+on_flow() {   # on_flow <registry> <owner/repo> <default-branch>
+    local raw
+    python3 -c 'import json,sys; sys.exit(sys.argv[2] not in json.load(open(sys.argv[1]))["projects"])' "$1" "$2" && return 0
+    if ! raw="$(gh api "repos/$2/contents/.github/flow-policy.json?ref=$3" --jq .content 2>"$WORKDIR/on-flow.err")"; then
+        # The audit reports this one itself, without a private name.
+        $AUDIT || grep -q 'HTTP 404' "$WORKDIR/on-flow.err" || FLEET_ERRORS+=("$2: flow policy unreadable")
+        return 1
+    fi
+    [ "$(printf '%s' "$raw" | base64 -d 2>/dev/null | jq -r '.version' 2>/dev/null)" = 2 ]
+}
+
 report_fleet_errors() {   # -> 1 when part of the fleet was not looked at
     [ "${#FLEET_ERRORS[@]}" -gt 0 ] || return 0
     echo ""
     echo "not looked at, or in error: ${#FLEET_ERRORS[@]}"
     printf '  %s\n' "${FLEET_ERRORS[@]}"
+    case "${FLEET_ERRORS[*]}" in *", not named: "*)
+        echo "names and details, by hand outside Actions: bash scripts/enforce.sh$($AUDIT && echo ' --audit')$($FLOW && echo ' --flow') --all"
+        $APPLY && echo "(without --apply it writes nothing; an error on a write needs --apply to show again)" ;;
+    esac
     return 1
 }
 
@@ -1071,44 +1207,98 @@ report_fleet_errors() {   # -> 1 when part of the fleet was not looked at
 # through a red status and the whole thing is advice. And GitHub refuses
 # rulesets outright on a private repository in a Free-plan org, so there the
 # status can run but can never be required. Both cases print here.
+#
+# STATE says where the repository stands with the develop then promotion model:
+#   enrolled       its default branch holds a valid .github/flow-policy.json,
+#                  of version 1 or 2
+#   not-locked     the same, but GitHub refuses rules on it
+#   not-enrolled   no policy there, or one that is refused (the line says why)
+#   empty          no commit yet
+#   security-fork  the private fork of a security advisory: no CI runs there
+#   error:*        this run could not tell; it exits 1
+#
+# This repository's Actions logs are public. There the audit names public
+# repositories only and counts the others, whose visibility is unknown included.
+flow_state() {   # flow_state <owner/repo> <default-branch> -> FLOW_STATE, FLOW_NOTE
+    local raw reason
+    FLOW_NOTE=""
+    if ! raw="$(gh api "repos/$1/contents/.github/flow-policy.json?ref=$2" --jq .content 2>"$WORKDIR/flow-state.err")"; then
+        if grep -q 'HTTP 404' "$WORKDIR/flow-state.err"; then FLOW_STATE="not-enrolled"; else FLOW_STATE="error:read"; fi
+        return
+    fi
+    if ! reason="$(printf '%s' "$raw" | python3 "$SCRIPT_DIR/../flow/promotion.py" check-policy "$2" 2>&1)"; then
+        FLOW_STATE="not-enrolled"; FLOW_NOTE="policy refused: $reason"; return
+    fi
+    FLOW_STATE="enrolled"
+}
+
 if $AUDIT; then
-    printf '%-40s %-8s %-10s %-12s %s\n' REPOSITORY VISIBLE WORKFLOW REQUIRED BYPASS
+    audit_row() {   # audit_row <repo> <visible> <workflow> <required> <bypass> <state> [note]
+        AUDIT_STATES+=("$6")
+        if $hidden; then HIDDEN_STATES+=("$6"); return; fi
+        printf '%-40s %-8s %-10s %-12s %-14s %s%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "${7:+ [$7]}"
+    }
+    audit_error() {   # audit_error <repo> <message>: never the name of a hidden one
+        if $hidden; then FLEET_ERRORS+=("a repository of ${1%%/*}, not named: $2"); else FLEET_ERRORS+=("$1: $2"); fi
+    }
+    AUDIT_STATES=(); HIDDEN_STATES=()
+    printf '%-40s %-8s %-10s %-12s %-14s %s\n' REPOSITORY VISIBLE WORKFLOW REQUIRED BYPASS STATE
     ok=0; advisory=0; total=0
     for repo in "${TARGETS[@]}"; do
+        hidden=$PUBLIC_LOG
         if ! use_owner_token "$repo"; then
-            printf '%-40s %-8s %-10s %-12s %s\n' "$repo" - no-token - -
-            FLEET_ERRORS+=("$repo: no token for its owner"); continue
+            audit_row "$repo" - no-token - - error:no-token
+            audit_error "$repo" "no token for its owner"; continue
         fi
-        db="$(gh repo view "$repo" --json defaultBranchRef --jq '.defaultBranchRef.name // empty' 2>/dev/null)"
+        vis="$(gh api "repos/$repo" --jq 'if .private then "private" else "public" end' 2>/dev/null)" || vis="-"
+        [ "$vis" = public ] && hidden=false
+        case "${repo#*/}" in *-ghsa-*) audit_row "$repo" "$vis" - - - security-fork; continue ;; esac
+        if ! db="$(gh repo view "$repo" --json defaultBranchRef --jq '.defaultBranchRef.name // empty' 2>/dev/null)"; then
+            audit_row "$repo" "$vis" - - - error:read
+            audit_error "$repo" "default branch unreadable"; continue
+        fi
         # An empty repository is listed but not counted: there is no history to
         # gate and no default branch to attach a ruleset to, so scoring it as a
         # gap invents work that does not exist.
-        [ -n "$db" ] || { printf '%-40s %-8s %-10s %-12s %s\n' "$repo" - empty - -; continue; }
+        [ -n "$db" ] || { audit_row "$repo" "$vis" - - - empty; continue; }
         total=$((total + 1))
+        flow_state "$repo" "$db"
+        [ "$FLOW_STATE" = error:read ] && audit_error "$repo" "flow policy unreadable"
         if $FLOW; then
             flow_registry="$SCRIPT_DIR/../flow/projects.json"
-            if python3 -c 'import json,sys; sys.exit(sys.argv[2] not in json.load(open(sys.argv[1]))["projects"])' "$flow_registry" "$repo"; then
-                if ! python3 "$SCRIPT_DIR/../flow/flow_guarantee.py" --registry "$flow_registry" --check -- "$repo"; then
-                    FLEET_ERRORS+=("$repo: flow guarantee drift")
-                fi
+            if on_flow "$flow_registry" "$repo" "$db"; then
+                flow_report="$(python3 "$SCRIPT_DIR/../flow/flow_guarantee.py" --registry "$flow_registry" --check -- "$repo" 2>&1)" \
+                    || audit_error "$repo" "flow guarantee drift"
+                $hidden || printf '%s\n' "$flow_report"
             else
-                FLEET_ERRORS+=("$repo: flow profile missing")
+                audit_error "$repo" "flow profile missing"
             fi
         fi
-        vis="$(gh api "repos/$repo" --jq 'if .private then "private" else "public" end' 2>/dev/null)"
-        if gh api "repos/$repo/contents/$STUB_PATH?ref=$db" --jq .content >/dev/null 2>&1 \
-           || [ "$repo" = "$SELF_REPO" ]; then wf=yes; else wf=NO; fi
-        raw="$(gh api "repos/$repo/rulesets" 2>&1)"
-        if printf '%s' "$raw" | grep -q 'Upgrade to GitHub'; then
-            req="unavailable"; byp="-"
+        unread=""; wf=yes
+        if [ "$repo" != "$SELF_REPO" ]; then
+            workflow_blob "$repo" "${STUB_PATH##*/}" "$db" >/dev/null
+            case $? in 0) ;; 1) wf=NO ;; *) wf="-"; unread="gate workflow" ;; esac
+        fi
+        if ! raw="$(gh api "repos/$repo/rulesets" 2>&1)"; then
+            byp="-"
+            if grep -q 'Upgrade to GitHub' <<< "$raw"; then
+                req="unavailable"
+                [ "$FLOW_STATE" = enrolled ] && FLOW_STATE="not-locked"
+            else req="-"; unread="rulesets"; fi
         else
             id="$(printf '%s' "$raw" | jq -r --arg n "$RULESET_NAME" '.[]|select(.name==$n)|.id' 2>/dev/null | head -1)"
             if [ -z "$id" ]; then req=NO; byp="-"
             else
                 req=yes
-                byp="$(gh api "repos/$repo/rulesets/$id" --jq '[.bypass_actors[]?]|length' 2>/dev/null)"
-                [ "$byp" = "0" ] || byp="$byp BYPASSABLE"
+                if ! byp="$(gh api "repos/$repo/rulesets/$id" --jq '[.bypass_actors[]?]|length' 2>/dev/null)"; then
+                    byp="-"; unread="rulesets"
+                elif [ "$byp" != 0 ]; then byp="$byp BYPASSABLE"; fi
             fi
+        fi
+        # Neither enforced nor a gap: this run could not tell.
+        if [ -n "$unread" ]; then
+            total=$((total - 1)); audit_error "$repo" "$unread unreadable"
+            audit_row "$repo" "$vis" "$wf" "$req" "$byp" error:read; continue
         fi
         # Three outcomes, not two. A repository GitHub refuses a ruleset on is
         # not the same failure as one where nobody created it: the first is a
@@ -1120,9 +1310,11 @@ if $AUDIT; then
         elif [ "$wf" = yes ] && [ "$req" = unavailable ]; then
             advisory=$((advisory + 1))
         fi
-        printf '%-40s %-8s %-10s %-12s %s\n' "$repo" "$vis" "$wf" "$req" "$byp"
+        audit_row "$repo" "$vis" "$wf" "$req" "$byp" "$FLOW_STATE" "$FLOW_NOTE"
     done
     echo ""
+    [ "${#AUDIT_STATES[@]}" -gt 0 ] && echo "states:   $(count_states "${AUDIT_STATES[@]}")"
+    [ "${#HIDDEN_STATES[@]}" -gt 0 ] && echo "not named, private or unreadable: $(count_states "${HIDDEN_STATES[@]}")"
     gaps=$((total - ok - advisory))
     echo "enforced: $ok / $total"
     [ "$advisory" -gt 0 ] && echo "advisory: $advisory (private repo in a Free-plan org — GitHub allows no ruleset; the gate runs and comments, nothing blocks the merge)"
@@ -1131,27 +1323,35 @@ if $AUDIT; then
     exit $?
 fi
 
-ROWS=(); RT_ROWS=(); RT_SEEN=(); CR_ROWS=()
+ROWS=(); RT_ROWS=(); CR_ROWS=()
 for err in "${FLEET_ERRORS[@]}"; do
     ROWS+=("${err%%:*}/*"$'\t'"-"$'\t'"error:listing"$'\t'"-"$'\t'"")
 done
 for repo in "${TARGETS[@]}"; do
+    reveal; conceal "$repo"
     if ! use_owner_token "$repo"; then
         ROWS+=("$repo"$'\t'"-"$'\t'"error:no-token"$'\t'"-"$'\t'""); echo "$repo: no token for its owner"
         FLEET_ERRORS+=("$repo: no token for its owner"); continue
     fi
-    db="$(gh repo view "$repo" --json defaultBranchRef --jq '.defaultBranchRef.name // empty' 2>/dev/null)"
+    if ! db="$(gh repo view "$repo" --json defaultBranchRef --jq '.defaultBranchRef.name // empty' 2>/dev/null)"; then
+        ROWS+=("$repo"$'\t'"-"$'\t'"error:read"$'\t'"-"$'\t'""); echo "$repo: default branch unreadable"
+        FLEET_ERRORS+=("$repo: default branch unreadable"); continue
+    fi
     if [ -z "$db" ]; then
         ROWS+=("$repo"$'\t'"-"$'\t'"skip:empty"$'\t'"-"$'\t'""); echo "$repo: empty, skipped"
         # An empty runner-template exists: it is not "missing", and the stubs
         # need a first commit to land on, which is a person's to make.
         if [ "${repo#*/}" = "$RT_REPO" ] && [ -d "$RT_STUB_ROOT/${repo%%/*}" ]; then
-            RT_ROWS+=("$repo"$'\t'"skip:empty"$'\t'""); RT_SEEN+=("${repo%%/*}")
+            RT_ROWS+=("$repo"$'\t'"skip:empty"$'\t'"")
             printf '%-40s runner-template-stubs=%s\n' "$repo" "skip:empty"
         fi
         continue
     fi
-    ensure_stub "$repo" "$db"
+    if ! sync_branch "$repo" "$db"; then
+        ROWS+=("$repo"$'\t'"$db"$'\t'"error:policy"$'\t'"-"$'\t'""); echo "$repo: flow policy unreadable, skipped"
+        FLEET_ERRORS+=("$repo: flow policy unreadable"); continue
+    fi
+    ensure_stub "$repo" "$SYNC_BASE"
     # The ruleset goes on only once the stub is actually on the default
     # branch. Creating it first makes `post-commit` a required status that no
     # workflow reports yet, which blocks EVERY open pull request in the
@@ -1161,22 +1361,21 @@ for repo in "${TARGETS[@]}"; do
         present|present:*|self|stale:*|sync-created) ensure_rule "$repo" ;;
         *)            RULE_STATE="deferred:stub-not-merged" ;;
     esac
-    ROWS+=("$repo"$'\t'"$db"$'\t'"$STUB_STATE${STUB_NOTE:+ ($STUB_NOTE)}"$'\t'"$RULE_STATE"$'\t'"$PR_URL")
+    ROWS+=("$repo"$'\t'"$SYNC_BASE"$'\t'"$STUB_STATE${STUB_NOTE:+ ($STUB_NOTE)}"$'\t'"$RULE_STATE"$'\t'"$PR_URL")
     printf '%-40s stub=%-16s rule=%-20s %s%s\n' "$repo" "$STUB_STATE" "$RULE_STATE" "$PR_URL" "${STUB_NOTE:+ [$STUB_NOTE]}"
     # A repository whose gate could not be read or repaired is a failed run. A
     # plan without rulesets (unavailable:plan) is not: no later run changes it.
     case "$STUB_STATE" in error:*) FLEET_ERRORS+=("$repo: stub $STUB_STATE") ;; esac
     case "$RULE_STATE" in error:*) FLEET_ERRORS+=("$repo: ruleset $RULE_STATE") ;; esac
-    ensure_rt_stubs "$repo" "$db"
+    ensure_rt_stubs "$repo" "$SYNC_BASE"
     if [ -n "$RT_STATE" ]; then
         RT_ROWS+=("$repo"$'\t'"$RT_STATE"$'\t'"$RT_PR")
         printf '%-40s runner-template-stubs=%s %s\n' "$repo" "$RT_STATE" "$RT_PR"
         case "$RT_STATE" in error:*) FLEET_ERRORS+=("$repo: runner-template stubs $RT_STATE") ;; esac
-        RT_SEEN+=("${repo%%/*}")
     fi
     if $FLOW; then
         flow_registry="$SCRIPT_DIR/../flow/projects.json"
-        if python3 -c 'import json,sys; sys.exit(sys.argv[2] not in json.load(open(sys.argv[1]))["projects"])' "$flow_registry" "$repo"; then
+        if on_flow "$flow_registry" "$repo" "$db"; then
             # The guarantee alone. The generator (flow_rollout.py) is run by
             # hand: it compares each repository with a central pin that its
             # own reviewed changes leave behind, so here it was red every day
@@ -1189,14 +1388,22 @@ for repo in "${TARGETS[@]}"; do
         else
             printf '%-40s flow=needs-profile\n' "$repo"
         fi
+        # Of a promotion nobody finished, only this run would ever speak.
+        overdue="$(python3 "$SCRIPT_DIR/../flow/promote.py" overdue "$repo" "$db")" \
+            || case "$overdue" in
+                "$repo: "*) FLEET_ERRORS+=("$overdue") ;;
+                *) FLEET_ERRORS+=("$repo: open promotions unreadable") ;;
+            esac
     fi
-    ensure_coderabbit "$repo" "$db"
+    ensure_coderabbit "$repo" "$SYNC_BASE"
     if [ -n "$CR_STATE" ]; then
         CR_ROWS+=("$repo"$'\t'"$CR_STATE"$'\t'"$CR_PR"$'\t'"$CR_NOTE")
         printf '%-40s coderabbit=%s %s%s\n' "$repo" "$CR_STATE" "$CR_PR" "${CR_NOTE:+ [$CR_NOTE]}"
         case "$CR_STATE" in error:*) FLEET_ERRORS+=("$repo: coderabbit $CR_STATE") ;; esac
     fi
 done
+reveal
+[ "$CONCEALED_COUNT" -eq 0 ] || concealed_line
 
 # With --all the targets are every repository an owner's listing returned, so
 # a listed owner with stubs and no runner-template among them has nowhere for
@@ -1207,7 +1414,7 @@ done
 if $ALL; then
     for o in ${LISTED[@]+"${LISTED[@]}"}; do
         [ -d "$RT_STUB_ROOT/$o" ] || continue
-        case " ${RT_SEEN[*]-} " in *" $o "*) continue ;; esac
+        case " ${TARGETS[*]} " in *" $o/$RT_REPO "*) continue ;; esac
         RT_ROWS+=("$o/$RT_REPO"$'\t'"missing"$'\t'"")
         echo "::warning::$o has runner-template stubs (stub/runner-template/$o) but no $o/$RT_REPO repository: create it (public, environment private-source on main)" >&2
         printf '%-40s runner-template-stubs=%s\n' "$o/$RT_REPO" "missing"
@@ -1246,6 +1453,7 @@ if [ -n "$REPORT" ]; then
                 printf '| %s | %s | %s | %s |\n' "$r" "$s" "${p:+[link]($p)}" "$x"
             done
         fi
+        [ "$CONCEALED_COUNT" -eq 0 ] || { echo ""; concealed_line; }
     } >> "$REPORT"
 fi
 

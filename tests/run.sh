@@ -1196,6 +1196,8 @@ mgok "block-merge still runs on pull_request only" $?
 n="$(grep 'github\.event\.pull_request' "$ROOT/action.yml" \
       | grep -vF -e 'PR_BASE: ${{ github.event.pull_request.base.sha }}' \
                  -e 'PR_HEAD: ${{ github.event.pull_request.head.sha }}' \
+                 -e 'LANES_DRAFT: ${{ github.event.pull_request.draft }}' \
+                 -e 'LANES_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}' \
                  -e "\${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}" \
       | wc -l | tr -d ' ')"
 mgok "action.yml reads the pull request only where it is guarded or harmless" $(( n == 0 ? 0 : 1 ))
@@ -1286,7 +1288,8 @@ efx() {   # efx <owner/repo> <visibility|-> <deployed-file|-> [flag-file...] -> 
 }
 erun() {  # erun <fixture> [enforce.sh args...]: the real script, the fake API
     local fx="$1"; shift
-    FAKE_GH_DIR="$fx" PATH="$FAKEBIN:$PATH" bash "${ENFORCE:-$ROOT/scripts/enforce.sh}" "$@" 2>&1
+    # CI runs these inside GitHub Actions, where the audit hides private names.
+    GITHUB_ACTIONS="${IN_ACTIONS:-}" FAKE_GH_DIR="$fx" PATH="$FAKEBIN:$PATH" bash "${ENFORCE:-$ROOT/scripts/enforce.sh}" "$@" 2>&1
 }
 # The real list covers whole owners. An entry NAMING a repository behaves
 # differently on a public one — it is an error someone must hear about — so that
@@ -1505,6 +1508,103 @@ grep -qE '^supervizio/b +- +no-token' <<< "$EOUT"; eok "--audit, an owner withou
 grep -qE '^kodflow/a +private' <<< "$EOUT"; eok "...the other owner is still audited" $?
 eok "...and the audit exits 1" $(( rc == 1 ? 0 : 1 ))
 
+# One state per repository, forks and empty ones included.
+audit_state() {   # audit_state <repo> <state> <name>: its line ends with that state
+    grep -qE "^$1 .* $2( \\[|\$)" <<< "$EOUT"; eok "--audit state: $3" $?
+}
+V2='{"version":2}'
+fx="$(efx kodflow/enrolled public "$STUB")"; printf '%s' "$V2" > "$fx/kodflow/enrolled/policy.json"
+for r in v1 locked refused other-trunk bare empty app-ghsa-aaaa-bbbb-cccc; do
+    mkdir -p "$fx/kodflow/$r"; printf private > "$fx/kodflow/$r/visibility"; cp "$STUB" "$fx/kodflow/$r/workflow.yml"
+done
+cp "$ROOT/.github/flow-policy.json" "$fx/kodflow/v1/policy.json"
+printf '%s' "$V2" > "$fx/kodflow/locked/policy.json"; : > "$fx/kodflow/locked/rulesets_plan"
+printf '%s' '{"version":2,"managed_files":{}}' > "$fx/kodflow/refused/policy.json"
+printf '%s' '{"version":2,"trunk":"master"}' > "$fx/kodflow/other-trunk/policy.json"
+: > "$fx/kodflow/bare/rulesets_plan"; : > "$fx/kodflow/empty/empty"
+jq -n '{repositories: [("enrolled","v1","locked","refused","other-trunk","empty","app-ghsa-aaaa-bbbb-cccc") | {full_name: ("kodflow/" + .), archived: false, fork: false}]
+    + [{full_name: "kodflow/bare", archived: false, fork: true}, {full_name: "kodflow/old", archived: true, fork: false}]}' > "$fx/installation.tk"
+EOUT="$(FLEET_OWNERS=kodflow FLEET_TOKEN_KODFLOW=tk erun "$fx" --all --audit)"; rc=$?
+audit_state kodflow/enrolled enrolled "a valid version 2 policy"
+audit_state kodflow/v1 enrolled "a valid version 1 policy"
+audit_state kodflow/locked not-locked "a policy, and rules GitHub refuses"
+audit_state kodflow/refused not-enrolled "a policy that is refused"
+grep -q '\[policy refused: unknown policy key: managed_files\]' <<< "$EOUT"; eok "...and why" $?
+audit_state kodflow/other-trunk not-enrolled "a policy that names another trunk"
+audit_state kodflow/bare not-enrolled "a fork without a policy, on a plan without rules"
+audit_state kodflow/empty empty "no commit yet"
+audit_state kodflow/app-ghsa-aaaa-bbbb-cccc security-fork "the fork of a security advisory"
+! grep -q 'kodflow/old' <<< "$EOUT"; eok "...an archived repository is left out" $?
+grep -qx 'states:   empty 1, enrolled 2, not-enrolled 3, not-locked 1, security-fork 1' <<< "$EOUT"; eok "...and every one is counted" $?
+eok "...no state fails the audit" "$rc"
+EOUT="$(FLEET_OWNERS=kodflow FLEET_TOKEN_KODFLOW=tk erun "$fx" --all)"
+! grep -qE '^kodflow/bare' <<< "$EOUT"; eok "without --audit, a fork is still left alone" $?
+
+# The logs of this repository are public: a private name stays out of them.
+: > "$fx/kodflow/bare/policy_fails"; : > "$fx/kodflow/v1/view_fails"; rm "$fx/kodflow/locked/visibility"
+EOUT="$(IN_ACTIONS=true FLEET_OWNERS=kodflow FLEET_TOKEN_KODFLOW=tk erun "$fx" --all --audit)"; rc=$?
+audit_state kodflow/enrolled enrolled "in Actions, a public repository by its name"
+! grep -qE 'kodflow/(v1|locked|refused|other-trunk|bare|empty|app)' <<< "$EOUT"; eok "SECURITY in Actions, no private name, errors included" $?
+grep -qx 'not named, private or unreadable: empty 1, error:read 2, not-enrolled 2, not-locked 1, security-fork 1' <<< "$EOUT"; eok "...they are counted" $?
+grep -q 'a repository of kodflow, not named: flow policy unreadable' <<< "$EOUT"; eok "...an unreadable policy is an error, not an absence" $?
+eok "...and the audit exits 1" $(( rc == 1 ? 0 : 1 ))
+
+echo "== enforce: private names in the public logs of Actions =="
+SECRET='zz-secret'
+quiet() {   # quiet <what> <expected rc> <expected line, a regex> [args...]: run in Actions, then look for the name
+    local what="$1" want="$2" line="$3" rc; shift 3
+    rm -f "$fx/report.md"
+    EOUT="$(IN_ACTIONS=true FLEET_OWNERS="kodflow supervizio" FLEET_TOKEN_KODFLOW=tk FLEET_TOKEN_SUPERVIZIO="${NO_TOKEN-tk}" \
+        erun "$fx" --report "$fx/report.md" "$@")"; rc=$?
+    EOUT="$EOUT"$'\n--- report\n'"$(cat "$fx/report.md")"
+    ! grep -qF -e "$SECRET" -e /pull/ <<< "$EOUT"; eok "SECURITY $what: no name, no pull request" $?
+    grep -qE -- "$line" <<< "$EOUT"; eok "...the state is still said" $?
+    eok "...and the run exits $want" $(( rc == want ? 0 : 1 ))
+}
+secret() {   # secret [flag-file...] -> fx: a private repository, everything current, with those flags
+    fx="$(efx "kodflow/$SECRET" private "$STUB" "$@")"; P="$fx/kodflow/$SECRET"
+}
+S="kodflow/$SECRET"
+secret; quiet "a sync opened" 0 'stub=sync-created 1' --apply "$S"
+grep -q 'not named, private or unreadable: 1' "$fx/report.md"; eok "...in the summary too" $?
+EOUT="$(erun "$fx" --apply "$S")"; grep -q "^$S .*stub=sync-created .*/pull/" <<< "$EOUT"; eok "by hand, the name is there" $?
+mkdir -p "$fx/kodflow/open"; printf public > "$fx/kodflow/open/visibility"; cp "$STUB" "$fx/kodflow/open/workflow.yml"
+mkdir -p "$fx/kodflow/open/cr"; cp "$CRR/kodflow.yaml" "$fx/kodflow/open/cr/.coderabbit.yaml"
+quiet "between two public ones" 0 '^kodflow/open .*stub=present' kodflow/open "$S" kodflow/open
+eok "...and the public one is named both times, and in the summary" $(( $(grep -c '^kodflow/open .*stub=' <<< "$EOUT") == 2 && $(grep -c '^| kodflow/open | main' <<< "$EOUT") == 2 ? 0 : 1 ))
+secret; rm "$P/workflow.yml"; quiet "a pull request opened" 0 'stub=pr-created 1' --apply "$S"
+secret; rm "$P/workflow.yml"; printf 'https://github.com/%s/pull/7' "$S" > "$P/open_pr"; cp "$STUB" "$P/branch.yml"
+quiet "a pull request already open" 0 'stub=pr-open:would-update 1' "$S"
+secret workflow_fails; quiet "the stub unreadable" 1 'a repository of kodflow, not named: stub error:read' "$S"
+grep -q 'by hand' <<< "$EOUT"; eok "...with the command that shows it" $?
+secret rulesets_fail; quiet "the rulesets unreadable" 1 'not named: ruleset error' "$S"
+secret rulesets_plan; quiet "a plan without rulesets" 0 'rule=unavailable:plan 1' "$S"
+secret empty; quiet "an empty repository" 0 'stub=skip:empty 1' "$S"
+secret pr_list_fails; rm "$P/workflow.yml"; quiet "the pull requests unreadable" 1 'not named: stub error:' "$S"
+secret; rm "$P/visibility"; quiet "an unknown visibility counts as private" 1 'not named: stub error:visibility' "$S"
+secret; rm "$P/cr/.coderabbit.yaml"; quiet "a CodeRabbit file to write" 0 'coderabbit=[a-z:-]+ 1' --apply "$S"
+secret; printf 'language: [\n' > "$P/cr/.coderabbit.local.yaml"; quiet "a CodeRabbit file refused" 0 'coderabbit=refused 1' "$S"
+secret; mkdir -p "$P/cr-fail"; : > "$P/cr-fail/.coderabbit.yaml"; quiet "a CodeRabbit file unreadable" 1 'not named: coderabbit error:read' "$S"
+secret; quiet "--flow, not enrolled" 0 'flow=needs-profile 1' --flow "$S"
+# A promotion nobody finished: the real promote.py says it, the name stays out.
+secret; printf '2026-01-01T00:00:00Z' > "$P/promotion"
+quiet "--flow, a promotion open for too long" 1 'not named: a promotion has been open for more than a day$' --flow "$S"
+EOUT="$(erun "$fx" --flow "$S")"; grep -qx "  $S: a promotion has been open for more than a day" <<< "$EOUT"; eok "...by hand it is named" $?
+secret; date -u +%Y-%m-%dT%H:%M:%SZ > "$P/promotion"; quiet "--flow, a promotion of today" 0 'flow=needs-profile 1' --flow "$S"
+secret promotion_fails; quiet "--flow, the promotions unreadable" 1 'not named: open promotions unreadable$' --flow "$S"
+# The real step on the real registry: the fake API refuses its calls, and the
+# error it prints by hand holds the path of the repository.
+SECRET=ktn-linter; S="kodflow/$SECRET"; secret; quiet "--flow, a step that fails" 1 'not named: flow guarantee failed' --flow "$S"
+EOUT="$(erun "$fx" --flow "$S")"; grep -q "\"repository\": \"$S\"" <<< "$EOUT"; eok "...by hand its own output is there" $?
+SECRET=runner-template; S="supervizio/$SECRET"; fx="$(efx "$S" private "$STUB")"
+# The owner's section title names the kind of repository: only the path is private.
+EOUT="$(IN_ACTIONS=true erun "$fx" --report "$fx/report.md" "$S")"; rc=$?
+! grep -qF "$S" <<< "$EOUT$(cat "$fx/report.md")"; eok "SECURITY a private runner-template: no name" $?
+grep -q 'not named: runner-template stubs error:private' <<< "$EOUT"; eok "...the error is said" $?
+eok "...and the run exits 1" $(( rc == 1 ? 0 : 1 ))
+SECRET=zz-secret; S="supervizio/$SECRET"; fx="$(efx "$S" private "$STUB")"
+NO_TOKEN="" quiet "an owner without a token" 1 'a repository of supervizio, not named: no token for its owner' "$S"
+
 echo "== enforce: runner-template stubs, against a fake gh =="
 # Every <owner>/runner-template carries its owner's stubs byte for byte, and a
 # drift is put right by one pull request. The fixtures start from the real
@@ -1722,7 +1822,10 @@ grep -q 'coderabbit=error:no-python-yaml' <<< "$EOUT" && [ "$rc" -eq 1 ]; eok "n
 
 # A branch left behind with no sync open is never reused; a file the API
 # returns without base64 content is a failed read, not a file.
-fx="$(crfx kodflow/fresh)"; : > "$fx/kodflow/fresh/cr-branch-exists"
+fx="$(crfx kodflow/fresh)"; printf '.coderabbit.yaml\n.coderabbit.local.yaml\n' > "$fx/kodflow/fresh/cr-branch-exists"
+EOUT="$(erun "$fx" --apply kodflow/fresh)"; rc=$?
+[ "$rc" -eq 0 ] && grep -q 'coderabbit=create:pr-created' <<< "$EOUT"; eok "chore/coderabbit left by a run cut short: made again, the sync opened" $?
+fx="$(crfx kodflow/fresh)"; printf '.coderabbit.yaml\nmain.go\n' > "$fx/kodflow/fresh/cr-branch-exists"
 EOUT="$(erun "$fx" --apply kodflow/fresh)"; rc=$?
 grep -q 'coderabbit=error:stale-branch' <<< "$EOUT" && [ "$rc" -eq 1 ]; eok "chore/coderabbit left behind, no sync open: an error, the branch not reused" $?
 ! grep -qE -- 'contents/\.coderabbit[^ ]* -X PUT|^pr create .*--head chore/coderabbit' "$fx/calls.log"; eok "...nothing written to it, no pull request" $?
@@ -1743,6 +1846,88 @@ fx="$(efx kodmain/shaker-api private "$STUB")"; EOUT="$(erun "$fx" --apply kodma
 fx="$(crfx kodflow/fresh)"; EOUT="$(erun "$fx" --report "$fx/report.md" kodflow/fresh)"
 grep -q '^### .coderabbit.yaml$' "$fx/report.md" && grep -qF '| kodflow/fresh | create:would-sync(.coderabbit.yaml) |' "$fx/report.md"
 eok "the report carries a .coderabbit.yaml table" $?
+
+# A repository whose develop holds a version 2 policy: every sync is compared
+# with develop and goes there. The trunk only takes promotions.
+echo "== enforce: syncs of a repository on a version 2 policy =="
+V2='{"version": 2}'
+v2fx() {   # v2fx <owner/repo> <stub on develop|->: enrolled, its trunk still on the older stub
+    local d; d="$(efx "$1" private "$OLDSTUB")"; mkdir -p "$d/$1/develop"
+    printf '%s' "$V2" > "$d/$1/develop/policy.json"; printf '%s' "$V2" > "$d/$1/policy.json"
+    [ "$2" = - ] || cp "$2" "$d/$1/develop/workflow.yml"
+    printf '%s' "$d"
+}
+S=someone-else/some-repo
+fx="$(v2fx $S "$OLDSTUB")"; EOUT="$(erun "$fx" --apply $S)"
+grep -q 'stub=sync-created ' <<< "$EOUT" && grep -q "^pr create --repo $S --base develop " "$fx/calls.log"; eok "version 2, stub behind on develop: the sync is opened on develop" $?
+grep -qx "api repos/$S/git/ref/heads/develop --jq .object.sha" "$fx/calls.log"; eok "...from a branch cut from develop" $?
+! grep -q -- '--base main' "$fx/calls.log"; eok "...and nothing on the trunk" $?
+fx="$(v2fx $S "$STUB")"; EOUT="$(erun "$fx" --apply $S)"
+grep -q 'stub=present ' <<< "$EOUT" && ! grep -qE '^pr create|-X PUT.*contents' "$fx/calls.log"; eok "version 2, current on develop, behind on the trunk: a promotion brings it, no sync" $?
+# An open sync is never touched there: neither a push nor a move starts the quick CI.
+renewed() {   # renewed <fixture> <base>: closed with its branch, a new one opened there
+    grep -q -- "^pr close $OPEN --repo $S .*--delete-branch" "$1/calls.log" && grep -q "^pr create --repo $S --base $2 " "$1/calls.log"
+}
+fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$STUB" "$fx/$S/branch.yml"; EOUT="$(erun "$fx" --apply $S)"
+renewed "$fx" develop; eok "version 2, a sync left open on the trunk: replaced by one on develop" $?
+printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$STUB" "$fx/$S/branch.yml"; : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"
+grep -q 'stub=stale:pr-open ' <<< "$EOUT" && ! grep -qE '^pr (close|create)|contents/.* -X' "$fx/calls.log"; eok "...once it is there and current: left as it is" $?
+cp "$OLDSTUB" "$fx/$S/branch.yml"; : > "$fx/$S/close_fails"; : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
+[ "$rc" -eq 1 ] && grep -q 'stub=error:close ' <<< "$EOUT" && ! grep -qE '^pr create|contents/.* -X' "$fx/calls.log"; eok "version 2, a sync behind that cannot be closed: an error, nothing written" $?
+rm "$fx/$S/close_fails"; : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"
+renewed "$fx" develop; eok "...the next run replaces it" $?
+fx="$(efx $S private "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$STUB" "$fx/$S/branch.yml"; printf develop > "$fx/$S/pr_base"
+EOUT="$(erun "$fx" --apply $S)"
+renewed "$fx" main; eok "without a policy any more, a sync left on develop: replaced by one on the default branch" $?
+fx="$(efx $S private "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$STUB" "$fx/$S/branch.yml"; printf develop > "$fx/$S/pr_base"
+mkdir "$fx/$S/develop"; printf '{"version": 1}' > "$fx/$S/develop/policy.json"; EOUT="$(erun "$fx" --apply $S)"
+grep -q 'stub=stale:pr-open ' <<< "$EOUT" && ! grep -q '^pr close' "$fx/calls.log"; eok "version 1, a sync its controller moved to develop: left there" $?
+RT=kodflow/runner-template; RTOPEN=https://github.com/$RT/pull/9; CROPEN=https://github.com/$RT/pull/10
+fx="$(v2fx $RT "$STUB")"; printf public > "$fx/$RT/visibility"; printf develop > "$fx/$RT/pr_base"
+printf '%s' "$RTOPEN" > "$fx/$RT/open_pr.rt"; printf '%s' "$CROPEN" > "$fx/$RT/open_pr.cr"; EOUT="$(erun "$fx" --apply $RT)"
+grep -q "^pr close $RTOPEN " "$fx/calls.log" && grep -q "^pr create --repo $RT --base develop --head chore/runner-template " "$fx/calls.log"; eok "version 2: a runner-template sync behind is replaced too" $?
+grep -q "^pr close $CROPEN " "$fx/calls.log" && grep -q "^pr create --repo $RT --base develop --head chore/coderabbit " "$fx/calls.log"; eok "...and so is a CodeRabbit one" $?
+fx="$(v2fx $S "$OLDSTUB")"; printf '{"version": 2,' > "$fx/$S/develop/policy.json"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
+[ "$rc" -eq 1 ] && ! grep -qE '^pr create|-X ' "$fx/calls.log"; eok "develop's policy is no JSON: an error, and no sync sent to the trunk" $?
+fx="$(efx $S private "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$OLDSTUB" "$fx/$S/branch.yml"; EOUT="$(erun "$fx" --apply $S)"
+! grep -qE '^pr (close|create)' "$fx/calls.log" && grep -q -- 'contents/.* -X PUT' "$fx/calls.log"; eok "without a version 2: updated in place" $?
+fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; EOUT="$(erun "$fx" $S)"
+! grep -qE '^pr (close|create)|-X ' "$fx/calls.log"; eok "...and a dry-run touches nothing" $?
+fx="$(v2fx kodflow/fresh "$STUB")"; EOUT="$(erun "$fx" --apply kodflow/fresh)"
+grep -q '^pr create --repo kodflow/fresh --base develop --head chore/coderabbit' "$fx/calls.log"; eok "version 2: the CodeRabbit sync goes to develop too" $?
+fx="$(efx $S private "$OLDSTUB")"; mkdir "$fx/$S/develop"; printf '{"version": 1}' > "$fx/$S/develop/policy.json"; EOUT="$(erun "$fx" --apply $S)"
+grep -q "^pr create --repo $S --base main " "$fx/calls.log"; eok "version 1 on develop: the sync goes to the default branch, as before" $?
+fx="$(efx $S private "$OLDSTUB")"; mkdir "$fx/$S/develop"; : > "$fx/$S/develop/policy_fails"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
+[ "$rc" -eq 1 ] && grep -q 'flow policy unreadable' <<< "$EOUT" && ! grep -qE '^pr create|-X ' "$fx/calls.log"; eok "develop's policy unreadable: an error, and no sync sent to the trunk" $?
+
+fx="$(crfx kodflow/fresh)"; printf '.coderabbit.yaml <- settings.yaml\n' > "$fx/kodflow/fresh/cr-branch-exists"
+EOUT="$(erun "$fx" --apply kodflow/fresh)"; rc=$?
+[ "$rc" -eq 1 ] && grep -q 'coderabbit=error:stale-branch' <<< "$EOUT" && [ -e "$fx/kodflow/fresh/cr-branch-exists" ]; eok "chore/coderabbit that renames another file: kept, an error" $?
+fx="$(efx $S private "$OLDSTUB")"; mkdir "$fx/$S/develop"; printf '{"version": "2"}' > "$fx/$S/develop/policy.json"; EOUT="$(erun "$fx" --apply $S)"
+grep -q "^pr create --repo $S --base main " "$fx/calls.log"; eok "a version written as text is no version 2, as for the check" $?
+
+echo "== enforce: what could not be read is said =="
+fx="$(efx $S private "$STUB" view_fails)"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
+[ "$rc" -eq 1 ] && grep -q "$S: default branch unreadable" <<< "$EOUT" && ! grep -q 'empty, skipped' <<< "$EOUT"; eok "the default branch unreadable: an error, not an empty repository" $?
+for f in workflow_fails rulesets_fail; do
+    fx="$(efx $S private "$STUB" $f)"; EOUT="$(erun "$fx" --audit $S)"; rc=$?
+    [ "$rc" -eq 1 ] && grep -q "^$S .* error:read" <<< "$EOUT" && ! grep -qE 'gaps:|BYPASSABLE' <<< "$EOUT"; eok "audit, $f: error:read and exit 1, no gap" $?
+done
+fx="$(efx $S private "$STUB" bypass_fails)"; EOUT="$(erun "$fx" --audit $S)"; rc=$?
+[ "$rc" -eq 1 ] && ! grep -q BYPASSABLE <<< "$EOUT"; eok "audit, one ruleset unreadable: error:read, not bypassable" $?
+RT=kodflow/runner-template
+fx="$(efx $RT public "$STUB")"; mkdir "$fx/$RT/develop"; : > "$fx/$RT/develop/policy_fails"
+listing() { printf '[{"nameWithOwner":"%s","isArchived":false,"isFork":false,"defaultBranchRef":{"name":"main"}}]' "$1"; }
+printf '{"login":"kodflow"}' > "$fx/user.json"; printf '[{"login":"someone-else"}]' > "$fx/user.orgs.json"; listing $RT > "$fx/list.kodflow"
+EOUT="$(erun "$fx" --all)"; rc=$?
+! grep -q "no $RT repository" <<< "$EOUT"; eok "a runner-template that could not be read is not called missing" $?
+[ "$rc" -eq 1 ] && grep -q 'someone-else: repositories unreadable' <<< "$EOUT"; eok "by hand, an owner whose listing fails: said, exit 1" $?
+EOUT="$(erun "$fx" --audit --all)"; rc=$?
+[ "$rc" -eq 1 ] && grep -q 'someone-else: repositories unreadable' <<< "$EOUT"; eok "...the audit too" $?
+rm "$fx/user.orgs.json"; EOUT="$(erun "$fx" --audit --all)"; rc=$?
+[ "$rc" -eq 1 ] && grep -q 'organizations: list unreadable' <<< "$EOUT"; eok "...and organizations that cannot be listed" $?
+rm "$fx/user.json"; EOUT="$(erun "$fx" --audit --all)"; rc=$?
+eok "...nor the account: exit 2" $(( rc == 2 ? 0 : 1 ))
 
 echo "== block-merge pin =="
 # The gate at @main, the token-bearing action at a full SHA — and the script
@@ -1833,6 +2018,13 @@ if out="$(bash "$ROOT/tests/select_test.sh" 2>&1)"; then
     PASS=$((PASS+1)); printf '  ok   select_test.sh: %s\n' "$(tail -n 1 <<< "$out")"
 else
     FAIL=$((FAIL+1)); printf '  FAIL select_test.sh\n%s\n' "$(printf '%s' "$out" | sed 's/^/       /')"
+fi
+
+echo "== promote: the command (tests/promote_test.sh) =="
+if out="$(bash "$ROOT/tests/promote_test.sh" 2>&1)"; then
+    PASS=$((PASS+1)); printf '  ok   promote_test.sh: %s\n' "$(tail -n 1 <<< "$out")"
+else
+    FAIL=$((FAIL+1)); printf '  FAIL promote_test.sh\n%s\n' "$(printf '%s' "$out" | sed 's/^/       /')"
 fi
 
 echo ""

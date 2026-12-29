@@ -11,10 +11,19 @@
 #
 #   visibility      private | public | internal      absent: the lookup fails
 #   workflow.yml    the deployed .github/workflows/post-commit.yml; absent: 404
+#   policy.json     the deployed .github/flow-policy.json; absent: 404
+#   develop/        the same files (workflow.yml, policy.json, rt/, cr/) on the
+#                   develop branch; absent: the branch holds none of them
+#   develop/policy_fails  present: reading develop's policy fails with HTTP 502
+#   pr_base         the base of the open pull requests; absent: main
+#   close_fails     present: closing a pull request fails
+#   policy_fails    present: reading it fails with HTTP 502 (not a 404)
+#   view_fails      present: `gh repo view` fails
 #   workflow_fails  present: reading that file fails with HTTP 502 (not a 404)
 #   branch_fails    the same on the chore/post-commit branch
 #   rulesets_plan   present: GitHub refuses rulesets for the repository's plan
 #   rulesets_fail   present: listing the rulesets fails with HTTP 502
+#   bypass_fails    present: reading one ruleset fails with HTTP 502
 #   content_fails   present: downloading that file's content fails
 #   open_pr         a URL: an open pull request exists on the enforce branch
 #   open_pr.fork    a URL: an open pull request from a FORK's branch of the same
@@ -34,16 +43,22 @@
 #   cr-fail/<file>  present: reading that file on the default branch fails
 #                   with HTTP 502 (not a 404)
 #   open_pr.cr      a URL: an open pull request on chore/coderabbit
-#   cr-branch-exists  present: creating a branch fails, as for one left behind
+#   cr-branch-exists  present: chore/coderabbit exists and creating it fails; its
+#                   lines are the files it changes, "new <- old" for a rename
+#   list.<owner>, user.json, user.orgs.json (beside the owners): what the listings
+#                   by hand answer; absent: HTTP 502
 #   cr-too-large    present: a CodeRabbit file comes back with encoding "none"
 #   pr_list_fails   present: listing pull requests fails
 #   empty           present: the repository has no default branch
+#   promotion       a date: a promotion has been open since then
+#   promotion_fails  present: listing the open promotions fails with HTTP 502
 #
 #   installation.<token>   the answer to installation/repositories for a
 #                          request made with GH_TOKEN=<token>; absent: 401
 #
 # For the test to inspect afterwards: put.b64 (the content of a contents PUT),
-# put.branch (the branch that PUT wrote to),
+# put.branch (the branch that PUT wrote to), pr_base (the base of the last pull
+# request it was asked to create),
 # pr.body (the body of a pull request it was asked to create), rt-put/<file>
 # and rt-pr.body (the same for the runner-template stubs), pr.closed (the pull
 # request it was asked to close), cr-put/<file> (the decoded content of a
@@ -67,7 +82,18 @@ refuse() {   # refuse <status> <message>
 unknown() { RC=97 die "unmocked call: gh $ARGS"; }
 ARGS="$*"
 
-jqf=""; method=GET; endpoint=""; content=""; branch=""; sha=""; repo=""; body=""; head=""; pos2=""
+# The one call of flow/promote.py overdue, which writes its arguments its own way.
+case "$ARGS" in
+    "api --method GET "*" repos/"*"/pulls?state=open&base=main&per_page=100&page=1")
+        repo="${ARGS##* repos/}"; repo="${repo%%/pulls\?*}"
+        [ -e "$D/$repo/promotion_fails" ] && refuse 502 "pull request listing failed"
+        [ -s "$D/$repo/promotion" ] || { echo '[]'; exit 0; }
+        jq -n --arg repo "$repo" --arg since "$(cat "$D/$repo/promotion")" '[{number:7, created_at:$since,
+            user:{login:"kodflow-ci[bot]"}, base:{ref:"main"}, head:{ref:"promote/abc", repo:{full_name:$repo}}}]'
+        exit 0 ;;
+esac
+
+jqf=""; base=""; method=GET; endpoint=""; content=""; branch=""; sha=""; repo=""; body=""; head=""; pos2=""
 sub="${1:-}"; shift || true
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -79,7 +105,8 @@ while [ $# -gt 0 ]; do
         --body) body="$2"; shift ;;
         --body-file) body="$(cat "$2")"; shift ;;
         --head) head="$2"; shift ;;
-        --json|--base|--state|--title|--comment) shift ;;
+        --base) base="$2"; shift ;;
+        --json|--state|--title|--comment|--limit) shift ;;
         --paginate|--delete-branch) ;;
         -*) unknown ;;
         *) if [ -z "$endpoint" ]; then endpoint="$1"; elif [ -z "$pos2" ]; then pos2="$1"; fi ;;
@@ -97,33 +124,51 @@ file_json() {   # file_json <path>: the contents API's answer for one file
 }
 
 case "$sub" in
-    repo)   # gh repo view <owner/repo> --json defaultBranchRef --jq ...
+    repo)   # gh repo view <owner/repo> --json defaultBranchRef --jq ... | gh repo list <owner>
+        if [ "$endpoint" = list ]; then
+            [ -s "$D/list.$pos2" ] || die "HTTP 502 (repositories listing failed)"
+            out "$(cat "$D/list.$pos2")"; exit 0
+        fi
         [ "$endpoint" = view ] || unknown
+        [ -n "$pos2" ] && [ -e "$D/$pos2/view_fails" ] && die "HTTP 502 (repository lookup failed)"
         if [ -n "$pos2" ] && [ -e "$D/$pos2/empty" ]; then out '{"defaultBranchRef":null}'
         else out '{"defaultBranchRef":{"name":"main"}}'; fi ;;
     pr)
         case "$endpoint" in
             list)
                 [ -e "$D/$repo/pr_list_fails" ] && die "HTTP 502 (pull request listing failed)"
+                prbase="$(cat "$D/$repo/pr_base" 2>/dev/null || echo main)"
                 if [ "$head" = chore/coderabbit ]; then
-                    if [ -s "$D/$repo/open_pr.cr" ]; then out "$(jq -n --arg u "$(cat "$D/$repo/open_pr.cr")" '[{url:$u, isCrossRepository:false}]')"
+                    if [ -s "$D/$repo/open_pr.cr" ]; then out "$(jq -n --arg u "$(cat "$D/$repo/open_pr.cr")" --arg b "$prbase" '[{url:$u, isCrossRepository:false, baseRefName:$b}]')"
                     else out '[]'; fi
                 elif [ "$head" = chore/runner-template ]; then
-                    if [ -s "$D/$repo/open_pr.rt" ]; then out "$(jq -n --arg u "$(cat "$D/$repo/open_pr.rt")" '[{url:$u}]')"
+                    if [ -s "$D/$repo/open_pr.rt" ]; then out "$(jq -n --arg u "$(cat "$D/$repo/open_pr.rt")" --arg b "$prbase" '[{url:$u, baseRefName:$b}]')"
                     else out '[]'; fi
                 else
                     list='[]'
                     [ -s "$D/$repo/open_pr.fork" ] && list="$(jq -c --arg u "$(cat "$D/$repo/open_pr.fork")" '. + [{url:$u, isCrossRepository:true}]' <<< "$list")"
-                    [ -s "$D/$repo/open_pr" ] && list="$(jq -c --arg u "$(cat "$D/$repo/open_pr")" '. + [{url:$u, isCrossRepository:false}]' <<< "$list")"
+                    [ -s "$D/$repo/open_pr" ] && list="$(jq -c --arg u "$(cat "$D/$repo/open_pr")" --arg b "$prbase" '. + [{url:$u, isCrossRepository:false, baseRefName:$b}]' <<< "$list")"
                     out "$list"
                 fi ;;
             create)
+                [ -z "$base" ] || printf '%s' "$base" > "$D/$repo/pr_base"
                 if [ "$head" = chore/coderabbit ]; then printf '%s' "$body" > "$D/$repo/cr-pr.body"
                 elif [ "$head" = chore/runner-template ]; then printf '%s' "$body" > "$D/$repo/rt-pr.body"
                 else printf '%s' "$body" > "$D/$repo/pr.body"; fi
                 echo "https://github.com/$repo/pull/4242" ;;
             close)
-                printf '%s' "$pos2" > "$D/$repo/pr.closed" ;;
+                [ -e "$D/$repo/close_fails" ] && die "HTTP 502 (close failed)"
+                printf '%s' "$pos2" > "$D/$repo/pr.closed"
+                # Its branch goes with it: every caller asks for that.
+                for f in "$D/$repo"/open_pr*; do
+                    [ "$(cat "$f" 2>/dev/null)" = "$pos2" ] || continue
+                    rm -f "$f"
+                    case "$f" in
+                        *.rt) rm -rf "${D:?}/${repo:?}/rt-branch" ;;
+                        *.cr) rm -rf "${D:?}/${repo:?}/cr-branch" ;;
+                        *) rm -f "${D:?}/${repo:?}/branch.yml" ;;
+                    esac
+                done ;;
             *) unknown ;;
         esac ;;
     api)
@@ -131,21 +176,33 @@ case "$sub" in
             [ -s "$D/installation.${GH_TOKEN:-}" ] || refuse 401 "no installation for this token"
             out "$(cat "$D/installation.$GH_TOKEN")"; exit 0
         fi
+        if [ "$endpoint" = user ] || [ "$endpoint" = user/orgs ]; then
+            f="$D/${endpoint//\//.}.json"; [ -s "$f" ] || refuse 502 "lookup failed"
+            out "$(cat "$f")"; exit 0
+        fi
         path="${endpoint%%\?*}"; query=""
         case "$endpoint" in *\?*) query="${endpoint#*\?}" ;; esac
         rest="${path#repos/}"; owner="${rest%%/*}"; rest="${rest#*/}"
         name="${rest%%/*}"; tail="${rest#"$name"}"; R="$D/$owner/$name"
+        # develop's files sit in their own folder; every other answer is shared.
+        F="$R"
+        if [ "$query" = ref=develop ]; then F="$R/develop"; query=ref=main; fi
         case "$method $tail" in
             "GET ")
                 [ -s "$R/visibility" ] || refuse 502 "visibility lookup failed"
                 out "$(jq -n --arg v "$(cat "$R/visibility")" '{visibility:$v, private:($v=="private")}')" ;;
+            "GET /contents/.github/flow-policy.json")
+                [ "$query" = ref=main ] || unknown
+                [ -e "$F/policy_fails" ] && refuse 502 "contents lookup failed"
+                [ -s "$F/policy.json" ] || refuse 404 "Not Found"
+                out "$(file_json "$F/policy.json")" ;;
             "GET /contents/.github/workflows/post-commit.yml")
                 case "$query" in
                     ref=main)
                         [ -e "$R/workflow_fails" ] && refuse 502 "contents lookup failed"
-                        [ -s "$R/workflow.yml" ] || refuse 404 "Not Found"
+                        [ -s "$F/workflow.yml" ] || refuse 404 "Not Found"
                         [ "$jqf" = .content ] && [ -e "$R/content_fails" ] && refuse 500 "content download failed"
-                        out "$(file_json "$R/workflow.yml")" ;;
+                        out "$(file_json "$F/workflow.yml")" ;;
                     ref=chore/post-commit)
                         [ -e "$R/branch_fails" ] && refuse 502 "contents lookup failed"
                         [ -s "$R/branch.yml" ] || refuse 404 "Not Found"
@@ -158,7 +215,7 @@ case "$sub" in
             "GET /contents/.github/workflows/"*)
                 f="${tail#/contents/.github/workflows/}"
                 case "$query" in
-                    ref=main) [ -e "$R/rt-fail/$f" ] && refuse 502 "contents lookup failed"; src="$R/rt/$f" ;;
+                    ref=main) [ -e "$R/rt-fail/$f" ] && refuse 502 "contents lookup failed"; src="$F/rt/$f" ;;
                     ref=chore/runner-template) src="$R/rt-branch/$f" ;;
                     *) unknown ;;
                 esac
@@ -170,7 +227,7 @@ case "$sub" in
             "GET /contents/.coderabbit.yaml"|"GET /contents/.coderabbit.local.yaml"|"GET /contents/.coderabbit.yml")
                 f="${tail#/contents/}"
                 case "$query" in
-                    ref=main) [ -e "$R/cr-fail/$f" ] && refuse 502 "contents lookup failed"; src="$R/cr/$f" ;;
+                    ref=main) [ -e "$R/cr-fail/$f" ] && refuse 502 "contents lookup failed"; src="$F/cr/$f" ;;
                     ref=chore/coderabbit) src="$R/cr-branch/$f" ;;
                     *) unknown ;;
                 esac
@@ -183,8 +240,12 @@ case "$sub" in
             "DELETE /contents/.coderabbit.yml")
                 f="${tail#/contents/}"; [ "$branch" = chore/coderabbit ] || die "DELETE on $branch, not chore/coderabbit"
                 mkdir -p "$R/cr-del"; printf '%s' "$sha" > "$R/cr-del/$f"; printf '%s\n' "-$f" >> "$R/cr-put.order"; out '{"commit":{}}' ;;
+            "GET /compare/main...chore/coderabbit"|"GET /compare/develop...chore/coderabbit")
+                [ -e "$R/cr-branch-exists" ] || refuse 404 "Not Found"
+                out "$(jq -Rn '{files: [inputs | split(" <- ") | {filename: .[0]} + (if .[1] then {previous_filename: .[1]} else {} end)]}' < "$R/cr-branch-exists")" ;;
+            "DELETE /git/refs/heads/chore/coderabbit") rm -f "$R/cr-branch-exists"; rm -rf "${R:?}/cr-branch" ;;
             "GET /git/refs/heads/chore/coderabbit") out '{"ref":"refs/heads/chore/coderabbit"}' ;;
-            "GET /git/ref/heads/main") out '{"object":{"sha":"0000000000000000000000000000000000000001"}}' ;;
+            "GET /git/ref/heads/main"|"GET /git/ref/heads/develop") out '{"object":{"sha":"0000000000000000000000000000000000000001"}}' ;;
             "POST /git/refs")
                 [ -e "$R/cr-branch-exists" ] && refuse 422 "Reference already exists"
                 out '{"ref":"refs/heads/chore/post-commit"}' ;;
@@ -194,7 +255,7 @@ case "$sub" in
                 [ -e "$R/rulesets_plan" ] && refuse 403 "Upgrade to GitHub Pro or make this repository public to enable this feature."
                 [ -e "$R/rulesets_fail" ] && refuse 502 "rulesets lookup failed"
                 out '[{"id":1,"name":"post-commit"}]' ;;
-            "GET /rulesets/1") out '{"id":1,"name":"post-commit","bypass_actors":[]}' ;;
+            "GET /rulesets/1") [ -e "$R/bypass_fails" ] && refuse 502 "ruleset lookup failed"; out '{"id":1,"name":"post-commit","bypass_actors":[]}' ;;
             "PUT /rulesets/1"|"POST /rulesets") out '{"id":1}' ;;
             *) unknown ;;
         esac ;;

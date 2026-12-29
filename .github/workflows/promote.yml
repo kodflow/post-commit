@@ -1,0 +1,150 @@
+# Promote develop to the trunk of one repository: scripts/promote.sh owner/name.
+# flow/README.md ("The command") says what it does.
+#
+# These logs are public: the steps print the name of the target and the length
+# of the run, never what a private target answers. GitHub prints the env, the
+# inputs and the script of a step: the number of the pull request is in none of
+# them, but in a file of $RUNNER_TEMP, and in the event of a run that takes over.
+name: promote
+run-name: promote ${{ inputs.target }}
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Repository to promote, owner/name
+        required: true
+        type: string
+      follow:
+        description: Set by the run that starts itself again. Leave empty
+        required: false
+        type: string
+        default: ''
+permissions: {}
+jobs:
+  # Apart, and outside the concurrency group: a person who may not promote must
+  # not stop the run that follows a promotion.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      owner: ${{ steps.target.outputs.owner }}
+      name: ${{ steps.target.outputs.name }}
+    steps:
+      # The branch the run was started on, so that a repair can be tried first.
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - name: read the target
+        id: target
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          [[ "$TARGET" =~ ^[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::target must be owner/name"; exit 1; }
+          echo "owner=${TARGET%%/*}" >> "$GITHUB_OUTPUT"
+          echo "name=${TARGET#*/}" >> "$GITHUB_OUTPUT"
+      - name: token to read who the person is
+        id: token-check
+        if: inputs.follow == ''
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+        with:
+          client-id: ${{ vars.CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          owner: ${{ steps.target.outputs.owner }}
+          repositories: ${{ steps.target.outputs.name }}
+          permission-metadata: read
+      - name: an administrator of the target
+        if: inputs.follow == ''
+        env:
+          GH_TOKEN: ${{ steps.token-check.outputs.token }}
+          TARGET: ${{ inputs.target }}
+          ACTOR: ${{ github.actor }}
+          # Whoever runs an old run again must be an administrator too.
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: python3 flow/promote.py administrator "$TARGET" "$ACTOR" "$TRIGGERING_ACTOR"
+  # scripts/promote.sh reads the name of this job.
+  promote:
+    needs: check
+    # A command replaces the run in progress and finds the same promotion. A run
+    # that takes over replaces nothing: it waits for the one that started it, or
+    # for a command given in between.
+    concurrency:
+      group: promote-${{ inputs.target }}
+      cancel-in-progress: ${{ inputs.follow == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    permissions:
+      contents: read
+      actions: write # the last step starts this workflow again
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      # Both tokens reach the target alone. This one exists only on a person's
+      # command: administration installs the branch rules at the first promotion,
+      # workflows lets a branch hold changed workflow files.
+      - name: token to open the promotion
+        id: token-order
+        if: inputs.follow == ''
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+        with:
+          client-id: ${{ vars.CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          owner: ${{ needs.check.outputs.owner }}
+          repositories: ${{ needs.check.outputs.name }}
+          permission-actions: read
+          permission-administration: write
+          permission-contents: write
+          permission-pull-requests: write
+          permission-statuses: write
+          permission-workflows: write
+      - name: find or open the promotion
+        id: order
+        if: inputs.follow == ''
+        env:
+          GH_TOKEN: ${{ steps.token-order.outputs.token }}
+          TARGET: ${{ inputs.target }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: python3 flow/promote.py order "$TARGET" "$ACTOR" "$TRIGGERING_ACTOR"
+      - name: token to follow it
+        id: token-follow
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+        with:
+          client-id: ${{ vars.CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          owner: ${{ needs.check.outputs.owner }}
+          repositories: ${{ needs.check.outputs.name }}
+          permission-actions: read
+          permission-contents: write
+          permission-pull-requests: write
+          permission-statuses: write
+          permission-workflows: write
+      # scripts/promote.sh reads the name of this step.
+      - name: follow the promotion
+        id: follow
+        env:
+          GH_TOKEN: ${{ steps.token-follow.outputs.token }}
+          TARGET: ${{ inputs.target }}
+        run: python3 flow/promote.py follow "$TARGET"
+      # An order that stopped may leave a promotion to follow.
+      - name: hand over to a new run
+        if: (!cancelled()) && (steps.follow.outputs.restart == 'true' || steps.order.outputs.left == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ inputs.target }}
+          APP_TOKEN: ${{ steps.token-follow.outputs.token || steps.token-order.outputs.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          promotion="$(< "$RUNNER_TEMP/promotion")"
+          # The branch of a repair may be gone by now: the default one comes last.
+          for try in "10 $GITHUB_REF_NAME" "30 $GITHUB_REF_NAME" "60 $GITHUB_REF_NAME" "0 $DEFAULT_BRANCH"; do
+              gh workflow run promote.yml --repo "$GITHUB_REPOSITORY" --ref "${try#* }" \
+                  -f target="$TARGET" -f follow="$promotion" && exit 0
+              sleep "${try%% *}"
+          done
+          GH_TOKEN="$APP_TOKEN" gh api "repos/$TARGET/issues/$promotion/comments" --silent 2> /dev/null \
+              -f body="Nobody follows this promotion any more: give the same command again." || true
+          echo "::error::nobody follows this promotion any more: give the same command again"
+          exit 1

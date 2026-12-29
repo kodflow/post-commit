@@ -275,7 +275,9 @@ that token to whatever `@main` becomes. See *Moving the block-merge pin*.
 `block-merge` is the fallback for a failed pull request: it comments the
 verdict (one comment, rewritten in place, saying whether a ruleset actually
 enforces it) and puts the pull request back into draft if the head it judged is
-still the head. Its logic lives in `block-merge/action.yml`; only its `if:`
+still the head. A promotion (`promote/<commit>`) is left as it is, and a pull
+request opened on the trunk of a repository on a version 2 policy is moved to
+`develop`, with the command that starts its checks. Its logic lives in `block-merge/action.yml`; only its `if:`
 stays in the stub, because a job that never starts is what keeps its
 `pull-requests: write` token away from push, manual and fork runs, and away
 from the gate job.
@@ -736,6 +738,7 @@ action.yml                    the action (composite): checkout → resolve → g
 block-merge/action.yml        the stub's block-merge job: verdict comment + draft (pinned by SHA)
 select/                       which jobs a pull request reaches (select/README.md)
 scripts/bump-block-merge.sh   move that pin in the stub
+scripts/lanes.sh              the lane rule of version 2 repositories (flow/lanes.py)
 scripts/post-commit.sh        the gate
 scripts/patterns.txt          default forbidden patterns (attribution-shaped)
 scripts/patterns-strict.txt   opt-in keyword patterns
@@ -747,6 +750,7 @@ scripts/enforce.sh            fleet: stub PR + ruleset + runner-template stubs +
 scripts/coderabbit.py         render, check and migrate .coderabbit.yaml (python3 + PyYAML only)
 scripts/coderabbit_metrics.py weekly CodeRabbit report (stdlib), written to build/coderabbit/reports/
 scripts/bump-runner-template.sh  move every runner-template stub to one kodflow/runner-template commit
+scripts/promote.sh            promote develop to the trunk of one repository (flow/README.md)
 scripts/rewrite-history.sh    history scrub (messages + identities), dry-run by default
 stub/post-commit.yml          the file installed in each repo
 stub/pr-body.md               the PR body enforce.sh uses
@@ -756,11 +760,13 @@ stub/coderabbit/              the central CodeRabbit part, per-owner overlays, d
 coderabbit/                   the Organization Settings (pasted by hand), their baseline, the runbook
 tests/run.sh                  behaviour tests against real throwaway repos
 tests/select_test.sh          the shared selector, run by tests/run.sh
+tests/promote_test.sh         promote.sh against a fake gh, run by tests/run.sh
 tests/coderabbit_test.py      coderabbit.py: YAML, merge, schema (+ jsonschema oracle), migration
 tests/coderabbit_org_test.py  coderabbit/ against the schema, coderabbit_metrics.py parsers and output
 tests/fixtures/coderabbit/    real hand-written files of public repositories, and a ktn-linter excerpt
 .github/workflows/ci.yml      shellcheck + tests + YAML + dogfood (uses: ./)
 .github/workflows/enforce.yml fleet enforcement from GitHub (kodflow-ci app tokens)
+.github/workflows/promote.yml the promotion scripts/promote.sh starts
 ```
 
 ## Adding a rule
@@ -769,6 +775,16 @@ Edit `scripts/patterns.txt` for a rule about what a commit *says*, or
 `scripts/agent-paths.txt` for one about what it *tracks*. Add a case to
 `tests/run.sh`, open a PR — this repo gates itself with the version under
 review. Once on `main`, the rule is live everywhere on the next run.
+
+## Lanes: quick to develop, full to the trunk
+
+A repository whose base branch holds a version 2 `.github/flow-policy.json` gets
+one more rule in the same check, the same verdict and the same report: which
+branches a pull request may come from, when its workflows start, and what its
+summaries wait for. `scripts/lanes.sh` calls `flow/lanes.py`. The refusals, and
+one complete workflow of each kind, are in
+[flow/README.md](flow/README.md#what-the-check-refuses). A repository without
+that policy, or on version 1, sees no difference.
 
 ## Integration on develop, qualification on main
 
@@ -779,3 +795,7 @@ lint/unit, heavy tests and current CodeRabbit evidence.
 A soft/hard review budget reserves room for corrections and a central App
 controller serializes merges without requiring a rebase. See [flow/README.md](flow/README.md)
 for rules, project profiles, dry-run/apply commands and rollout limitations.
+
+A repository on version 2 of the policy is promoted by one command, given by one
+of its administrators: `bash scripts/promote.sh owner/name`. See
+[the command](flow/README.md#the-command).

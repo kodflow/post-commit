@@ -13,6 +13,13 @@
 # it runs only for a non-draft pull request from this repository whose gate
 # failed.
 #
+# A promotion is left alone, whatever its verdict: the App opened it from
+# promote/<first 12 characters of its commit>, no person would mark it ready
+# again, and the promotion command follows it. A pull request opened on the
+# trunk by mistake goes to develop. The gate decides that, not this action,
+# which cannot read the policy: its token has no `contents: read`. It says so in
+# the first line of the report, where nothing an author writes can be.
+#
 # Trust: the calling job holds `pull-requests: write` and hands it to this
 # action at @main. That is the same trust every repository already places in
 # kodflow/post-commit@main to decide whether it may merge at all, and it is
@@ -23,6 +30,8 @@ description: >-
   Fallback for the post-commit gate on a pull request: post the verdict as a
   single comment rewritten in place, state whether a ruleset enforces it, and
   put the pull request back into draft if the head it judged is still the head.
+  Moves to develop a pull request opened on the trunk of a repository on a
+  version 2 policy, and leaves promotions alone.
 
 inputs:
   report:
@@ -35,6 +44,43 @@ inputs:
 runs:
   using: composite
   steps:
+    # The two cases above. `skip` is a promotion; `moved` a pull request whose
+    # base is now develop. A change of base made with this token starts no run,
+    # hence the command in the comment: marking ready starts them all.
+    - name: leave a promotion alone, move a stray pull request to develop
+      id: lane
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        PR: ${{ github.event.pull_request.number }}
+        REPO: ${{ github.repository }}
+        REPORT: ${{ inputs.report }}
+        BASE: ${{ github.base_ref }}
+        HEAD: ${{ github.head_ref }}
+        HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        AUTHOR: ${{ github.event.pull_request.user.login }}
+        JUDGED: ${{ github.event.pull_request.head.sha }}
+      run: |
+        # Anybody may give a branch that name, in a fork or here: only the App
+        # opens a promotion.
+        if [ "$AUTHOR" = 'kodflow-ci[bot]' ] && [ "$HEAD_REPO" = "$REPO" ] && [ "$HEAD" = "promote/${JUDGED:0:12}" ]; then
+            echo "::notice::$HEAD is a promotion: left as it is."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+        fi
+        [ "${REPORT%%$'\n'*}" = '<!-- post-commit-lanes: move-to-develop -->' ] || exit 0
+        CURRENT="$(gh api "repos/$REPO/pulls/$PR" --jq .base.ref 2>/dev/null || true)"
+        if [ "$CURRENT" = develop ]; then
+            echo "moved=true" >> "$GITHUB_OUTPUT"
+        elif [ "$CURRENT" != "$BASE" ]; then
+            echo "::warning::the base is no longer $BASE, or cannot be read: not moved."
+        elif gh api "repos/$REPO/pulls/$PR" -X PATCH -f base=develop >/dev/null; then
+            echo "::notice::moved from $BASE to develop"
+            echo "moved=true" >> "$GITHUB_OUTPUT"
+        else
+            echo "::warning::could not move the pull request to develop; do it by hand: gh pr edit $PR --base develop"
+        fi
+
     # The verdict, where the author will actually read it. The job summary
     # needs someone to open the run; a pull-request comment does not.
     #
@@ -43,12 +89,15 @@ runs:
     # so the red status stops nothing and saying so plainly is the only
     # honest thing left. One comment per pull request, rewritten in place.
     - name: post the verdict on the pull request
+      if: steps.lane.outputs.skip != 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
         PR: ${{ github.event.pull_request.number }}
         REPO: ${{ github.repository }}
         REPORT: ${{ inputs.report }}
+        MOVED: ${{ steps.lane.outputs.moved }}
+        BASE: ${{ github.base_ref }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       run: |
         MARKER='<!-- post-commit-verdict -->'
@@ -63,6 +112,11 @@ runs:
             ENFORCEMENT='> The `post-commit` ruleset requires this status, so the merge is refused until it is green.'
         else
             ENFORCEMENT=$'> [!WARNING]\n> This repository has **no `post-commit` ruleset**, so the red status blocks\n> nothing on its own. Create it with `scripts/enforce.sh --apply '"$REPO"'`.'
+        fi
+
+        if [ "$MOVED" = true ]; then
+            ENFORCEMENT="$(printf '> [!NOTE]\n> **Moved from `%s` to `develop`**: `%s` only takes promotions. No new commit is needed. To start the\n> checks on `develop`, run `gh pr ready --undo %s -R %s && gh pr ready %s -R %s`.\n\n%s' \
+                "$BASE" "$BASE" "$PR" "$REPO" "$PR" "$REPO" "$ENFORCEMENT")"
         fi
 
         BODY="$(printf '%s\n\n%s\n\n%s\n\n---\n<sub>[full run](%s) · rules live in [kodflow/post-commit](https://github.com/kodflow/post-commit) · this comment is rewritten in place, not repeated</sub>\n' \
@@ -91,6 +145,7 @@ runs:
     # spurious draft, and the newer run's green status is what the ruleset
     # actually reads — but it is not zero.
     - name: put the pull request back into draft
+      if: steps.lane.outputs.skip != 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.token }}
