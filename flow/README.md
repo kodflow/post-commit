@@ -52,6 +52,15 @@ judged by. When the trunk holds none, or a version 1, the repository is being
 enrolled and the promoted commit's is read. The promoted commit must hold a
 valid version 2 policy in both cases.
 
+**The enrolment pull request.** It goes to `develop` with the policy, the
+workflows and, as `.github/workflows/post-commit.yml`, a copy of
+`stub/post-commit-v2.yml`, whose `block-merge` moves a stray pull request to
+`develop`. A private repository keeps the `runs-on` its two jobs have. Policy and
+stub go in the same pull request, from any branch but `chore/post-commit`, which is
+the one of `enforce.sh`: until the policy is on `develop`, `enforce.sh` holds the
+branches to `stub/post-commit.yml`, and it leaves the pull request alone. Without
+that file, it opens a sync once the policy is there.
+
 **What merges.** All of it, whether or not GitHub has rules on the repository:
 
 - the App opened the pull request, from its own repository, and the branch bears
@@ -352,7 +361,7 @@ python3 scripts/coderabbit.py render --root stub/coderabbit --owner <owner> \
     --local <repository>/.coderabbit.local.yaml > <repository>/.coderabbit.yaml
 ```
 
-**Syncs.** Once `develop` holds a version 2, `enforce.sh` compares the stub, the
+**Syncs.** Once `develop` holds a version 2, `enforce.sh` compares `stub/post-commit-v2.yml`, the
 runner-template stubs and `.coderabbit.yaml` with `develop` and opens its pull
 requests there. An open one that is behind, or still on the trunk, is closed and
 replaced: opening it is what starts its checks.
