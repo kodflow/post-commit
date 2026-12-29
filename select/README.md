@@ -27,12 +27,12 @@ jobs:
     outputs:
       jobs: ${{ steps.select.outputs.jobs }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - id: select
-        uses: kodflow/post-commit/select@main
+        uses: kodflow/post-commit/select@<full sha>  # <date>
         with:
           table: .github/select
   go:
