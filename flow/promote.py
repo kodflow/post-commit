@@ -58,6 +58,10 @@ class Stop(Exception):
         self.detail = detail
 
 
+class NothingToPromote(Stop):
+    """The trunk already holds every commit of develop."""
+
+
 def when(text):
     return datetime.fromisoformat(text)
 
@@ -85,12 +89,15 @@ def unless_stalled(facts, decision, now):
     return Decision(REFUSED, tuple(Finding(REFUSED, item.reason, item.subject) for item in never))
 
 
-def install_rules(api, repo, policy, saved_on):
-    # Imported late: only the first promotion of a repository needs it.
-    from rules import install
-    report = install(api, repo, policy, saved_on=saved_on, apply=True)
+def install_rules(api, repo, trunk, policy=None, saved_on=None):
+    """The first promotion installs the rules of its policy; the next ones put
+    back those of the trunk, which the former promotion may have changed."""
+    # Imported late: a run that only follows does not need it.
+    from rules import install, reconcile
+    report = (install(api, repo, policy, saved_on=saved_on, apply=True) if policy
+              else reconcile(api, repo, trunk, apply=True))
     # A full run would end on a merge GitHub refuses.
-    if report["blockers"]:
+    if report.get("blockers"):
         raise ValueError("a person must first lift " + "; ".join(report["blockers"]))
 
 
@@ -240,8 +247,30 @@ class Promoter:
         """The number of the promotion to follow, opened when there is none."""
         for login in dict.fromkeys(logins):
             self.require_administrator(login)
-        for pr in self.retry("read the last promotions", self.recently_merged):
-            self.report(pr)
+        # This run replaced the one that followed them. It ends, whatever it ends
+        # on, when none of their reports is due any more.
+        due = self.due(self.retry("read the last promotions", self.recently_merged))
+        try:
+            return self.promote(logins[-1])
+        except NothingToPromote:
+            if not due:
+                raise
+            self.say("nothing new to promote: following the last promotion", f"#{due[0]['number']}")
+            return due[0]["number"]
+        except Stop as error:
+            if due:
+                self.say(str(error), error.detail)
+            until = self.now() + timedelta(seconds=FOLLOW_FOR)
+            while due and self.now() < until:
+                self.sleep(LOOK_EVERY)
+                due = self.due(due)
+            raise
+
+    def due(self, merged):
+        """Those whose report has to wait; the others are reported."""
+        return [pr for pr in merged if self.report(pr) is None]
+
+    def promote(self, login):
         dead = []
         for pr in self.retry("list the open promotions", lambda: open_promotions(self.api, self.repo, self.trunk)):
             facts, decision = self.retry("judge the open promotion",
@@ -251,11 +280,14 @@ class Promoter:
                 return pr["number"]
             dead.append(pr)
         commit, trunk_sha, policy, enrolling = self.check_develop()
+        # Before the former one is closed: what stops here leaves it as it is.
+        if enrolling:
+            self.install(commit, policy, login)
+        else:
+            self.keep_rules()
         for pr in dead:
             self.abandon(pr)
-        if enrolling:
-            self.install(commit, policy, logins[-1])
-        return self.open(commit, trunk_sha, logins[-1], dead)
+        return self.open(commit, trunk_sha, login, dead)
 
     def check_develop(self):
         """(tip of develop, tip of the trunk, policy, whether the trunk still
@@ -275,7 +307,7 @@ class Promoter:
         ahead = self.retry("compare develop with the trunk",
                            lambda: self.get(f"compare/{trunk_sha}...{commit}?per_page=1"))["ahead_by"]
         if not ahead:
-            raise Stop("nothing to promote: the trunk holds every commit of develop")
+            raise NothingToPromote("nothing to promote: the trunk holds every commit of develop")
         if "quick" in policy:
             last = self.retry("read the last pull request of develop", lambda: self.brought_by(commit))
             jobs = self.retry("read its quick run", lambda: self.quick_jobs(policy, last)) if last else None
@@ -291,7 +323,7 @@ class Promoter:
         if number is None:
             raise Stop("no pull request to develop brought the version 2 policy: the former rules have no place to be saved")
         try:
-            self.retry("install the branch rules", lambda: install_rules(self.api, self.repo, policy, number))
+            self.retry("install the branch rules", lambda: install_rules(self.api, self.repo, self.trunk, policy, number))
         except (Stop, ValueError) as error:
             detail = getattr(error, "detail", "") or str(error)
             self.comment(number, f"<!-- promote:rules {commit} -->",
@@ -299,6 +331,13 @@ class Promoter:
             raise Stop("the branch rules could not be installed; the reason is on the pull request that brought the policy",
                        detail) from error
         self.say("branch rules installed")
+
+    def keep_rules(self):
+        try:
+            self.retry("read the branch rules", lambda: install_rules(self.api, self.repo, self.trunk))
+        except (Stop, ValueError) as error:
+            raise Stop("the branch rules would refuse this promotion (flow/rules.py --repository says why)",
+                       getattr(error, "detail", "") or str(error)) from error
 
     def policy_brought_by(self, commit):
         origin = None
@@ -385,10 +424,12 @@ class Promoter:
     def watch(self, number, author):
         until = self.now() + timedelta(seconds=FOLLOW_FOR)
         previous = self.retry("read the last promotions", lambda: self.recently_merged(other_than=number))
-        merged, published = None, None
+        # ended: None until this promotion has nothing left to wait for, then
+        # whether it went well. The run ends when nothing it knows of is due.
+        merged, ended = None, None
         while True:
-            previous = [pr for pr in previous if self.report(pr) is None]
-            if merged is None:
+            previous = self.due(previous)
+            if merged is None and ended is None:
                 facts, decision = self.retry("look at the promotion",
                                              lambda: settle(self.api, self.repo, number, apply=True))
                 judged, decision = decision, unless_stalled(facts, decision, self.now())
@@ -406,13 +447,13 @@ class Promoter:
                         self.delete_branch(facts.pr)
                     else:
                         self.explain(facts, decision, author)
-                    return 1
-            if merged and published is None:
-                published = self.report(merged)
-                if published is not None:
-                    self.say("published" if published else "merged, but not all is green after it")
-            if published is not None and not previous:
-                return 0 if published else 1
+                    ended = False
+            if merged and ended is None:
+                ended = self.report(merged)
+                if ended is not None:
+                    self.say("published" if ended else "merged, but not all is green after it")
+            if ended is not None and not previous:
+                return 0 if ended else 1
             if self.now() >= until:
                 self.say("still going on: another run takes over")
                 return None

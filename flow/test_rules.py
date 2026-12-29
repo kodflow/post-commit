@@ -48,6 +48,7 @@ class FakeRepository:
         self.metadata = {"default_branch": trunk, "allow_merge_commit": True}
         self.rulesets = dict(enumerate(copy.deepcopy(rulesets), 1))
         self.protections, self.comments, self.writes, self.files = {}, [], [], {}
+        self.admins = {"owner"}
         self.refs = {trunk: "t" * 40, **({"develop": "d" * 40} if develop else {})}
 
     def applies(self, item, branch):
@@ -89,6 +90,11 @@ class FakeRepository:
             if branch not in self.protections:
                 raise APIError(endpoint, 404, message="Branch not protected")
             return self.protections[branch]
+        if path.startswith("/collaborators/"):
+            login = path.split("/")[2]
+            if login == "ghost":
+                raise APIError(endpoint, 404)
+            return {"permission": "admin" if login in self.admins else "write"}
         if path.startswith("/git/ref/heads/"):
             branch = path.removeprefix("/git/ref/heads/")
             if branch not in self.refs:
@@ -307,15 +313,35 @@ class InstallTests(unittest.TestCase):
         self.install(repo)
         first = copy.deepcopy(repo.comments)
         repo.rulesets[9] = ruleset("later", checks("late"))
+        repo.protections["main"] = {"lock_branch": {"enabled": True}}
         self.assertEqual(self.install(repo)["saved"], "url")
         self.assertEqual(repo.rulesets[9]["enforcement"], "disabled")
-        self.assertEqual(repo.comments, first)
-
-    def test_a_marker_from_a_stranger_is_not_a_copy(self):
-        repo = FakeRepository(ruleset("main", checks("old")))
-        repo.comments = [{"body": SAVED_MARKER, "user": {"login": "someone"}, "author_association": "NONE"}]
+        # What came since is saved apart, without the rules of the first copy nor ours.
+        self.assertEqual((len(repo.comments), repo.comments[0]), (2, first[0]))
+        later = json.loads(repo.comments[1]["body"].split("```json\n")[1].split("\n```")[0])
+        self.assertEqual([item["name"] for item in later["rulesets"]], ["later"])
+        self.assertEqual(later["branch_protection"], {"main": restorable({"lock_branch": {"enabled": True}})})
+        # Somebody puts one back as it was: a copy already holds it.
+        repo.rulesets[9]["enforcement"] = "active"
         self.install(repo)
         self.assertEqual(len(repo.comments), 2)
+
+    def test_only_a_whole_copy_by_the_app_or_an_administrator_counts(self):
+        source = FakeRepository(ruleset("main", checks("old")))
+        self.install(source)
+        whole = source.comments[0]["body"]
+        for body, login, accepted in (
+                (whole, BOT_LOGIN, True), (whole, "owner", True), (whole, "someone", False), (whole, "ghost", False),
+                (SAVED_MARKER, "owner", False), (SAVED_MARKER, BOT_LOGIN, False),
+                (SAVED_MARKER + "\n```json\n{\n```", "owner", False),
+                (SAVED_MARKER + '\n```json\n{"rulesets":[]}\n```', "owner", False),
+                (SAVED_MARKER + '\n```json\n{"rulesets":[{}],"branch_protection":{},"allow_merge_commit":true}\n```',
+                 "owner", False), (whole.replace(SAVED_MARKER, ""), "owner", False)):
+            with self.subTest(login=login, body=body[:60]):
+                repo = FakeRepository(ruleset("main", checks("old")))
+                repo.comments = [{"body": body, "user": {"login": login}}]
+                self.install(repo)
+                self.assertEqual(len(repo.comments), 1 if accepted else 2)
 
     def test_rules_too_long_to_save_stop_everything(self):
         repo = FakeRepository(ruleset("main", *[checks("c" * 1000) for _ in range(70)]))
@@ -420,9 +446,27 @@ class MissingDevelopTests(unittest.TestCase):
         self.assertEqual(report["state"], "repaired")
         self.assertIn("develop", repo.refs)
         self.assertEqual([path for _, path, _ in repo.writes],
-                         ["/issues/5/comments", "/rulesets/2", "/git/refs", "/rulesets", "/rulesets", "/rulesets"])
+                         ["/issues/5/comments", "/rulesets/2", "/git/refs", "/rulesets", "/rulesets", "/rulesets",
+                          "/rulesets/2"])
         self.assertIn("Protect", repo.on("feature"))
         self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "conform")
+
+    def test_the_trunk_keeps_its_rules_when_the_branch_is_refused(self):
+        for include in (("~ALL",), ("refs/heads/main", "refs/heads/develop")):
+            repo = FakeRepository(ruleset("all", {"type": "creation"}, checks("old"), include=include), develop=False)
+            write = repo.write
+            def refusing(method, path, payload):
+                if path == "/git/refs":
+                    raise APIError("refs", 502)
+                return write(method, path, payload)
+            repo.write = refusing
+            with self.assertRaises(APIError):
+                install(repo, "a/b", policy_v2(), saved_on=5, apply=True)
+            self.assertEqual(repo.on("main"), {"all"})
+            repo.write = write
+            self.assertEqual(install(repo, "a/b", policy_v2(), saved_on=5, apply=True)["state"], "repaired")
+            self.assertEqual(repo.on("main"), {"promotion-trunk", "promotion-writer"})
+            self.assertEqual(len(repo.comments), 1)
 
     def test_a_rule_that_stays_is_a_blocker_not_an_error(self):
         for changes, saved_on in (({}, None), ({"source_type": "Organization"}, 5)):

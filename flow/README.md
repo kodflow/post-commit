@@ -110,7 +110,9 @@ not block, the `post-commit` ruleset included, stay as they are. An organization
 ruleset is reported as a blocker: only its administrator can change it.
 
 The former rules are saved first, as JSON in a comment on the enrolment pull
-request, and the first copy is never replaced. Without a pull request to save
+request. That copy is never replaced; a former rule that appears later is saved
+in a comment of its own before it goes. A copy counts when the App or an
+administrator wrote it and it reads back whole. Without a pull request to save
 them on, nothing is lifted and the state is `blocked`. The version 1 rulesets
 (`flow-develop`, `flow-main`, `flow-writer`) are former rules like the others. The
 three names above belong to this program: a difference in one of them is a drift,
@@ -337,14 +339,16 @@ repositories included.
 | 2 | A red left on the trunk by the last promotion, or by one merged in the last 24 hours, is reported, if it was not | |
 | 3 | An open promotion, neither red nor refused, is followed | |
 | 4 | `develop` holds a valid version 2 policy, is ahead of the trunk, and its last pull request has a green `ci-develop` when the policy names `quick` | |
-| 5 | A red or refused promotion is closed, its branch deleted | |
-| 6 | First promotion only: the former rules are saved on the pull request that brought the policy to `develop`, and replaced. A rule only a person can lift stops the command | |
+| 5 | First promotion: the former rules are saved on the pull request that brought the policy to `develop`, and replaced. Later ones: the rules are brought in line with the policy of the trunk. A rule only a person can lift stops the command | |
+| 6 | A red or refused promotion is closed, its branch deleted | |
 | 7 | `promote/<12 characters>` is created at the tip of `develop`, and the App opens the pull request | |
 | 8 | It is looked at every minute until it is merged, red, refused or closed | the same |
 | 9 | Once it is merged, its branch is deleted and the runs of that push on the trunk are watched | the same |
 
 A step that fails stops the command there: a red promotion stays open when
-`develop` cannot be promoted. After 50 minutes the run starts itself again
+`develop` cannot be promoted. Whatever it ends on, a run ends once the promotions
+merged before it are reported, since it replaced the run that followed them; a
+command that finds nothing new to promote follows the last one. After 50 minutes the run starts itself again
 with the number of the pull request, since the App's token lasts an hour. That
 run only follows: it never opens nor closes a promotion. When the checks have not
 started 30 minutes after the opening, the promotion counts as refused; a run
@@ -380,7 +384,7 @@ been open for more than a day.
 | `pull-requests: write` | opening, closing, commenting |
 | `actions: read` | runs and jobs |
 | `statuses: write` | `flow-promotion` |
-| `administration: write` | the rules of step 6; only in the token of steps 1 to 7 |
+| `administration: write` | the rules of step 5; only in the token of steps 1 to 7 |
 
 **When the command itself is broken**, run the repaired one before it is merged:
 `bash scripts/promote.sh owner/name --ref <branch of post-commit>`. The runs that take

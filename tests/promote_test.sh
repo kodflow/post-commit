@@ -39,7 +39,7 @@ grep -qF -- '-f ref=main -f inputs[target]=a/b' "$D/calls"; RC=$?; is "...starte
 fresh; job 1 in_progress null in_progress; run a/b --ref fix/promote
 is "nothing open any more" 0 "already merged or closed"
 grep -qF -- '-f ref=fix/promote ' "$D/calls"; RC=$?; is "--ref starts a repair branch" 0 ""
-fresh; job 1 completed '"failure"' skipped; run a/b; is "a refused command is an error" 1 "ended without a merge: failure"
+fresh; job 1 completed '"failure"' skipped; run a/b; is "a refused command is an error" 1 "the run ended with failure"
 fresh; job 1 completed '"cancelled"' completed; run a/b; is "a cancelled run too" 1 "cancelled"
 fresh; : > "$D/run"; run a/b; is "a workflow that cannot start" 1 "HTTP 404"
 fresh; echo '{}' > "$D/run"; run a/b; is "a run GitHub does not name" 1 "did not say which run"

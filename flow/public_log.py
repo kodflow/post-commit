@@ -43,6 +43,8 @@ class PublicLog:
         """Note what GitHub says of a repository's visibility."""
         if metadata.get("visibility") == "public":
             self.named.add(repo)
+        else:
+            self.named.discard(repo)
 
     def record(self, record):
         repo = record["repository"]

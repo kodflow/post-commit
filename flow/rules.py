@@ -154,14 +154,37 @@ def read_former(api, repo, branches):
     return rulesets, applying, protections
 
 
-def saved_comment(api, repo, number):
-    """The comment that already holds the former rules, or None."""
+def saved_copies(api, repo, number):
+    """[(comment, what it holds)] of the former rules saved on a pull request.
+
+    A copy counts when the App or an administrator wrote it and it reads back:
+    the marker alone would let the former rules go without one.
+    """
+    found = []
     for comment in api.pages(f"repos/{repo}/issues/{number}/comments"):
-        if SAVED_MARKER in (comment.get("body") or "") and (
-                (comment.get("user") or {}).get("login") == BOT_LOGIN
-                or comment.get("author_association") in ("OWNER", "MEMBER")):
-            return comment
-    return None
+        body = comment.get("body") or ""
+        if SAVED_MARKER not in body:
+            continue
+        try:
+            held = json.loads(body.split("```json\n", 1)[1].split("\n```", 1)[0])
+            whole = (isinstance(held["branch_protection"], dict) and "allow_merge_commit" in held
+                     and all(isinstance(item["id"], int) and item["rules"] is not None and item["conditions"]
+                             for item in held["rulesets"]))
+        except (IndexError, KeyError, TypeError, ValueError):
+            continue
+        login = (comment.get("user") or {}).get("login") or ""
+        if whole and (login == BOT_LOGIN or administrator(api, repo, login)):
+            found.append((comment, held))
+    return found
+
+
+def administrator(api, repo, login):
+    try:
+        return api.request("GET", f"repos/{repo}/collaborators/{quote(login)}/permission")["permission"] == "admin"
+    except APIError as error:
+        if error.status == 404:
+            return False
+        raise
 
 
 def saved_body(former):
@@ -207,32 +230,37 @@ def restorable(protection):
 
 # --- installing ---------------------------------------------------------------
 
+def excluding(ruleset, branches):
+    """What to write on a ruleset so that it leaves these branches alone."""
+    names = ruleset["conditions"]["ref_name"]
+    excluded = names.get("exclude", []) + [ref for branch in branches
+                                           if (ref := "refs/heads/" + branch) not in names.get("exclude", [])]
+    return {"conditions": {**ruleset["conditions"], "ref_name": {**names, "exclude": excluded}}}
+
+
 def without_branches(ruleset, branches, trunk):
     """What to write on a ruleset so that it leaves these branches.
 
     Disabled when it covers nothing else; otherwise they are excluded, and it
     stays as it is for the others.
     """
-    names = ruleset["conditions"]["ref_name"]
     ours = {"refs/heads/develop", "refs/heads/" + trunk, "~DEFAULT_BRANCH"}
-    if set(names["include"]) <= ours:
+    if set(ruleset["conditions"]["ref_name"]["include"]) <= ours:
         return {"enforcement": "disabled"}
-    excluded = names.get("exclude", []) + [ref for branch in branches
-                                           if (ref := "refs/heads/" + branch) not in names.get("exclude", [])]
-    return {"conditions": {**ruleset["conditions"], "ref_name": {**names, "exclude": excluded}}}
+    return excluding(ruleset, branches)
 
 
 def install(api, repo, policy, *, saved_on=None, apply=False):
     """Put the version 2 rules on develop and on the trunk.
 
     saved_on is the number of the pull request that receives the former rules;
-    the first copy stays the only one. Without it nothing former is lifted nor
+    what a copy there already holds is not saved again. Without it nothing former is lifted nor
     replaced: what is in the way is reported, and the state is blocked. A drift
     of the rules this program installed is repaired either way.
 
     The report: state (conform, drift in a dry run, repaired, blocked, or
     not-locked when GitHub refuses rules for the plan), drift, changes,
-    blockers (what still blocks, each with its reason), saved (URL of the copy).
+    blockers (what still blocks, each with its reason), saved (URL of the first copy).
     """
     repository_name(repo)
     metadata = api.request("GET", f"repos/{repo}")
@@ -241,7 +269,7 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
         raise ValueError(f"trunk is {trunk_branch(policy)}, but the default branch is {trunk}")
     endpoint, desired = f"repos/{repo}/rulesets", desired_rules(policy, trunk)
     contexts, drift, changes, blockers = required_contexts(policy, trunk), [], [], []
-    lifts, on_develop = [], []
+    lifts, lifted, on_develop = [], set(), []
     saved, locked = None, True
 
     try:
@@ -278,9 +306,11 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
             continue
         why = "; ".join(f"{branch}: {reason}" for branch, reason in reasons.items())
         if local:
-            (on_develop if "develop" in reasons else lifts).append((
-                f"ruleset {ruleset['name']} ({why})", "PUT", f"{endpoint}/{number}",
-                without_branches(ruleset, reasons, trunk)))
+            lifts.append((f"ruleset {ruleset['name']} ({why})", "PUT", f"{endpoint}/{number}",
+                          without_branches(ruleset, reasons, trunk)))
+            lifted.add(number)
+            if "develop" in reasons:
+                on_develop.append((number, ruleset))
         else:
             # Only an administrator of the organization can change it.
             blockers.append(f"organization ruleset {ruleset['name']} ({why})")
@@ -288,36 +318,40 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
         if reason := protection_blocks(protection, contexts[branch]):
             lifts.append((f"classic protection of {branch} ({reason})", "DELETE",
                           f"repos/{repo}/branches/{quote(branch, safe='')}/protection", None))
+            lifted.add(branch)
 
     if saved_on is None:
-        blockers += [name for name, *_ in on_develop + lifts]
-        lifts, on_develop = [], []
+        blockers += [name for name, *_ in lifts]
+        lifts = []
     if absent and blockers:
         # develop comes before our rules, which would refuse a new branch, and
         # something may refuse it already: a person's to lift before anything.
-        missing, lifts, on_develop = [], [], []
+        missing, lifts = [], []
     if saved_on is not None:
-        previous = saved_comment(api, repo, saved_on)
-        if previous is None and apply and (missing or lifts or on_develop):
-            previous = api.request("POST", f"repos/{repo}/issues/{saved_on}/comments", {"body": saved_body({
-                "rulesets": list(rulesets.values()), "branch_protection": {
-                    branch: restorable(found) for branch, found in protections.items()},
-                "allow_merge_commit": metadata.get("allow_merge_commit")})})
+        copies = saved_copies(api, repo, saved_on)
+        kept = {item["id"] for _, held in copies for item in held["rulesets"]}
+        former = {
+            "rulesets": [{**item, "id": number} for number, item in rulesets.items()
+                         if number not in kept and not (item.get("source_type") == "Repository" and item["name"] in own)],
+            "branch_protection": {branch: restorable(found) for branch, found in protections.items() if not any(
+                held["branch_protection"].get(branch) == restorable(found) for _, held in copies)},
+            "allow_merge_commit": metadata.get("allow_merge_commit")}
+        # The first copy holds all of them. A later one, what appeared since and
+        # is about to go: never our own rules, nor what a copy already holds.
+        unsaved = any(item["id"] in lifted for item in former["rulesets"]) or any(
+            branch in lifted for branch in former["branch_protection"])
+        if apply and (unsaved and lifts or not copies and (missing or lifts)):
+            copies.append((api.request("POST", f"repos/{repo}/issues/{saved_on}/comments",
+                                       {"body": saved_body(former)}), former))
             changes.append({"saved_on": saved_on})
-        saved = previous and previous.get("html_url")
-
-    def lift(items):
-        for name, method, target, payload in items:
-            drift.append("blocks: " + name)
-            if apply:
-                api.request(method, target, payload)
-                changes.append({"lifted": name})
+        saved = copies[0][0].get("html_url") if copies else None
 
     if absent and not blockers:
-        # Cut after the former rules that may refuse it, and before ours.
-        lift(on_develop)
-        on_develop = []
+        # Cut once the former rules that may refuse it let develop alone go, and
+        # before ours. The trunk keeps them until ours are on.
         if apply:
+            for number, ruleset in on_develop:
+                api.request("PUT", f"{endpoint}/{number}", excluding(ruleset, ["develop"]))
             tip = api.request("GET", f"repos/{repo}/git/ref/heads/{trunk}")["object"]["sha"]
             api.request("POST", f"repos/{repo}/git/refs", {"ref": "refs/heads/develop", "sha": tip})
             changes.append({"created": "develop", "sha": tip})
@@ -332,7 +366,11 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
               for item in missing]
     if apply and missing:
         changes += reconcile_rules(api, endpoint, desired, apply=True, local_only=True)
-    lift(on_develop + lifts)
+    for name, method, target, payload in lifts:
+        drift.append("blocks: " + name)
+        if apply:
+            api.request(method, target, payload)
+            changes.append({"lifted": name})
     drift += ["blocks: " + name for name in blockers]
 
     state = ("not-locked" if not locked else "blocked" if blockers
