@@ -17,6 +17,8 @@
 #   develop/policy_fails  present: reading develop's policy fails with HTTP 502
 #   pr_base         the base of the open pull requests; absent: main
 #   ready_fails     present: marking a pull request ready fails (not --undo)
+#   undo_fails      present: making a pull request a draft fails
+#   pr_read_fails   present: reading one pull request fails with HTTP 502
 #   pr_draft        present: the open pull requests are drafts
 #   policy_fails    present: reading it fails with HTTP 502 (not a 404)
 #   view_fails      present: `gh repo view` fails
@@ -150,7 +152,7 @@ case "$sub" in
             ready)  # gh pr ready <url> [--undo]
                 repo="${pos2#https://github.com/}"; repo="${repo%/pull/*}"
                 case "$ARGS" in
-                    *--undo*) : > "$D/$repo/pr_draft" ;;
+                    *--undo*) [ -e "$D/$repo/undo_fails" ] && die "HTTP 502 (draft failed)"; : > "$D/$repo/pr_draft" ;;
                     *) [ -e "$D/$repo/ready_fails" ] && die "HTTP 502 (ready failed)"; rm -f "$D/$repo/pr_draft" ;;
                 esac ;;
             *) unknown ;;
@@ -168,7 +170,7 @@ case "$sub" in
         F="$R"
         if [ "$query" = ref=develop ]; then F="$R/develop"; query=ref=main; fi
         case "$method $tail" in
-            "GET /pulls/"*) out "$(jq -n --arg b "$(cat "$R/pr_base" 2>/dev/null || echo main)" --argjson d "$([ -e "$R/pr_draft" ] && echo true || echo false)" '{base:{ref:$b}, draft:$d}')" ;;
+            "GET /pulls/"*) [ -e "$R/pr_read_fails" ] && refuse 502 "pull request lookup failed"; out "$(jq -n --arg b "$(cat "$R/pr_base" 2>/dev/null || echo main)" --argjson d "$([ -e "$R/pr_draft" ] && echo true || echo false)" '{base:{ref:$b}, draft:$d}')" ;;
             "PATCH /pulls/"*) printf '%s' "$base" > "$R/pr_base"; out '{}' ;;
             "GET ")
                 [ -s "$R/visibility" ] || refuse 502 "visibility lookup failed"

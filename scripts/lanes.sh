@@ -36,12 +36,14 @@ BASE="refs/remotes/origin/${LANES_BASE:-}"
 git rev-parse --verify -q "$BASE^{commit}" >/dev/null || BASE="${LANES_BASE_SHA:-}"
 HEAD="${LANES_HEAD_SHA:-HEAD}"
 
-declares_v2() {   # declares_v2 <revision>: certainly or possibly
+declares_v2() {   # declares_v2 <revision>
     # Read whole, then searched: a pipe cut short by grep would read as "no policy".
-    # A \u escape can spell "version" out of sight: only the parser can tell then.
+    # JSON may write the letters of the key as \u escapes, never the number.
     local text
-    text="$(git cat-file blob "$1:$POLICY" 2>/dev/null | tr -d '[:space:]\0')"
-    grep -aqE '"version":2([^0-9.]|$)|\\u' <<< "$text"
+    text="$(git cat-file blob "$1:$POLICY" 2>/dev/null | tr -d '[:space:]\0' | LC_ALL=C sed \
+        -e 's/\\u0076/v/g' -e 's/\\u0065/e/g' -e 's/\\u0072/r/g' -e 's/\\u0073/s/g' \
+        -e 's/\\u0069/i/g' -e 's/\\u006[fF]/o/g' -e 's/\\u006[eE]/n/g')"
+    grep -aqE '"version":2([^0-9.]|$)' <<< "$text"
 }
 ENROLLED=false
 if declares_v2 "$BASE"; then ENROLLED=true; elif ! declares_v2 "$HEAD"; then exit 0; fi
