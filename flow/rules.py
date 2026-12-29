@@ -19,7 +19,7 @@ import sys
 from urllib.parse import quote
 
 from flow_api import APIError, GitHub, plan_refuses_rules, reconcile_rules, repository_name
-from flow_policy import ACTIONS_APP_ID, trunk_branch
+from flow_policy import ACTIONS_APP_ID, PROMOTION_PREFIX, trunk_branch
 from promotion import BOT_LOGIN, GATE_JOB, STATUS_CONTEXT, effective_policy
 
 APP_ID = 5136597
@@ -29,6 +29,8 @@ SAVED_MARKER = "<!-- flow-former-rules -->"
 # GitHub refuses a longer comment.
 COMMENT_LIMIT = 65536
 VERSION_1 = {"flow-develop", "flow-main", "flow-writer"}
+# A branch that stands for those of the promotions, and the pattern of them all.
+A_PROMOTION, PROMOTIONS = PROMOTION_PREFIX + "x", PROMOTION_PREFIX + "*"
 # They hold no merge back. Any rule this file does not know is taken as one
 # that does.
 HARMLESS_RULES = {"deletion", "non_fast_forward", "creation", "copilot_code_review"}
@@ -64,7 +66,9 @@ def desired_rules(policy, trunk):
                 {"type": "pull_request", "parameters": {
                     "required_approving_review_count": 0, "dismiss_stale_reviews_on_push": False,
                     "require_code_owner_review": False, "require_last_push_approval": False,
-                    "required_review_thread_resolution": False, "allowed_merge_methods": methods}},
+                    "required_review_thread_resolution": False, "allowed_merge_methods": methods,
+                    # Named, or one that is added would not be seen as a drift.
+                    "required_reviewers": []}},
                 {"type": "required_status_checks", "parameters": {
                     # A promotion never holds the merge commit of the one before.
                     "strict_required_status_checks_policy": False,
@@ -97,16 +101,19 @@ def rule_blocks(rule, contexts):
         if given.get("required_review_thread_resolution"):
             return "conversations must be resolved"
         if (given.get("required_approving_review_count") or given.get("require_code_owner_review")
-                or given.get("require_last_push_approval") or given.get("required_reviewers")):
+                or given.get("require_last_push_approval")
+                # With zero, a team is asked and its answer is not waited for.
+                or any(item.get("minimum_approvals") for item in given.get("required_reviewers") or ())):
             return "approval required"
         return ""
     return "rule " + kind
 
 
 def refuses_creation(rule):
-    """Whether a rule that holds no merge back may still refuse a new branch."""
-    return rule["type"] == "creation" or (rule["type"] == "required_status_checks" and not (
-        rule.get("parameters") or {}).get("do_not_enforce_on_create"))
+    """Whether a rule may refuse a new branch, cut on an existing commit."""
+    return rule["type"] in ("creation", "branch_name_pattern") or (
+        rule["type"] in ("required_status_checks", "workflows")
+        and not (rule.get("parameters") or {}).get("do_not_enforce_on_create"))
 
 
 def protection_blocks(protection, contexts):
@@ -145,14 +152,15 @@ def read_protection(api, repo, branch):
         raise
 
 
-def read_former(api, repo, branches):
+def read_former(api, repo, branches, new):
     """(rulesets by id, reasons by (id, branch), protections by branch).
 
-    Every active ruleset of any level that applies to one of the branches, and
-    their classic protections. GitHub resolves the patterns itself.
+    Every active ruleset of any level that applies to one of the branches or to
+    the new one, and the classic protections of the first. GitHub resolves the
+    patterns itself.
     """
     rulesets, applying = {}, {}
-    for branch in branches:
+    for branch in (*branches, new):
         for rule in api.pages(f"repos/{repo}/rules/branches/{quote(branch, safe='')}"):
             applying.setdefault((rule["ruleset_id"], branch), []).append(rule)
             rulesets.setdefault(rule["ruleset_id"], None)
@@ -282,7 +290,7 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
 
     try:
         missing = reconcile_rules(api, endpoint, desired, local_only=True)
-        rulesets, applying, protections = read_former(api, repo, ("develop", trunk))
+        rulesets, applying, protections = read_former(api, repo, ("develop", trunk), A_PROMOTION)
     except APIError as error:
         if not plan_refuses_rules(error):
             raise
@@ -302,28 +310,27 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
         local = ruleset.get("source_type") == "Repository"
         if local and ruleset["name"] in own:
             continue
-        reasons, creation = {}, False
+        reasons = {}
         for branch in contexts:
             for rule in applying.get((number, branch), ()):
                 reason = ("rule of version 1" if local and ruleset["name"] in VERSION_1
                           else rule_blocks(rule, contexts[branch]))
                 if reason:
                     reasons[branch] = reason
-                elif absent and branch == "develop" and refuses_creation(rule):
-                    creation = True
-        if creation and not reasons:
-            # It holds no merge back: develop alone leaves it.
-            why, payload = "develop: branch creation refused", excluding(ruleset, ["develop"])
-        else:
-            why = "; ".join(f"{branch}: {reason}" for branch, reason in reasons.items())
-            payload = without_branches(ruleset, reasons, trunk)
-        creation = creation or "develop" in reasons
-        if not why:
+        merging = bool(reasons)
+        # The branches to create: those of the promotions, and develop if need be.
+        for branch, name in ((A_PROMOTION, PROMOTIONS), *([("develop", "develop")] if absent else [])):
+            if any(refuses_creation(rule) for rule in applying.get((number, branch), ())):
+                reasons.setdefault(name, "branch creation refused")
+        if not reasons:
             continue
+        why = "; ".join(f"{branch}: {reason}" for branch, reason in reasons.items())
+        # A rule that holds no merge back stays on what it does not refuse.
+        payload = without_branches(ruleset, reasons, trunk) if merging else excluding(ruleset, reasons)
         if local:
             lifts.append((f"ruleset {ruleset['name']} ({why})", "PUT", f"{endpoint}/{number}", payload))
             lifted.add(number)
-            if creation:
+            if "develop" in reasons:
                 on_develop.append((number, ruleset))
         else:
             # Only an administrator of the organization can change it.
@@ -354,7 +361,8 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
         # is about to go: never our own rules, nor what a copy already holds.
         unsaved = any(item["id"] in lifted for item in former["rulesets"]) or any(
             branch in lifted for branch in former["branch_protection"])
-        if apply and (unsaved and lifts or not copies and (missing or lifts)):
+        if apply and (unsaved and lifts or not copies and (
+                missing or lifts or metadata.get("allow_merge_commit") is not True)):
             copies.append((api.request("POST", f"repos/{repo}/issues/{saved_on}/comments",
                                        {"body": saved_body(former)}), former))
             changes.append({"saved_on": saved_on})

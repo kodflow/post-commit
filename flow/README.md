@@ -73,7 +73,7 @@ the gate on those files, and `changed_ci_files` lists them.
 | `waiting` | A run is absent or going on, or GitHub has not computed the merge | pending |
 | `red` | A job failed, timed out or was cancelled: "re-run failed jobs" may clear it | failure |
 | `refused` | No new run clears it: a skipped, neutral, missing or duplicated check, a moved trunk, a conflict, an invalid policy, a merge GitHub refuses. It takes another promotion | failure |
-| `merged` | Done | unchanged |
+| `merged` | Done | success; failure when somebody else than the App merged it, or when the trunk had moved |
 
 `refused` wins over `waiting`, which wins over `red`: failed jobs run again only
 once the run is over. In a red run, a skipped or missing summary counts as red.
@@ -85,11 +85,15 @@ with the tree of the trial merge that the CI tested, and moves the trunk to it
 without force: GitHub refuses when the trunk has moved, and shows the pull request
 as merged otherwise. In both cases the merge commit is read afterwards: when its
 first parent is not the trunk that was tested, for example because somebody had
-suspended the rules, the promotion is said red on its pull request.
+suspended the rules, the promotion is said red on its pull request. So is one that
+a person merged: the App merges what is proved, and only that.
 
 **Renaming a promotion check** takes two promotions, since the trunk still asks
 for the old name: first the workflow reports both names and the policy asks for
-the new one, then the old name goes. The same holds for the path of `full`.
+the new one, then the old name goes. During the first one the old summary is an
+ordinary job: the new one lists it in its `needs`, and its condition becomes
+`always() && needs.<first job>.result == 'success'`. The same holds for the path
+of `full`: the old file takes an `extra-workflow` exception until the second.
 
 **Branch rules.** `rules.py` installs three rulesets, always on the repository,
 never on its organization:
@@ -106,9 +110,9 @@ allows merge commits.
 
 It replaces what would hold a promotion back: another required check, squash
 only, required conversations or approvals, an up-to-date branch, signed commits,
-and any rule it does not know. A ruleset for `develop` or the trunk alone is
-disabled; one that also covers other branches keeps them and excludes these two;
-a classic branch protection is deleted. Tags, other branches and whatever does
+any rule it does not know, and what refuses the creation of a `promote/` branch. A
+ruleset for `develop` or the trunk alone is disabled; one that also covers other
+branches keeps them and excludes the ones it is in the way of; a classic branch protection is deleted. Tags, other branches and whatever does
 not block, the `post-commit` ruleset included, stay as they are. An organization
 ruleset is reported as a blocker: only its administrator can change it.
 
@@ -121,30 +125,41 @@ them on, nothing is lifted and the state is `blocked`. The version 1 rulesets
 three names above belong to this program: a difference in one of them is a drift,
 which the daily run repairs without a copy.
 
-- With a CI, or from version 1, the first promotion installs the rules.
+- With a CI, or from version 1, the first promotion installs the rules. Coming from
+  version 1, see `ci-develop` green on the enrolment pull request before it enters
+  `develop`: version 1 does not wait for it, and leaves the repository as soon as
+  `develop` holds version 2. If it entered red, or with a policy that is refused,
+  nothing can enter `develop` any more: an administrator disables `flow-develop`
+  and `flow-writer`, merges the correction, sets both active again, and gives the
+  command.
 - Without a CI, once the policy is on the trunk:
   `python3 flow/rules.py --repository owner/name --saved-on <pull request> --apply`
 - The daily run keeps them once the trunk holds a version 2 policy. A `blocked`
   repository makes it red; the command above clears it.
 - Where GitHub refuses rules for the plan, the state is `not-locked`.
 
-**Going back**, by an administrator, in this order:
+**Going back**, by an administrator, in one sitting: the daily run undoes it
+halfway.
 
-1. Disable the three `promotion-*` rulesets.
-2. Take the version 2 policy off the trunk, or the daily run puts them back. On a
-   repository that was on version 1 (post-commit, ktn-linter), put the version 1
-   policy and every file its `managed_files` pins back on the trunk **and** on
-   `develop`: the version 1 controller skips a repository whose `develop` holds
-   version 2, and its rules would then wait for ever.
-3. Only then, put the former rules back, from every saved comment of the enrolment
-   pull request: the first, and those of the rules that appeared later. Each
-   ruleset they hold was active: set it to `active` if it is now disabled, or
-   `PUT repos/{repo}/rulesets/{id}` its saved copy if a branch was excluded from
-   it. No other ruleset changes: the `promotion-*` ones stay disabled.
-4. For each branch under `branch_protection` in any of these comments, `PUT
+1. Disable the three `promotion-*` rulesets and the `post-commit` one, whose check
+   refuses any change that takes the policy away.
+2. Push to the trunk, without a pull request, a commit that removes the policy. On a
+   repository that was on version 1 (post-commit, ktn-linter), it puts back the
+   version 1 policy and every file its `managed_files` pins instead, and the same
+   goes to `develop`: the version 1 controller skips a repository whose `develop`
+   holds version 2, and its rules would then wait for ever.
+3. Set `post-commit` active again.
+4. Put the former rules back, from every saved comment of the enrolment pull
+   request: the first, and those of the rules that appeared later. Each ruleset
+   they hold was active: set it to `active` if it is now disabled, or
+   `PUT repos/{repo}/rulesets/{id}` with the saved `conditions` alone if a branch
+   was excluded from it. The `promotion-*` ones stay disabled.
+5. For each branch under `branch_protection` in any of these comments, `PUT
    repos/{repo}/branches/{branch}/protection` with its `protection` object, as it
    is; when its `required_signatures` is true, `POST` to
    `repos/{repo}/branches/{branch}/protection/required_signatures`.
+6. When the first comment holds `"allow_merge_commit": false`, `PATCH repos/{repo}`
+   with it.
 
 **Where the fleet stands.** `bash scripts/enforce.sh --audit --all` prints one
 state per repository, forks and empty ones included:
@@ -203,8 +218,9 @@ repository cannot be read from here: it always takes the exception.
 a job needs to be in the `needs` of one of them only.
 
 **What the runner needs.** git, bash, and for a version 2 repository python3
-3.10 or later. PyYAML is installed for the run, pinned by hash, when it is
-missing. What the check cannot get or read refuses the pull request.
+3.10 or later with PyYAML. When PyYAML is missing it is installed for the run,
+pinned by hash, on Linux with Python 3.10 to 3.14 only; on any other runner,
+install it yourself. What the check cannot get or read refuses the pull request.
 
 ### Writing `quick` and `full`
 
@@ -213,6 +229,10 @@ missing. What the check cannot get or read refuses the pull request.
 `reopened`. Neither starts on `synchronize`, neither has a `paths` filter, which
 would leave a required check pending for ever. Other events are free (`push` with
 named branches, `workflow_dispatch`, `schedule`).
+
+A change of base starts nothing, the one GitHub makes when the branch under a
+stacked pull request is merged and deleted included. `ci-develop` is then missing:
+`gh pr ready --undo N && gh pr ready N` starts it.
 
 A complete `quick.yml`:
 
@@ -309,9 +329,11 @@ first one and its condition adds `&& needs.<first job>.result == 'success'`.
 
 **CodeRabbit.** It reviews the pull requests to `develop`, and by default reads
 the default branch only. The pull request that brings the policy sets this in
-`.coderabbit.local.yaml`:
+`.coderabbit.local.yaml`; when the file already exists, only `reviews` is added to
+it:
 
 ```yaml
+inheritance: true
 reviews:
   auto_review:
     enabled: true
@@ -342,7 +364,7 @@ repositories included.
 
 | Step | On a person's command | On the run that takes over |
 |---|---|---|
-| 1 | The person is an administrator of the target, or nothing is done. So is whoever runs an old run again | The App opened the pull request it was given as a promotion, or the run stops |
+| 1 | The person is an administrator of the target, or nothing is done and the run in progress goes on. So is whoever runs an old run again | The App opened the pull request it was given as a promotion, or the run stops |
 | 2 | A red left on the trunk by the last promotion, or by one merged in the last 24 hours, is reported, if it was not | |
 | 3 | An open promotion, neither red nor refused, is followed | |
 | 4 | `develop` holds a valid version 2 policy, is ahead of the trunk, and its last pull request has a green `ci-develop` when the policy names `quick` | |
@@ -354,9 +376,10 @@ repositories included.
 
 A step that fails stops the command there: a red promotion stays open when
 `develop` cannot be promoted. A command replaces the run in progress, so it also
-follows the promotions merged before it until they are reported. When it stops
-before that, it starts a run that does; when it finds nothing new to promote, it
-follows the last one. After 50 minutes the run starts itself again with the
+follows the open promotion, and those merged before it until they are reported. When
+it stops before that, it starts a run that does. When it finds nothing new to
+promote, it follows the last one if its report is still due, and otherwise ends red
+saying so. After 50 minutes the run starts itself again with the
 number of the pull request, since the App's token lasts an hour. That run only
 follows: it never opens nor closes a promotion. When the checks have not started
 30 minutes after the opening, the promotion counts as refused; a run that waits
@@ -367,13 +390,16 @@ attempt. It mentions the person, gives the reason, links the red jobs, names tho
 quick lane never ran, and lists the pull requests since the last promotion.
 A publication that ends red gets one too: the push of the merge, and the
 workflows that start within two minutes of the end of one of its runs
-(`workflow_run`). A run that waits for an approval is not waited for. The logs
-are public: for a private target they hold its name and the outcome only.
+(`workflow_run`). A run that waits for an approval is not waited for. A deployment
+that the push of a later promotion cancelled is said red too. The logs are public:
+for a private target they hold its name, the number of the pull request and the
+outcome only.
 
 **After a red.** If a machine failed, "Re-run failed jobs" on the pull request,
 then the same command: it follows the same commit. Otherwise correct it on
 `develop`, then the same command: it closes that promotion and takes the new tip.
-Closing the pull request abandons it.
+Closing the pull request abandons it; when no run follows it any more, its branch
+stays until somebody deletes it.
 
 **The run is green** only when the promotion is merged and what it published is
 green, or when another run has taken over. Each error of GitHub is tried five
@@ -396,7 +422,7 @@ been open for more than a day.
 
 **When the command itself is broken**, run the repaired one before it is merged:
 `bash scripts/promote.sh owner/name --ref <branch of post-commit>`. The runs that take
-over stay on that branch.
+over stay on that branch, or on the default one when it is gone.
 
 # Version 1
 

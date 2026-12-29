@@ -367,6 +367,19 @@ def post_status(api, facts, decision):
         "context": STATUS_CONTEXT, "state": state, "description": text})
 
 
+def refusal(error):
+    """What an error of GitHub on a merge says; None when it says nothing sure."""
+    text = error.message.lower()
+    # 403 for a rate limit, 405 while another merge is written: a minute is enough.
+    if error.status == 403 and "rate limit" in text or error.status == 405 and "base branch was modified" in text:
+        return Decision(WAITING, (Finding(WAITING, "merge-to-retry", error.message),))
+    if error.status == 422 and "fast forward" in text.replace("-", " "):
+        return Decision(REFUSED, (Finding(REFUSED, "trunk-moved"),))
+    if error.status in (403, 404, 405, 409, 422):
+        return Decision(REFUSED, (Finding(REFUSED, f"merge-refused-{error.status}", error.message),))
+    return None
+
+
 def merge(api, facts):
     """Merge a ready promotion. The decision says what came of it."""
     repo, pr = facts.repo, facts.pr
@@ -385,11 +398,8 @@ def merge(api, facts):
         if done.get("merged") is True:
             return Decision(MERGED)
     except APIError as error:
-        # 405 too when another merge is being written: the next look says more.
-        if error.status == 405 and "base branch was modified" in error.message.lower():
-            return Decision(WAITING, (Finding(WAITING, "merge-to-retry", error.message),))
-        if error.status in (403, 404, 405, 409, 422):
-            return Decision(REFUSED, (Finding(REFUSED, f"merge-refused-{error.status}", error.message),))
+        if said := refusal(error):
+            return said
     except OSError:
         pass
     # No answer: the merge may have happened. The next look reads it.
@@ -434,10 +444,8 @@ def land(api, facts):
         api.request("PATCH", f"repos/{repo}/git/refs/heads/{facts.trunk}", {"sha": commit, "force": False})
         return Decision(WAITING, (Finding(WAITING, NOT_SHOWN),))
     except APIError as error:
-        if error.status == 422 and "fast forward" in error.message.lower().replace("-", " "):
-            return Decision(REFUSED, (Finding(REFUSED, "trunk-moved"),))
-        if error.status in (403, 404, 409, 422):
-            return Decision(REFUSED, (Finding(REFUSED, f"merge-refused-{error.status}", error.message),))
+        if said := refusal(error):
+            return said
     except OSError:
         pass
     return Decision(WAITING, (Finding(WAITING, "merge-outcome-unknown"),))

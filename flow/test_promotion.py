@@ -427,6 +427,8 @@ class SettleTests(PromotionCase):
 
     def test_a_merge_without_a_clear_answer_is_looked_at_again(self):
         for answer, reason in (
+                (APIError("merge", 403, message="You have exceeded a secondary rate limit"),
+                 "merge-to-retry: You have exceeded a secondary rate limit"),
                 (APIError("merge", 502), "merge-outcome-unknown"), (APIError("merge"), "merge-outcome-unknown"),
                 (OSError(), "merge-outcome-unknown"), ({"merged": False}, "merge-outcome-unknown"),
                 (APIError("merge", 405, message="Base branch was modified. Review and try the merge again."),
@@ -519,6 +521,7 @@ class UnlockedTests(PromotionCase):
     def test_another_refusal_is_said_and_a_lost_answer_is_looked_at_again(self):
         for error, outcome, reason in (
                 (APIError("refs", 403, message="no"), REFUSED, "merge-refused-403: no"),
+                (APIError("refs", 403, message="API rate limit exceeded"), WAITING, "merge-to-retry: API rate limit exceeded"),
                 (APIError("refs", 422, message="odd"), REFUSED, "merge-refused-422: odd"),
                 (APIError("refs", 502), WAITING, "merge-outcome-unknown"), (OSError(), WAITING, "merge-outcome-unknown")):
             self.api = FakeGitHub()

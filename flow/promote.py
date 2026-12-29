@@ -1,16 +1,17 @@
 """Promote develop to the trunk of one repository, on the order of a person.
 
+  promote.py administrator TARGET LOGIN...   exit 1 unless each person is one of the target
   promote.py order TARGET LOGIN...   on a person's command: give the number of the promotion to follow
   promote.py follow TARGET NUMBER    follow that one until it is merged and published, red or refused
   promote.py overdue TARGET TRUNK    exit 1 when a promotion has been open for more than a day
 
-promote.yml runs order, then follow. After FOLLOW_FOR it starts itself again
-with the number: that run calls follow alone, which never opens nor closes a
-promotion. What a promotion needs to merge is promotion.py's business.
+promote.yml runs administrator, then order, then follow. After FOLLOW_FOR it
+starts itself again with the number: that run calls follow alone, which never
+opens nor closes a promotion. What a promotion needs to merge is promotion.py's business.
 
 This repository's logs are public. A line printed here names the target and
 nothing else about a private one: job names, reasons and GitHub's answers go on
-the pull request of the target.
+the pull request of the target. Its number shows, in the steps of promote.yml.
 
 Any call may be lost after GitHub acted on it, so each write first looks at what
 is already there, and retry() may run the whole of it again.
@@ -56,7 +57,7 @@ class Stop(Exception):
     def __init__(self, message, detail=""):
         super().__init__(message)
         self.detail = detail
-        self.due = None     # a merged promotion another run has to follow
+        self.due = None     # a promotion another run has to follow
 
 
 class NothingToPromote(Stop):
@@ -116,7 +117,7 @@ def code(text):
 class Promoter:
     def __init__(self, api, repo, *, sleep=time.sleep, now=lambda: datetime.now(timezone.utc), log=print):
         self.api, self.sleep, self.now, self.log = api, sleep, now, log
-        self.public, self.said, self.placed = False, None, {}
+        self.public, self.said, self.placed, self.left = False, None, {}, None
         found = self.retry("read the repository", lambda: api.request("GET", f"repos/{repository_name(repo)}"))
         # GitHub's own spelling: heads are compared with it.
         self.repo, self.trunk = found["full_name"], found["default_branch"]
@@ -248,34 +249,42 @@ class Promoter:
         """The number of the promotion to follow, opened when there is none."""
         for login in dict.fromkeys(logins):
             self.require_administrator(login)
-        # This run replaced the one that followed them: whatever it ends on, it
-        # follows those whose report is due, or hands them over.
-        due = self.due(self.retry("read the last promotions", self.recently_merged))
+        # This run replaced the one that followed the open promotion, and those
+        # whose report is due. Whatever it ends on, it follows one of them, which
+        # reports the others, or hands it over.
+        self.left = None
         try:
             return self.promote(logins[-1])
-        except NothingToPromote:
-            if not due:
-                raise
-            self.say("nothing new to promote: following the last promotion", f"#{due[0]['number']}")
-            return due[0]["number"]
         except Stop as error:
-            error.due = due[0]["number"] if due else None
+            error.due = self.left
             raise
+
+    def open_promotions(self):
+        return self.retry("list the open promotions", lambda: open_promotions(self.api, self.repo, self.trunk))
 
     def due(self, merged):
         """Those whose report has to wait; the others are reported."""
         return [pr for pr in merged if self.report(pr) is None]
 
     def promote(self, login):
-        dead = []
-        for pr in self.retry("list the open promotions", lambda: open_promotions(self.api, self.repo, self.trunk)):
+        opened, dead = self.open_promotions(), []
+        self.left = opened[0]["number"] if opened else None
+        due = self.due(self.retry("read the last promotions", self.recently_merged))
+        for pr in opened:
             facts, decision = self.retry("judge the open promotion",
                                          lambda number=pr["number"]: judge(self.api, self.repo, number))
             if unless_stalled(facts, decision, self.now()).outcome not in (RED, REFUSED):
                 self.say("a promotion is already open: following it", f"#{pr['number']}")
                 return pr["number"]
             dead.append(pr)
-        commit, trunk_sha, policy, enrolling = self.check_develop()
+        self.left = due[0]["number"] if due else None
+        try:
+            commit, trunk_sha, policy, enrolling = self.check_develop()
+        except NothingToPromote:
+            if not due:
+                raise
+            self.say("nothing new to promote: following the last promotion", f"#{self.left}")
+            return self.left
         # Before the former one is closed: what stops here leaves it as it is.
         if enrolling:
             self.install(commit, policy, login)
@@ -383,6 +392,10 @@ class Promoter:
         self.say("former promotion closed", f"#{pr['number']}")
 
     def delete_branch(self, pr):
+        if any(other["head"]["ref"] == pr["head"]["ref"] for other in self.open_promotions()):
+            # Another promotion of the same commit: GitHub would close it.
+            return
+
         def delete():
             try:
                 self.api.request("DELETE", f"repos/{self.repo}/git/refs/heads/{pr['head']['ref']}")
@@ -503,19 +516,28 @@ class Promoter:
         return placed and not red
 
     def well_placed(self, pr):
-        """Whether the merge landed on the trunk the promotion was tested on."""
+        """Whether the App merged it, which it does once it is proved, on the
+        trunk it was tested on."""
         number = pr["number"]
         if number not in self.placed:
+            # A list does not say who merged.
+            by = (self.retry("read the promotion", lambda: self.get(f"pulls/{number}")).get("merged_by") or {}).get("login")
             parent = self.retry("read the merge commit", lambda: merged_elsewhere(self.api, self.repo, pr))
+            reason, text = "", ""
+            if by != BOT_LOGIN:
+                reason = "merged-by-somebody-else"
+                text = (f"@{by or 'ghost'} merged it, not the App, so nothing says that its checks were green. "
+                        "Look at them, and correct what is red on `develop`.")
+            elif parent:
+                reason = "trunk-moved-during-the-merge"
+                text = (f"it was tested on {pr['base']['sha']}, but `{self.trunk}` had moved to {parent} when it was merged. "
+                        f"Nobody tested the two together. Bring `{self.trunk}` back into `develop`, then promote again.")
             # Said again when it went well: a lost answer had left it pending.
-            decision = Decision(RED, (Finding(RED, "trunk-moved-during-the-merge"),)) if parent else Decision(READY)
+            decision = Decision(RED, (Finding(RED, reason),)) if reason else Decision(READY)
             self.retry("post the status", lambda: post_status(self.api, Facts(self.repo, self.trunk, pr), decision))
-            if parent:
-                self.comment(number, "<!-- promote:trunk-moved -->",
-                             f"{self.author(pr)} this promotion is **red**: it was tested on {pr['base']['sha']}, but "
-                             f"`{self.trunk}` had moved to {parent} when it was merged. Nobody tested the two together. "
-                             f"Bring `{self.trunk}` back into `develop`, then promote again.")
-            self.placed[number] = parent is None
+            if reason:
+                self.comment(number, f"<!-- promote:{reason} -->", f"{self.author(pr)} this promotion is **red**: {text}")
+            self.placed[number] = not reason
         return self.placed[number]
 
 
@@ -530,8 +552,10 @@ def output(name, value):
 
 def main(argv=None):
     command, *arguments = (sys.argv[1:] if argv is None else argv) or [""]
-    if (command, len(arguments)) not in (("follow", 2), ("overdue", 2)) and not (command == "order" and len(arguments) > 1):
-        print("usage: promote.py order TARGET LOGIN... | follow TARGET NUMBER | overdue TARGET TRUNK", file=sys.stderr)
+    if (command, len(arguments)) not in (("follow", 2), ("overdue", 2)) and not (
+            command in ("administrator", "order") and len(arguments) > 1):
+        print("usage: promote.py administrator TARGET LOGIN... | order TARGET LOGIN... | follow TARGET NUMBER"
+              " | overdue TARGET TRUNK", file=sys.stderr)
         return 2
     promoter = None
     try:
@@ -541,6 +565,10 @@ def main(argv=None):
                 return 1
             return 0
         promoter = Promoter(GitHub(), arguments[0])
+        if command == "administrator":
+            for login in arguments[1:]:
+                promoter.require_administrator(login)
+            return 0
         if command == "order":
             output("number", promoter.order(arguments[1:]))
             return 0
