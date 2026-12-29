@@ -15,8 +15,9 @@ reviews:
       - 'ci: add the mandatory post-commit gate'
       - 'ci: run every job on the self-hosted kodflow-runner'
       - 'ci(coderabbit): sync .coderabbit.yaml with the central template'
-    enabled: false
+    enabled: true
     drafts: false
-    base_branches: []
+    base_branches:
+      - ^develop$
     labels: []
     auto_incremental_review: false

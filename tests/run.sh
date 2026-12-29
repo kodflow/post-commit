@@ -490,7 +490,7 @@ echo "-- whole repository and refusals to run"
 d=$(mkrepo); upstream "$d"; git -C "$d" checkout -q -b side
 as "$d" owner@personal.example owner@personal.example "Side work"; git -C "$d" tag t1; git -C "$d" checkout -q main
 out="$(cd "$d" && env GITHUB_STEP_SUMMARY=/dev/null "${FOREIGN_ENV[@]}" bash "$GATE" --branches 2>&1)"; rc=$?
-if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q 'denied identity'; then
+if [ "$rc" -eq 1 ] && grep -q 'denied identity' <<< "$out"; then
     PASS=$((PASS+1)); echo "  ok   the whole-repository scan finds a denied identity off the head"
 else FAIL=$((FAIL+1)); printf '  FAIL whole-repository scan (rc %s)\n%s\n' "$rc" "$(printf '%s' "$out" | sed 's/^/       /')"; fi
 rm -rf "$d"
@@ -794,7 +794,7 @@ git -C "$d" add -A; git -C "$d" commit -qm "chore: one artefact per pattern"
 out="$(cd "$d" && env GITHUB_STEP_SUMMARY=/dev/null bash "$GATE" HEAD HEAD~1..HEAD 2>&1)"
 missed=""
 for f in "${REFUSED[@]}"; do
-    printf '%s' "$out" | grep -qF "file=$f" || missed="${missed:+$missed }$f"
+    grep -qF "file=$f" <<< "$out" || missed="${missed:+$missed }$f"
 done
 if [ -z "$missed" ]; then
     PASS=$((PASS+1)); printf '  ok   %s (%s paths)\n' "every pattern refuses its own artefact" "${#REFUSED[@]}"
@@ -930,7 +930,7 @@ rm -rf "$d" "$r"
 d=$(mkrepo); mkdir -p "$d/.claude/logs"; echo '{}' > "$d/.claude/logs/a.jsonl"
 git -C "$d" add -A; git -C "$d" commit -qm "chore: a session log"
 out="$(cd "$d" && env GITHUB_STEP_SUMMARY=/dev/null bash "$GATE" --branches 2>&1)"; rc=$?
-if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q 'agent artefact'; then
+if [ "$rc" -eq 1 ] && grep -q 'agent artefact' <<< "$out"; then
     PASS=$((PASS+1)); printf '  ok   %s\n' "--branches scans the checked-out tree"
 else
     FAIL=$((FAIL+1)); printf '  FAIL %s (want exit 1 and an artefact error, got %s)\n' "--branches scans the checked-out tree" "$rc"
@@ -1005,7 +1005,7 @@ git -C "$d" add -A; git -C "$d" commit -qm "chore: add mcp config"
 r="$(mktemp)"
 out="$(cd "$d" && env GITHUB_STEP_SUMMARY=/dev/null PC_REPORT="$r" bash "$GATE" HEAD HEAD~1..HEAD 2>&1)"; rc=$?
 if [ "$rc" -eq 1 ] && grep -qF 'git rm --cached' "$r" && grep -qF 'mcp.json.tmpl' "$r" \
-   && grep -qF '.gitignore' "$r" && printf '%s' "$out" | grep -qF '::error file=.mcp.json::'; then
+   && grep -qF '.gitignore' "$r" && grep -qF '::error file=.mcp.json::' <<< "$out"; then
     PASS=$((PASS+1)); printf '  ok   %s\n' "the refusal says how to fix it and annotates the path"
 else
     FAIL=$((FAIL+1)); printf '  FAIL %s (rc %s)\n%s\n%s\n' "the refusal says how to fix it and annotates the path" "$rc" "$out" "$(cat "$r")"
@@ -1189,7 +1189,7 @@ rm -f "$RESOLVE"
 # Nothing on this event may read the pull request unguarded, and block-merge
 # stays a pull_request job: a queue entry has no draft to restore.
 STUBF="$ROOT/stub/post-commit.yml"
-grep -A1 -x '  merge_group:' "$STUBF" | grep -qx '    types: \[checks_requested\]'
+grep -qx '    types: \[checks_requested\]' <(grep -A1 -x '  merge_group:' "$STUBF")
 mgok "the stub triggers on merge_group checks_requested" $?
 grep -qx "          && github.event_name == 'pull_request'" "$STUBF"
 mgok "block-merge still runs on pull_request only" $?

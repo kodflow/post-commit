@@ -1,0 +1,46 @@
+# Pull requests to develop. It starts when one is marked ready, never on a push:
+# flow/README.md, "Writing quick and full".
+name: quick
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, reopened, ready_for_review]
+permissions:
+  contents: read
+concurrency:
+  group: quick-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  select:
+    # On a draft only the summary runs, and it is red.
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.select.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: select
+        uses: ./select
+        with:
+          table: .github/select
+  checks:
+    needs: [select]
+    uses: ./.github/workflows/checks.yml
+    with:
+      tests: ${{ contains(fromJSON(needs.select.outputs.jobs), 'test') }}
+  ci-develop:
+    if: always()
+    needs: [select, checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # A test suite that was not selected is skipped inside checks, which stays
+      # a success: no job may be skipped here.
+      - name: every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS"
