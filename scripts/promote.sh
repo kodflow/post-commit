@@ -33,7 +33,7 @@ look=0
 while [ "$look" -lt "$LOOKS" ]; do
     look=$((look + 1))
     # "<status> <conclusion> <status of the step that follows>"
-    state="$(gh api "repos/$CENTER/actions/runs/$run/jobs" --jq '.jobs[0] // {} |
+    state="$(gh api "repos/$CENTER/actions/runs/$run/jobs" --jq '[.jobs[]? | select(.name == "promote")][0] // {} |
         "\(.status // "queued") \(.conclusion // "-") \([.steps[]? | select(.name == "follow the promotion") | .status][0] // "-")"')" || state=""
     case "$state" in
         *" in_progress"|"completed success "*)

@@ -427,6 +427,8 @@ class SettleTests(PromotionCase):
 
     def test_a_merge_without_a_clear_answer_is_looked_at_again(self):
         for answer, reason in (
+                (APIError("merge", 403, message="You have exceeded a secondary rate limit"),
+                 "merge-to-retry: You have exceeded a secondary rate limit"),
                 (APIError("merge", 502), "merge-outcome-unknown"), (APIError("merge"), "merge-outcome-unknown"),
                 (OSError(), "merge-outcome-unknown"), ({"merged": False}, "merge-outcome-unknown"),
                 (APIError("merge", 405, message="Base branch was modified. Review and try the merge again."),
@@ -493,15 +495,19 @@ class UnlockedTests(PromotionCase):
         self.assertEqual((decision.outcome, decision.reason), (REFUSED, "trunk-moved"))
         self.assertEqual((self.api.trunk_sha, self.api.statuses[0]["state"]), ("2" * 40, "failure"))
 
-    def test_a_promotion_closed_at_the_last_moment_is_not_landed(self):
-        request = self.api.request
-        def closing(method, endpoint, payload=None):
-            if "/rules/" in endpoint:
-                self.api.pr.update(state="closed")
-            return request(method, endpoint, payload)
-        self.api.request = closing
-        self.assertEqual(self.settle().reason, "pull-request-closed")
-        self.assertEqual(self.writes(), [])
+    def test_a_promotion_closed_or_merged_at_the_last_moment_is_not_landed(self):
+        for merged, outcome, reason in ((False, REFUSED, "pull-request-closed"), (True, MERGED, "merged")):
+            self.api = FakeGitHub()
+            self.api.locked = False
+            request = self.api.request
+            def closing(method, endpoint, payload=None, api=self.api, request=request, merged=merged):
+                if "/rules/" in endpoint:
+                    api.pr.update(state="closed", merged=merged)
+                return request(method, endpoint, payload)
+            self.api.request = closing
+            decision = self.settle()
+            self.assertEqual((decision.outcome, decision.reason), (outcome, reason))
+            self.assertEqual(self.writes(), [])
 
     def test_a_trial_merge_of_something_else_is_waited_for(self):
         for parents in ([TRUNK], [HEAD, TRUNK], ["2" * 40, HEAD], [TRUNK, "2" * 40]):
@@ -515,6 +521,7 @@ class UnlockedTests(PromotionCase):
     def test_another_refusal_is_said_and_a_lost_answer_is_looked_at_again(self):
         for error, outcome, reason in (
                 (APIError("refs", 403, message="no"), REFUSED, "merge-refused-403: no"),
+                (APIError("refs", 403, message="API rate limit exceeded"), WAITING, "merge-to-retry: API rate limit exceeded"),
                 (APIError("refs", 422, message="odd"), REFUSED, "merge-refused-422: odd"),
                 (APIError("refs", 502), WAITING, "merge-outcome-unknown"), (OSError(), WAITING, "merge-outcome-unknown")):
             self.api = FakeGitHub()

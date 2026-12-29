@@ -13,6 +13,8 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, unquote
 
+import yaml
+
 import promote
 from flow_api import APIError
 from flow_controller import blob_sha
@@ -236,7 +238,9 @@ class FakeGitHub:
         self.statuses.setdefault(commit, []).insert(0, {**payload, "creator": {"login": BOT_LOGIN}})
 
     def list_pulls(self, query):
-        found = [pr for pr in self.pulls.values() if pr["state"] == query["state"] and pr["base"]["ref"] == query["base"]]
+        # GitHub names who merged on the pull request itself only.
+        found = [{key: value for key, value in pr.items() if key != "merged_by"} for pr in self.pulls.values()
+                 if pr["state"] == query["state"] and pr["base"]["ref"] == query["base"]]
         return sorted(found, key=lambda pr: pr["updated_at"], reverse=True)
 
     def open(self, payload):
@@ -262,16 +266,17 @@ class FakeGitHub:
         # GitHub finds out by itself, a moment later.
         self.on_sleep.insert(0, lambda: [pr.update(
             state="closed", merged=True, merged_at=stamp(self.now), updated_at=stamp(self.now),
-            merge_commit_sha=payload["sha"]) for pr in self.pulls.values() if pr["head"]["sha"] == self.commits[
+            merged_by={"login": BOT_LOGIN}, merge_commit_sha=payload["sha"]) for pr in self.pulls.values() if pr["head"]["sha"] == self.commits[
                 payload["sha"]]["parents"][1] and pr["base"]["ref"] == "main"])
 
-    def merge(self, number, payload):
+    def merge(self, number, payload, by=BOT_LOGIN):
         pr = self.pulls[number]
         assert payload["sha"] == pr["head"]["sha"]
         parents = [self.refs["main"]] + ([payload["sha"]] if payload["merge_method"] == "merge" else [])
         merged = self.commit(f"p{number}", *parents, policy=self.commits[payload["sha"]]["policy"])
         self.refs["main"] = merged
-        pr.update(state="closed", merged=True, merged_at=stamp(self.now), updated_at=stamp(self.now), merge_commit_sha=merged)
+        pr.update(state="closed", merged=True, merged_at=stamp(self.now), updated_at=stamp(self.now), merge_commit_sha=merged,
+                  merged_by={"login": by})
         return {"merged": True, "sha": merged}
 
     # --- looking at what happened ---
@@ -640,6 +645,39 @@ class FollowTests(PromoteCase):
         self.assertEqual([item["state"] for item in self.api.statuses[pr["head"]["sha"]]], ["success"])
         self.assertNotIn(pr["head"]["ref"], self.api.refs)
 
+    def test_a_promotion_somebody_else_merged_is_never_said_green(self):
+        for method in ("merge", "squash"):
+            self.api = FakeGitHub()
+            number = self.api.promotion()
+            self.api.prove(**{"ci-main": "failure"})
+            self.assertEqual(self.follow(number), 1)
+            self.api.merge(number, {"sha": self.api.pulls[number]["head"]["sha"], "merge_method": method}, by="someone")
+            for _ in range(2):
+                self.assertEqual(self.follow(number), 1)
+            states = [item["state"] for item in self.api.statuses[self.api.pulls[number]["head"]["sha"]]]
+            self.assertEqual(set(states), {"failure"})
+            self.assertEqual(len(self.api.said(number)), 2)
+            self.assertIn("**red**: @someone merged it, not the App", self.api.said(number)[1].replace("`", ""))
+
+    def test_a_rate_limit_on_the_merge_is_waited_for(self):
+        number = self.api.promotion()
+        self.api.prove()
+        self.api.failures = [(r"PUT .*/merge", APIError(
+            "merge", 403, message="You have exceeded a secondary rate limit. Please wait"), False)]
+        self.assertEqual(self.follow(number), 0)
+        self.assertEqual(self.api.said(number), [])
+
+    def test_a_closed_promotion_leaves_the_branch_another_one_uses(self):
+        number = self.api.promotion()
+        self.api.pulls[number]["state"] = "closed"
+        newer = self.api.promotion()
+        branch = self.api.pulls[newer]["head"]["ref"]
+        self.assertEqual(self.follow(number), 1)
+        self.assertIn(branch, self.api.refs)
+        self.api.pulls[newer]["state"] = "closed"
+        self.assertEqual(self.follow(newer), 1)
+        self.assertNotIn(branch, self.api.refs)
+
     def test_a_trunk_that_moves_during_the_merge_is_said_red(self):
         number = self.api.promotion()
         self.api.prove()
@@ -742,6 +780,20 @@ class PublicationTests(PromoteCase):
             self.order()
         self.assertIsNone(raised.exception.due)
 
+    def test_a_command_that_cannot_look_hands_over_the_open_promotion(self):
+        number = self.api.promotion()
+        path = f"GET repos/a/b/pulls/{number}$"
+        self.api.failures = [(path, APIError("pulls", 502), False)] * 5
+        with self.assertRaises(Stop) as raised:
+            self.order()
+        self.assertEqual(raised.exception.due, number)
+        # A red one has nothing left to follow.
+        self.api.prove(number, **{"ci-main": "failure"})
+        self.api.feature(9, quick=(("ci-develop", "failure"),))
+        with self.assertRaises(Stop) as raised:
+            self.order()
+        self.assertIsNone(raised.exception.due)
+
     def test_a_red_promotion_ends_the_run_once_the_former_one_is_reported(self):
         former = self.merged()
         run = self.publish(status="in_progress")
@@ -837,35 +889,84 @@ class ErrorTests(PromoteCase):
 
 
 class CommandTests(unittest.TestCase):
-    def run_main(self, api, *arguments):
+    def run_main(self, api, *arguments, left=None, event=None):
+        """(exit code, outputs, what is printed); left and self.left are the
+        number in the file that the steps share, before and after."""
         api.now = datetime.now(timezone.utc)
         text = io.StringIO()
-        with tempfile.NamedTemporaryFile("r") as file, patch.object(promote, "GitHub", lambda: api), \
-                patch.dict("os.environ", {"GITHUB_OUTPUT": file.name}), patch.object(promote.time, "sleep", api.sleep), \
+        with tempfile.TemporaryDirectory() as folder, tempfile.NamedTemporaryFile("r") as file, patch.object(promote, "GitHub", lambda: api), \
+                patch.dict("os.environ", {
+                    "GITHUB_OUTPUT": file.name, "RUNNER_TEMP": folder, "GITHUB_EVENT_PATH": folder + "/event"}), patch.object(promote.time, "sleep", api.sleep), \
                 contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
-            return main(arguments), file.read(), text.getvalue()
+            shared = Path(folder, "promotion")
+            if left is not None:
+                shared.write_text(left)
+            Path(folder, "event").write_text(json.dumps({"inputs": event}))
+            code = main(arguments)
+            self.left = shared.read_text() if shared.exists() else None
+            return code, file.read(), text.getvalue()
 
     def test_order_gives_the_number(self):
         with patch.object(promote, "install_rules"):
-            self.assertEqual(self.run_main(FakeGitHub(), "order", "a/b", "owner", "owner")[:2], (0, "number=3\n"))
+            self.assertEqual(self.run_main(FakeGitHub(), "order", "a/b", "owner", "owner")[:2], (0, ""))
+        self.assertEqual(self.left, "3")
 
     def test_a_stopped_order_names_what_is_left_to_follow(self):
-        for due, written in ((7, "due=7\n"), (None, "")):
+        for due, written in ((7, "left=true\n"), (None, "")):
             stop = Stop("no")
             stop.due = due
             with patch.object(Promoter, "order", side_effect=stop):
                 self.assertEqual(self.run_main(FakeGitHub(), "order", "a/b", "owner")[:2], (1, written))
+            self.assertEqual(self.left, due and str(due))
+
+    def test_only_an_administrator_passes_the_first_job(self):
+        api = FakeGitHub()
+        self.assertEqual(self.run_main(api, "administrator", "a/b", "owner", "owner")[0], 0)
+        self.assertEqual(self.run_main(api, "administrator", "a/b", "owner", "writer")[0], 1)
+        self.assertEqual([call for call in api.calls if call[0] != "GET"], [])
+
+    def test_the_command_replaces_a_run_only_after_that_job(self):
+        workflow = (Path(promote.__file__).parent.parent / ".github/workflows/promote.yml").read_text()
+        before, check, promoting = re.split(r"\n  (?:check|promote):\n", workflow)
+        self.assertNotIn("concurrency:", before + check)
+        self.assertIn("promote.py administrator", check)
+        self.assertIn("needs: check", promoting)
+        # The run that takes over waits for the one that started it, and for a command.
+        self.assertIn("cancel-in-progress: ${{ inputs.follow == '' }}", promoting)
 
     def test_the_workflow_hands_over_after_a_failed_order_too(self):
         workflow = (Path(promote.__file__).parent.parent / ".github/workflows/promote.yml").read_text()
         step = workflow.split("- name: hand over to a new run")[1]
-        self.assertIn("if: (!cancelled()) && (steps.follow.outputs.restart == 'true' || steps.order.outputs.due != '')", step)
-        self.assertIn("inputs.follow || steps.order.outputs.number || steps.order.outputs.due", step)
+        self.assertIn("if: (!cancelled()) && (steps.follow.outputs.restart == 'true' || steps.order.outputs.left == 'true')", step)
+        self.assertIn('$RUNNER_TEMP/promotion', step)
 
     def test_the_restart_is_asked_only_when_the_time_is_up(self):
         for result, expected in ((None, (0, "restart=true\n")), (0, (0, "")), (1, (1, ""))):
-            with patch.object(Promoter, "follow", return_value=result):
-                self.assertEqual(self.run_main(FakeGitHub(), "follow", "a/b", "3")[:2], expected)
+            with patch.object(Promoter, "follow", return_value=result) as follow:
+                self.assertEqual(self.run_main(FakeGitHub(), "follow", "a/b", left="3")[:2], expected)
+                follow.assert_called_once_with(3)
+
+    def test_the_run_that_takes_over_reads_the_number_in_its_event(self):
+        with patch.object(Promoter, "follow", return_value=None) as follow:
+            self.assertEqual(self.run_main(FakeGitHub(), "follow", "a/b", event={"follow": "12"})[0], 0)
+            follow.assert_called_once_with(12)
+        # The step that hands over reads the file, in every run.
+        self.assertEqual(self.left, "12")
+        for event in (None, {}, {"follow": ""}, {"follow": "1; x"}, {"follow": "-1"}):
+            code, _, text = self.run_main(FakeGitHub(), "follow", "a/b", event=event)
+            self.assertEqual((code, self.left), (1, None))
+            self.assertIn("no number to follow", text)
+            self.assertNotIn("; x", text)
+
+    def test_the_workflow_never_prints_the_number(self):
+        # GitHub prints the env, the inputs and the script of each step.
+        workflow = yaml.safe_load((Path(promote.__file__).parent.parent / ".github/workflows/promote.yml").read_text())
+        self.assertNotIn("follow", workflow["run-name"])
+        for job in workflow["jobs"].values():
+            for step in [{"env": job.get("env"), "with": job.get("outputs"), "run": workflow.get("env")}, *job["steps"]]:
+                printed = json.dumps([step.get("env"), step.get("with"), step.get("run"), step.get("name")])
+                for secret in ("inputs.follow", "event.inputs", "toJSON", "outputs.number", "outputs.due", "echo $", "cat "):
+                    self.assertNotIn(secret, printed)
 
     def test_an_error_is_a_red_run_that_says_what_it_may(self):
         api = FakeGitHub(private=True)
@@ -883,7 +984,7 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("secret", text)
 
     def test_usage(self):
-        for arguments in ((), ("order", "a/b"), ("follow", "a/b"), ("overdue", "a/b"), ("other", "a/b", "1")):
+        for arguments in ((), ("order", "a/b"), ("follow",), ("follow", "a/b", "3"), ("overdue", "a/b"), ("administrator", "a/b"), ("other", "a/b", "1")):
             self.assertEqual(self.run_main(FakeGitHub(), *arguments)[0], 2)
 
     def test_a_promotion_open_for_more_than_a_day_is_overdue(self):
@@ -891,9 +992,13 @@ class CommandTests(unittest.TestCase):
         number = api.promotion()
         self.assertEqual(overdue(api, "a/b", "main", api.now + timedelta(hours=23)), [])
         self.assertEqual(overdue(api, "a/b", "main", api.now + timedelta(hours=25)), [number])
-        self.assertEqual(self.run_main(api, "overdue", "a/b", "main")[0], int(datetime.now(timezone.utc) - START > timedelta(days=1)))
-        api.pulls[number]["state"] = "closed"
-        self.assertEqual(self.run_main(api, "overdue", "a/b", "main")[0], 0)
+        opened = datetime.fromisoformat(api.pulls[number]["created_at"])
+        with patch.object(promote, "datetime", wraps=datetime) as clock:
+            for age, code in ((timedelta(days=1), 0), (timedelta(days=1, seconds=1), 1)):
+                clock.now.return_value = opened + age
+                self.assertEqual(self.run_main(api, "overdue", "a/b", "main")[0], code)
+            api.pulls[number]["state"] = "closed"
+            self.assertEqual(self.run_main(api, "overdue", "a/b", "main")[0], 0)
 
 
 if __name__ == "__main__":

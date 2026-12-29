@@ -19,7 +19,7 @@ esac
 GH
 chmod +x "$D/gh"; export D
 fresh() { rm -f "$D"/calls "$D"/look "$D"/job.* "$D"/run "$D"/pulls; echo '{"workflow_run_id":42}' > "$D/run"; echo '[]' > "$D/pulls"; }
-job() { printf '{"jobs":[{"status":"%s","conclusion":%s,"steps":[{"name":"follow the promotion","status":"%s"}]}]}' "$2" "$3" "$4" > "$D/job.$1"; }
+job() { printf '{"jobs":[{"name":"check","status":"completed","conclusion":"success","steps":[]},{"name":"promote","status":"%s","conclusion":%s,"steps":[{"name":"follow the promotion","status":"%s"}]}]}' "$2" "$3" "$4" > "$D/job.$1"; }
 run() { OUT="$(PATH="$D:$PATH" PROMOTE_POLL=0 bash "$ROOT/scripts/promote.sh" "$@" 2>&1)"; RC=$?; }
 is() {   # is <name> <rc> <text the output holds>
     if [ "$RC" -eq "$2" ] && grep -qF -- "$3" <<< "$OUT"; then OK=$((OK+1)); echo "  ok   $1"
@@ -42,6 +42,7 @@ grep -qF -- '-f ref=fix/promote ' "$D/calls"; RC=$?; is "--ref starts a repair b
 fresh; : > "$D/pulls"; job 1 in_progress null in_progress; run a/b
 is "a failed lookup is not a closed promotion" 1 "its pull request could not be read"
 fresh; job 1 completed '"failure"' skipped; run a/b; is "a refused command is an error" 1 "the run ended with failure"
+fresh; job 1 completed '"skipped"' skipped; run a/b; is "a person who is not an administrator" 1 "the run ended with skipped"
 fresh; job 1 completed '"cancelled"' completed; run a/b; is "a cancelled run too" 1 "cancelled"
 fresh; : > "$D/run"; run a/b; is "a workflow that cannot start" 1 "HTTP 404"
 fresh; echo '{}' > "$D/run"; run a/b; is "a run GitHub does not name" 1 "did not say which run"

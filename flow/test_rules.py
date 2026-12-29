@@ -2,6 +2,7 @@
 
 import base64
 import copy
+import fnmatch
 import json
 import unittest
 
@@ -53,7 +54,7 @@ class FakeRepository:
 
     def applies(self, item, branch):
         def match(refs):
-            return bool({"~ALL", "refs/heads/" + branch, "refs/heads/**"} & set(refs)
+            return bool("~ALL" in refs or any(fnmatch.fnmatch("refs/heads/" + branch, ref) for ref in refs)
                         or ("~DEFAULT_BRANCH" in refs and branch == self.trunk))
         names = item["conditions"]["ref_name"]
         return (item["enforcement"] == "active" and item["target"] == "branch"
@@ -158,6 +159,11 @@ class DesiredTests(unittest.TestCase):
         self.assertEqual(self.contexts(develop), {"post-commit": ACTIONS})
         self.assertEqual(self.contexts(trunk), {"post-commit": ACTIONS, "flow-promotion": APP_ID})
 
+    def test_no_reviewer_can_be_added_unseen(self):
+        for item in desired_rules(policy_v2(), "main")[:2]:
+            rule = next(rule for rule in item["rules"] if rule["type"] == "pull_request")
+            self.assertEqual(rule["parameters"]["required_reviewers"], [])
+
     def test_our_checks_let_develop_be_created_again(self):
         for item in desired_rules(policy_v2(), "main")[:2]:
             rule = next(rule for rule in item["rules"] if rule["type"] == "required_status_checks")
@@ -234,7 +240,8 @@ class InstallTests(unittest.TestCase):
                 self.assert_settled(repo)
 
     def test_what_does_not_block_is_kept(self):
-        harmless = ruleset("Protect", {"type": "creation"}, {"type": "copilot_code_review"}, pull(),
+        optional = [{"minimum_approvals": 0, "file_patterns": ["*"]}]
+        harmless = ruleset("Protect", {"type": "creation"}, {"type": "copilot_code_review"}, pull(required_reviewers=optional),
                            checks("ci-main"))
         repo = FakeRepository(GATE, harmless)
         self.install(repo)
@@ -376,10 +383,13 @@ class InstallTests(unittest.TestCase):
         repo = FakeRepository(plan=False, develop=False)
         repo.metadata["allow_merge_commit"] = False
         report = self.install(repo)
-        self.assertEqual((report["state"], report["saved"], repo.comments), ("not-locked", None, []))
+        self.assertEqual((report["state"], report["saved"]), ("not-locked", "url"))
+        # The only thing it changes here.
+        self.assertEqual(repo.saved(), {"rulesets": [], "branch_protection": {}, "allow_merge_commit": False})
         self.assertIn("develop", repo.refs)
         self.assertIs(repo.metadata["allow_merge_commit"], True)
         self.assertEqual(self.install(repo)["state"], "not-locked")
+        self.assertEqual(len(repo.comments), 1)
 
     def test_another_refusal_is_an_error(self):
         repo = FakeRepository()
@@ -420,7 +430,8 @@ class VersionOneTests(unittest.TestCase):
 
     def test_any_drift_of_ours_is_repaired_without_a_copy(self):
         everywhere = {"ref_name": {"include": ["refs/heads/main", "refs/heads/develop"], "exclude": []}}
-        for change in ({"conditions": everywhere}, {"enforcement": "disabled"}, {"rules": [{"type": "update"}]},
+        reviewed = [pull(required_reviewers=[{"minimum_approvals": 1}])]
+        for change in ({"conditions": everywhere}, {"rules": reviewed}, {"enforcement": "disabled"}, {"rules": [{"type": "update"}]},
                        {"bypass_actors": [{"actor_type": "RepositoryRole", "actor_id": 5, "bypass_mode": "always"}]}):
             with self.subTest(change=change):
                 repo = FakeRepository(GATE)
@@ -497,14 +508,38 @@ class MissingDevelopTests(unittest.TestCase):
             repo.rulesets[9] = ruleset("main", checks("old"))
             report = install(repo, "a/b", policy_v2(), saved_on=saved_on, apply=True)
             self.assertEqual(report["state"], "blocked")
-            self.assertIn("Protect (develop: branch creation refused)", report["blockers"][0])
+            self.assertIn("develop: branch creation refused", report["blockers"][0])
             # Our own rules would refuse the branch next time.
             self.assertEqual(repo.writes, [])
 
-    def test_with_develop_there_the_rule_is_harmless(self):
-        repo = FakeRepository(ruleset("Protect", {"type": "creation"}, include=("~ALL",)))
-        self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "repaired")
-        self.assertIn("Protect", repo.on("develop"))
+
+class PromotionBranchTests(unittest.TestCase):
+    """A promotion starts with a new branch: no former rule may refuse it."""
+
+    BRANCH = "promote/0123456789ab"
+
+    def test_a_rule_that_refuses_a_new_branch_leaves_the_promotion_ones(self):
+        exempt = checks("post-commit")
+        exempt["parameters"]["do_not_enforce_on_create"] = True
+        for rule, refuses in (({"type": "creation"}, True), (checks("post-commit"), True), (exempt, False),
+                              ({"type": "deletion"}, False), ({"type": "required_signatures"}, False),
+                              ({"type": "branch_name_pattern"}, True), ({"type": "workflows"}, True)):
+            with self.subTest(rule=rule):
+                repo = FakeRepository(ruleset("Protect", rule, include=("~ALL",)))
+                self.assertEqual(install(repo, "a/b", policy_v2(), saved_on=5, apply=True)["state"], "repaired")
+                self.assertEqual("Protect" in repo.on(self.BRANCH), not refuses)
+                # Harmless for a merge, it stays on the two others.
+                self.assertEqual("Protect" in repo.on("develop"), not rule_blocks(rule, {"post-commit": ACTIONS}))
+                self.assertIn("Protect", repo.on("feature"))
+                self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "conform")
+
+    def test_a_rule_for_promotion_branches_alone_counts_too(self):
+        repo = FakeRepository(ruleset("Protect", {"type": "creation"}, include=("refs/heads/promote/**",)))
+        report = install(repo, "a/b", policy_v2(), apply=True)
+        self.assertEqual(report["blockers"], ["ruleset Protect (promote/*: branch creation refused)"])
+        repo.rulesets[1]["source_type"] = "Organization"
+        report = install(repo, "a/b", policy_v2(), saved_on=5, apply=True)
+        self.assertEqual(report["blockers"], ["organization ruleset Protect (promote/*: branch creation refused)"])
 
 
 class RestorableTests(unittest.TestCase):
