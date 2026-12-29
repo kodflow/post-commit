@@ -692,7 +692,7 @@ case "$*" in
 esac
 """
 
-    def run_action(self, report, head="feat/x", base="main", current=None, refuse=False, head_repo=REPO):
+    def run_action(self, report, head="feat/x", base="main", current=None, refuse=False, head_repo=REPO, author="kodflow"):
         fake = self.folder / "fake"
         fake.mkdir(exist_ok=True)
         (fake / "gh").write_text(self.GH)
@@ -705,7 +705,8 @@ esac
         values = {"inputs.token": "t", "inputs.report": report, "github.event.pull_request.number": "7",
                   "github.repository": REPO, "github.base_ref": base, "github.head_ref": head, "github.run_id": "1",
                   "github.server_url": "https://github.com", "github.event.pull_request.head.sha": "0123456789abcdef",
-                  "github.event.pull_request.head.repo.full_name": head_repo}
+                  "github.event.pull_request.head.repo.full_name": head_repo,
+                  "github.event.pull_request.user.login": author}
         outputs = {}
         for step in yaml.safe_load((ROOT / "block-merge/action.yml").read_text())["runs"]["steps"]:
             if "if" in step:
@@ -750,13 +751,16 @@ esac
             self.assertTrue(comment.startswith("<!-- post-commit-verdict -->\n\n> The `post-commit` ruleset requires"))
 
     def test_a_promotion_is_left_alone(self):
-        calls, _ = self.run_action("## post-commit\nx", head="promote/0123456789ab")
+        app = "kodflow-ci[bot]"
+        calls, _ = self.run_action("## post-commit\nx", head="promote/0123456789ab", author=app)
         self.assertEqual(calls, "")
-        # Nor is the branch of a fork, nor one that only looks like one.
-        calls, comment = self.run_action("## post-commit\nx", head="promote/0123456789ab", head_repo="someone/name")
-        self.assertIn("pr ready --undo", calls)
-        self.assertTrue(comment)
-        self.assertIn("pr ready --undo", self.run_action("## post-commit\nx", head="promote/other")[0])
+        # Nor is the branch of a fork, nor one a person opened under that name, on
+        # any version, nor one that only looks like one.
+        for changes in ({"head_repo": "someone/name", "author": app}, {"author": "kodflow"}, {"author": "kodflow-ci"}):
+            calls, comment = self.run_action("## post-commit\nx", head="promote/0123456789ab", **changes)
+            self.assertIn("pr ready --undo", calls, changes)
+            self.assertTrue(comment, changes)
+        self.assertIn("pr ready --undo", self.run_action("## post-commit\nx", head="promote/other", author=app)[0])
 
 
 class CodeRabbitTests(unittest.TestCase):
