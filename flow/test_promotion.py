@@ -15,6 +15,7 @@ from test_flow_policy import example_policy
 from test_flow_policy_v2 import FULL, QUICK, policy_v2
 
 HEAD, TRUNK = "abcdef012345" + "0" * 28, "1" * 40
+TRIAL, OURS = "3" * 40, "4" * 40
 GATE = ".github/workflows/post-commit.yml"
 POLICY = ".github/flow-policy.json"
 V1 = {"version": 1, "promotion_checks": ["old"]}
@@ -23,8 +24,8 @@ V1 = {"version": 1, "promotion_checks": ["old"]}
 class FakeGitHub:
     """A repository with one open promotion, ready to merge unless a test says otherwise.
 
-    Reading GitHub's rules fails here like any unexpected read: a verdict may
-    not depend on them, so it is the same in a repository that has none.
+    A verdict may not depend on GitHub's rules: reading them fails here until
+    the promotion is ready, when they say how it merges.
     """
 
     def __init__(self):
@@ -41,6 +42,10 @@ class FakeGitHub:
                                                                       self.job("block-merge", "skipped")]}
         self.statuses, self.writes = [], []
         self.merge_answer = {"merged": True, "sha": "m"}
+        self.locked, self.trunk_parents = True, []
+        self.pr["merge_commit_sha"] = TRIAL
+        self.trial = {"tree": {"sha": "tree"}, "parents": [{"sha": TRUNK}, {"sha": HEAD}]}
+        self.on_update = lambda: None
 
     @staticmethod
     def run(number, path, conclusion="success", **changes):
@@ -72,6 +77,15 @@ class FakeGitHub:
                 if isinstance(self.merge_answer, Exception):
                     raise self.merge_answer
                 return self.merge_answer
+            if endpoint == "repos/a/b/git/commits":
+                return {"sha": OURS}
+            if endpoint == f"repos/a/b/git/refs/heads/{self.default_branch}":
+                assert payload == {"sha": OURS, "force": False}
+                self.on_update()
+                if self.trunk_sha != TRUNK:
+                    raise APIError(endpoint, 422, message="Update is not a fast forward")
+                self.trunk_sha, self.trunk_parents = OURS, [TRUNK, HEAD]
+                return {}
             self.statuses.insert(0, {**payload, "creator": {"login": BOT_LOGIN}})
             return {}
         if endpoint == "repos/a/b":
@@ -79,7 +93,15 @@ class FakeGitHub:
         if endpoint == "repos/a/b/pulls/7":
             return self.pr
         if endpoint == f"repos/a/b/branches/{self.default_branch.replace('/', '%2F')}":
-            return {"commit": {"sha": self.trunk_sha, "commit": {"committer": {"date": self.trunk_date}}}}
+            return {"commit": {"sha": self.trunk_sha, "commit": {"committer": {"date": self.trunk_date}},
+                               "parents": [{"sha": item} for item in self.trunk_parents]}}
+        if endpoint == f"repos/a/b/git/commits/{TRIAL}":
+            return self.trial
+        if endpoint == f"repos/a/b/rules/branches/{self.default_branch.replace('/', '%2F')}?per_page=1":
+            assert self.statuses[0]["state"] == "success", "a verdict that reads the rules"
+            if not self.locked:
+                raise APIError(endpoint, 403, message="Upgrade to GitHub Pro or make this repository public")
+            return []
         if endpoint == f"repos/a/b/compare/{HEAD}...develop?per_page=1":
             if self.compare is None:
                 raise APIError(endpoint, 404)
@@ -434,6 +456,76 @@ class SettleTests(PromotionCase):
                 decision = self.settle()
                 self.assertEqual((decision.outcome, decision.reason), (outcome, reason))
                 self.assertEqual(self.api.merges, [])
+
+
+class UnlockedTests(PromotionCase):
+    """Where GitHub refuses rules, the trunk itself is moved, never forced."""
+
+    def setUp(self):
+        super().setUp()
+        self.api.locked = False
+
+    def settle(self):
+        return settle(self.api, "a/b", 7, apply=True)[1]
+
+    def writes(self):
+        return [(method, endpoint.removeprefix("repos/a/b/")) for method, endpoint, _ in self.api.writes
+                if "/statuses/" not in endpoint]
+
+    def test_the_merge_github_tested_goes_on_the_trunk_that_was_judged(self):
+        decision = self.settle()
+        self.assertEqual((decision.outcome, decision.reason), (WAITING, "merge-not-shown-yet"))
+        self.assertEqual(self.writes(), [("POST", "git/commits"), ("PATCH", "git/refs/heads/main")])
+        self.assertEqual(next(payload for _, endpoint, payload in self.api.writes if endpoint.endswith("git/commits")), {
+            "message": f"Merge pull request #7 from a/{branch_name(HEAD)}", "tree": "tree", "parents": [TRUNK, HEAD]})
+        # Until GitHub shows the pull request as merged, nothing more is done or said.
+        self.api.writes.clear()
+        self.assertEqual(self.settle().reason, "merge-not-shown-yet")
+        self.api.pr.update(merged=True, state="closed")
+        self.assertEqual(self.settle().outcome, MERGED)
+        self.assertEqual((self.api.writes, self.api.statuses[0]["state"]), ([], "success"))
+
+    def test_a_trunk_that_moves_at_the_last_moment_refuses_the_merge(self):
+        def pushed():
+            self.api.trunk_sha = "2" * 40
+        self.api.on_update = pushed
+        decision = self.settle()
+        self.assertEqual((decision.outcome, decision.reason), (REFUSED, "trunk-moved"))
+        self.assertEqual((self.api.trunk_sha, self.api.statuses[0]["state"]), ("2" * 40, "failure"))
+
+    def test_a_promotion_closed_at_the_last_moment_is_not_landed(self):
+        request = self.api.request
+        def closing(method, endpoint, payload=None):
+            if "/rules/" in endpoint:
+                self.api.pr.update(state="closed")
+            return request(method, endpoint, payload)
+        self.api.request = closing
+        self.assertEqual(self.settle().reason, "pull-request-closed")
+        self.assertEqual(self.writes(), [])
+
+    def test_a_trial_merge_of_something_else_is_waited_for(self):
+        for parents in ([TRUNK], [HEAD, TRUNK], ["2" * 40, HEAD], [TRUNK, "2" * 40]):
+            self.api.trial["parents"] = [{"sha": item} for item in parents]
+            self.assertEqual(self.settle().reason, "mergeability-pending")
+        self.assertEqual(self.writes(), [])
+
+    def test_another_refusal_is_said_and_a_lost_answer_is_looked_at_again(self):
+        for error, outcome, reason in (
+                (APIError("refs", 403, message="no"), REFUSED, "merge-refused-403: no"),
+                (APIError("refs", 422, message="odd"), REFUSED, "merge-refused-422: odd"),
+                (APIError("refs", 502), WAITING, "merge-outcome-unknown"), (OSError(), WAITING, "merge-outcome-unknown")):
+            self.api = FakeGitHub()
+            self.api.locked = False
+            def fails(error=error):
+                raise error
+            self.api.on_update = fails
+            decision = self.settle()
+            self.assertEqual((decision.outcome, decision.reason), (outcome, reason))
+
+    def test_with_rules_the_pull_request_is_merged(self):
+        self.api.locked = True
+        self.assertEqual(self.settle().outcome, MERGED)
+        self.assertEqual(self.writes(), [("PUT", "pulls/7/merge")])
 
 
 class CommandTests(unittest.TestCase):

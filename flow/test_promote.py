@@ -148,6 +148,7 @@ class FakeGitHub:
                 (r"GET git/ref/heads/(.+)", self.ref),
                 (r"POST git/refs", lambda: self.create_ref(payload)),
                 (r"DELETE git/refs/heads/(.+)", self.delete_ref),
+                (r"GET rules/branches/main", lambda: []),
                 (r"GET compare/(\w+)\.\.\.(\w+)", self.compare),
                 (r"GET contents/(.+)", lambda name: self.content(name, query["ref"], endpoint)),
                 (r"GET commits", lambda: self.history(query)),
