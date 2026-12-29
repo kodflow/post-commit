@@ -94,7 +94,7 @@ CR_PY="$SCRIPT_DIR/coderabbit.py"
 CR_BRANCH="chore/coderabbit"
 CR_OWNERS=(kodflow kitsunium supervizio)
 CR_TITLE="ci(coderabbit): sync .coderabbit.yaml with the central template"
-# This repository gates itself through ci.yml, so it has no stub by design.
+# This repository gates itself, with its own action: its post-commit.yml is not the stub.
 SELF_REPO="kodflow/post-commit"
 GITHUB_ACTIONS_APP_ID=15368
 # The runner the stub asks for. Nothing substitutes ON this value — an
@@ -473,7 +473,7 @@ workflow_blob() {   # workflow_blob <owner/repo> <file> <ref> -> the sha; rc 0 f
 ensure_stub() {   # -> sets STUB_STATE, PR_URL, STUB_NOTE
     local repo="$1" db="$2" sha out
     PR_URL=""; STUB_NOTE=""
-    # This repository gates itself through ci.yml (`uses: ./`, job named
+    # This repository gates itself in its own post-commit.yml (`uses: ./`, job named
     # post-commit) so the version under review is the one that runs; a stub
     # pinned to @main would test the wrong code. The ruleset still applies.
     if [ "$repo" = "$SELF_REPO" ]; then STUB_STATE="self"; return; fi

@@ -1,0 +1,59 @@
+# What quick.yml and ci.yml both run, written once.
+name: checks
+on:
+  workflow_call:
+    inputs:
+      tests:
+        description: Run the test suites too, not the static checks alone.
+        type: boolean
+        required: true
+permissions:
+  contents: read
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: |
+          command -v shellcheck || { sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck; }
+          shellcheck -S warning scripts/*.sh tests/*.sh select/*.sh
+      - name: runner-template pin
+        run: bash scripts/bump-runner-template.sh --verify
+      - name: validate YAML
+        run: |
+          python3 - <<'PY'
+          import glob, yaml
+          files = ['action.yml', 'block-merge/action.yml', 'select/action.yml', 'stub/post-commit.yml']
+          for pattern in ('stub/runner-template/*/*.yml', 'stub/coderabbit/**/*.yaml', 'coderabbit/**/*.yaml',
+                          '.github/workflows/*.yml'):
+              files += sorted(glob.glob(pattern, recursive=True))
+          for name in files:
+              yaml.safe_load(open(name))
+              print('ok', name)
+          PY
+  test:
+    if: inputs.tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # python3-jsonschema is the schema oracle tests/run.sh requires in CI: it
+      # holds coderabbit.py's built-in validator to the reference implementation.
+      # It is installed here, in a job holding no token, never in the enforce job.
+      - name: schema oracle
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-jsonschema
+      - name: behaviour tests
+        run: bash tests/run.sh
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: flow tooling
+        run: python -m pip install --disable-pip-version-check -r flow/requirements.txt
+      - name: flow tests
+        run: python -m unittest discover -s flow -p 'test_*.py' -v

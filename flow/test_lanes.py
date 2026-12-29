@@ -682,6 +682,15 @@ class RunnerTests(LaneCase):
         self.assertIn("::warning::lanes: ", result.output)
 
 
+class OwnTests(unittest.TestCase):
+    def test_the_workflows_of_this_repository_follow_the_rule(self):
+        files = {str(path.relative_to(ROOT)): path.read_bytes() for path in (ROOT / ".github").rglob("*")
+                 if path.is_file() and (path.name == "flow-policy.json" or path.suffix in (".yml", ".yaml"))}
+        found = lanes.Findings()
+        lanes.check_workflows(lanes.parse_policy_v2(files[POLICY]), files, found)
+        self.assertEqual(found.items, [])
+
+
 class ExampleTests(unittest.TestCase):
     def test_the_summaries_of_the_examples_are_red_unless_every_job_succeeded(self):
         for name, job in (("quick", "ci-develop"), ("full", "ci-main")):

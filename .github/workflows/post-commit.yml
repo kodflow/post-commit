@@ -1,0 +1,49 @@
+# The post-commit check of the repository that holds it. The other repositories
+# carry stub/post-commit.yml, which calls the action at @main; here the action of
+# the pull request judges the pull request, so a change to it is tried first.
+#
+# It lives at the stub's path, the one the lane rule lets start on every push.
+# enforce.sh leaves it alone.
+name: post-commit
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  post-commit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      report: ${{ steps.gate.outputs.report }}
+    steps:
+      # The head, not GitHub's merge: the action checks the head out over this
+      # one, and its action.yml and its scripts must be of the same commit.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: ./
+        id: gate
+        with:
+          authors: kodflow
+  # As in the stub, pinned: this job holds a write token.
+  block-merge:
+    needs: post-commit
+    if: >-
+      ${{ failure()
+          && github.event_name == 'pull_request'
+          && github.event.pull_request.draft == false
+          && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: kodflow/post-commit/block-merge@1ef3c1d4b3955d460927b0d77add59ffa4b11749  # 2026-12-29
+        with:
+          report: ${{ needs['post-commit'].outputs.report }}
