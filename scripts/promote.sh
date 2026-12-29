@@ -50,3 +50,4 @@ while [ "$look" -lt "$LOOKS" ]; do
     sleep "$EVERY"
 done
 echo "the run has not started to follow a promotion yet: look at it above" >&2
+exit 1
