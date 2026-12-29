@@ -43,6 +43,7 @@ one-line `reason`, and exactly the keys of its rule:
 | `events` | `workflow` (`quick` or `full`) | It starts on more events than the ones of the model, never on fewer |
 | `summary-needs` | `workflow` (`quick` or `full`), `job` | Its summary does not wait for this job |
 | `timeout` | `job`, `minutes` (31 to 360) | This job of `quick` may run up to `minutes` |
+| `continue-on-error` | `job` | This job of `quick` or `full`, its steps and what it calls may carry `continue-on-error` |
 
 `job` is the id of the job in the file, not its displayed name.
 `flow_policy.exceptions(policy, rule, ...)` reads them.
@@ -214,6 +215,7 @@ being enrolled. Everywhere else the check says nothing.
 | `summary` | A summary is missing, held by two jobs, a matrix or a called workflow, or has another condition than `always()` | |
 | `summary-needs` | No summary of the workflow lists this job in its `needs` | List it, or an exception |
 | `timeout` | A job of `quick` without `timeout-minutes`, or above 30 | Shorten it, move it to `full`, or an exception |
+| `continue-on-error` | A job or a step of `quick`, `full` or a workflow of this repository they call, with any value but `false` | Remove it, or an exception on the job of `quick` or `full` |
 | `full-guard` | `full` has no first job that fails for anything but a promotion, or a job that does not need it, directly or not | Copy the one below |
 | `workflow` | `quick` or `full` does not exist, or a workflow cannot be read | |
 

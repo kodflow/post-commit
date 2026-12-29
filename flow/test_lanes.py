@@ -386,6 +386,55 @@ class WorkflowTests(LaneCase):
         self.assertEqual(self.rules(**{QUICK: far}), ["timeout"])
         self.assertEqual(self.rules(**{QUICK: far, POLICY: allowed}), [])
 
+    def test_continue_on_error_hides_a_red(self):
+        quick, full = example("quick"), example("full")
+        self.change("job `test`", "continue-on-error",
+                    **{QUICK: quick.replace("  test:\n", "  test:\n    continue-on-error: true\n")})
+        for name, lane in ((QUICK, quick), (FULL, full)):
+            for value, expected in (("false", []), ("true", ["continue-on-error"]), ("'${{ true }}'", ["continue-on-error"]),
+                                    ("", ["continue-on-error"])):
+                job = lane.replace("  test:\n", f"  test:\n    continue-on-error: {value}\n")
+                step = lane.replace("      - uses: actions/checkout@v7\n",
+                                    f"      - uses: actions/checkout@v7\n        continue-on-error: {value}\n")
+                for text in (job, step):
+                    self.assertNotEqual(text, lane)
+                    self.assertEqual(self.rules(**{name: text}), expected, (name, value))
+            self.assertIn("step 1 of job `test`", self.judged(**{name: step})[0][1])
+        # A summary is a job like the others.
+        text = quick.replace("    if: always()\n", "    if: always()\n    continue-on-error: true\n")
+        self.assertEqual(self.rules(**{QUICK: text}), ["continue-on-error"])
+
+    def test_continue_on_error_in_a_called_workflow(self):
+        inner, deeper = ".github/workflows/called.yml", ".github/workflows/deeper.yml"
+        steps = "    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    steps:\n      - uses: actions/checkout@v7\n      - run: make test\n"
+        def body(job):
+            return f"on: workflow_call\njobs: {{unit: {{runs-on: x, timeout-minutes: 5, {job}}}}}\n"
+        call = example("quick").replace(steps, f"    uses: ./{inner}\n")
+        for job in ("continue-on-error: true", "steps: [{run: x, continue-on-error: true}]"):
+            found = self.judged(**{QUICK: call, inner: body(job)})
+            self.assertEqual([rule for rule, _ in found], ["continue-on-error"], job)
+            self.assertIn("`test / unit`", found[0][1])
+        nested = {QUICK: call, inner: f"on: workflow_call\njobs: {{a: {{uses: ./{deeper}}}, b: {{uses: ./{deeper}}}}}\n",
+                  deeper: body("continue-on-error: true")}
+        self.assertEqual(self.rules(**nested), ["continue-on-error"])
+        # full follows its calls too.
+        text = example("full").replace("    timeout-minutes: 60\n    steps:\n      - uses: actions/checkout@v7\n"
+                                       "      - run: make test-all\n", f"    uses: ./{inner}\n")
+        self.assertIn(inner, text)
+        self.assertEqual(self.rules(**{FULL: text, inner: body("continue-on-error: true")}), ["continue-on-error"])
+        # A workflow that neither calls is not read for this.
+        self.assertEqual(self.rules(**{inner: body("continue-on-error: true")}), [])
+        # The exception names the calling job and holds for what it calls.
+        allowed = policy(exceptions=[{"rule": "continue-on-error", "job": "test", "reason": "why"}])
+        self.assertEqual(self.rules(**{**nested, POLICY: allowed}), [])
+
+    def test_continue_on_error_with_its_reason(self):
+        text = example("quick").replace("      - run: make test\n", "      - run: make test\n        continue-on-error: true\n")
+        allowed = policy(exceptions=[{"rule": "continue-on-error", "job": "test", "reason": "why"}])
+        self.assertEqual(self.rules(**{QUICK: text, POLICY: allowed}), [])
+        other = policy(exceptions=[{"rule": "continue-on-error", "job": "lint", "reason": "why"}])
+        self.assertEqual(self.rules(**{QUICK: text, POLICY: other}), ["continue-on-error"])
+
     def test_the_first_job_of_full(self):
         full = example("full")
         condition = re.search(r"if: >-\n(.*?)        run:", full, re.S).group(1)
@@ -403,7 +452,8 @@ class WorkflowTests(LaneCase):
                          ("  promotion:\n", "  promotion:\n    if: github.head_ref != 'x'\n"),
                          ("      - name: only a promotion\n", "      - name: only a promotion\n        continue-on-error: true\n"),
                          ("        if: >-\n" + condition, "")):
-            self.assertEqual(self.rules(**{FULL: full.replace(old, new)}), ["full-guard"], new)
+            expected = (["continue-on-error"] if "continue-on-error" in new else []) + ["full-guard"]
+            self.assertEqual(self.rules(**{FULL: full.replace(old, new)}), expected, new)
 
     def test_a_guard_whose_step_may_not_fail(self):
         full = example("full")

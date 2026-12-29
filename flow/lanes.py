@@ -361,6 +361,36 @@ def timeout_problems(label, job, limit, excepted, files, callers, seen):
         yield from timeout_problems(f"{label} / {key}", item, limit, excepted, files, (*callers, path), seen)
 
 
+def check_forgiven(policy, lane, path, jobs, files, found):
+    for key, job in jobs.items():
+        if not exceptions(policy, "continue-on-error", job=key):
+            for where in forgiven(key, job, files, set()):
+                found.add("continue-on-error", f"`{path}` ({lane}): {where} has `continue-on-error`, so its red blocks "
+                          "nothing. Remove it, or declare a `continue-on-error` exception with its reason.")
+
+
+def forgiven(label, job, files, seen):
+    """What carries `continue-on-error` in a job, its steps and the workflows of
+    this repository it calls, each workflow read once."""
+    if job.get("continue-on-error", "false") != "false":
+        yield f"job `{label}`"
+    for position, step in enumerate(as_list(job.get("steps")), 1):
+        if isinstance(step, dict) and step.get("continue-on-error", "false") != "false":
+            yield f"step {position} of job `{label}`"
+    called = str(job.get("uses", ""))
+    path = called[2:]
+    if not called.startswith("./") or path in seen or path not in files:
+        return
+    seen.add(path)
+    try:
+        inner = jobs_of(load_workflow(files[path]))
+    except Unreadable:
+        # check_workflows says so for every workflow.
+        return
+    for key, item in inner.items():
+        yield from forgiven(f"{label} / {key}", item, files, seen)
+
+
 # --- the first job of full ------------------------------------------------------
 
 PROMOTION = ("!(startsWith(github.head_ref,'promote/')"
@@ -503,6 +533,7 @@ def check_workflows(policy, files, found):
             found.add("workflow", f"`{path}` ({lane}): {error}.")
             continue
         check_summaries(policy, lane, path, jobs, names, found)
+        check_forgiven(policy, lane, path, jobs, files, found)
         if lane == "quick":
             check_timeouts(policy, path, jobs, files, found)
         else:
