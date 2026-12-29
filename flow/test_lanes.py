@@ -558,7 +558,8 @@ class PinnedTests(LaneCase):
 
     def test_what_is_pinned(self):
         for value in ("./select", "./.github/actions/build", f"actions/checkout@{self.SHA}",
-                      f"owner/repo/path/to/it@{self.SHA}", f"docker://alpine@sha256:{self.DIGEST}",
+                      f"owner/repo/path/to/it@{self.SHA}", f"actions/checkout@{self.SHA.upper()}",
+                      f"owner/repo@{self.SHA[:20].upper()}{self.SHA[20:]}", f"docker://alpine@sha256:{self.DIGEST}",
                       f"docker://ghcr.io:5000/o/i:1.2@sha256:{self.DIGEST}"):
             for place, files in self.places(f"'{value}'").items():
                 self.assertEqual(self.rules(**files), [], (place, value))

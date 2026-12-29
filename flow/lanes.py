@@ -31,7 +31,7 @@ DEVELOP = "develop"
 WORKFLOWS = ".github/workflows/"
 ACTION_FILES = ("action.yml", "action.yaml")
 # What a `uses` may be: a path of the repository, or something named by its content.
-PINNED = re.compile(r"\./.*|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[^@\s]+)?@[0-9a-f]{40}|docker://[^@\s]+@sha256:[0-9a-f]{64}")
+PINNED = re.compile(r"\./.*|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[^@\s]+)?@[0-9a-fA-F]{40}|docker://[^@\s]+@sha256:[0-9a-f]{64}")
 # The only exemption, and only in the stub's own file: the gate follows this repository.
 UNPINNED_GATE = "kodflow/post-commit@main"
 QUICK_SUMMARY = "ci-develop"
