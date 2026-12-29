@@ -86,8 +86,7 @@ class FakeGitHub:
                 assert payload["variables"] == {"input": {"repositoryId": "R", "refUpdates": [update]}}
                 self.on_update()
                 if self.trunk_sha != update["beforeOid"]:
-                    # All it says: an error without a status.
-                    raise APIError(endpoint)
+                    raise APIError(endpoint, message="Something went wrong while executing your query")
                 self.trunk_sha, self.trunk_parents = OURS, [TRUNK, HEAD]
                 return {}
             self.statuses.insert(0, {**payload, "creator": {"login": BOT_LOGIN}})
@@ -494,10 +493,9 @@ class UnlockedTests(PromotionCase):
         def pushed():
             self.api.trunk_sha = "2" * 40
         self.api.on_update = pushed
-        self.assertEqual(self.settle().reason, "merge-outcome-unknown")
-        self.api.files["2" * 40, POLICY] = policy_v2()
         decision = self.settle()
-        self.assertEqual((decision.outcome, decision.reason), (REFUSED, "trunk-moved"))
+        self.assertEqual((decision.outcome, decision.reason),
+                         (REFUSED, "merge-refused: Something went wrong while executing your query"))
         self.assertEqual((self.api.trunk_sha, self.api.statuses[0]["state"]), ("2" * 40, "failure"))
 
     def test_a_promotion_closed_or_merged_at_the_last_moment_is_not_landed(self):
@@ -527,6 +525,11 @@ class UnlockedTests(PromotionCase):
         for error, outcome, reason in (
                 (APIError("refs", 403, message="no"), REFUSED, "merge-refused-403: no"),
                 (APIError("refs", 403, message="API rate limit exceeded"), WAITING, "merge-to-retry: API rate limit exceeded"),
+                (APIError("graphql", message="FORBIDDEN: Resource not accessible by integration"), REFUSED,
+                 "merge-refused: FORBIDDEN: Resource not accessible by integration"),
+                (APIError("graphql", message="RATE_LIMITED: wait"), WAITING, "merge-to-retry: RATE_LIMITED: wait"),
+                (APIError("graphql", message="API rate limit exceeded"), WAITING, "merge-to-retry: API rate limit exceeded"),
+                (APIError("graphql"), WAITING, "merge-outcome-unknown"),
                 (APIError("refs", 502), WAITING, "merge-outcome-unknown"), (OSError(), WAITING, "merge-outcome-unknown")):
             self.api = FakeGitHub()
             self.api.locked = False

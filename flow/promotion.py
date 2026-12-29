@@ -357,12 +357,14 @@ def post_status(api, facts, decision):
 
 def refusal(error):
     """What an error of GitHub on a merge says; None when it says nothing sure."""
-    text = error.message.lower()
+    text = error.message.lower().replace("_", " ")
     # 403 for a rate limit, 405 while another merge is written: a minute is enough.
-    if error.status == 403 and "rate limit" in text or error.status == 405 and "base branch was modified" in text:
+    if error.status in (None, 403) and "rate limit" in text or error.status == 405 and "base branch was modified" in text:
         return Decision(WAITING, (Finding(WAITING, "merge-to-retry", error.message),))
-    if error.status in (403, 404, 405, 409, 422):
-        return Decision(REFUSED, (Finding(REFUSED, f"merge-refused-{error.status}", error.message),))
+    # Without a status but with a message, GraphQL answered: it moved nothing.
+    if error.status in (403, 404, 405, 409, 422) or error.status is None and text:
+        reason = f"merge-refused-{error.status}" if error.status else "merge-refused"
+        return Decision(REFUSED, (Finding(REFUSED, reason, error.message),))
     return None
 
 
@@ -407,9 +409,9 @@ def land(api, facts):
     """Merge a ready promotion where nothing holds the trunk.
 
     GitHub's merge takes the head it expects, not the base. updateRefs does, in
-    beforeOid: a trunk that has moved stays where it is, and the next look finds
-    it. The tree is the one of the trial merge, which the CI tested.
-    GitHub shows the pull request as merged once its head is on the trunk.
+    beforeOid: a trunk that has moved stays where it is. The tree is the one of
+    the trial merge, which the CI tested. GitHub shows the pull request as
+    merged once its head is on the trunk.
     """
     repo = facts.repo
     pr = api.request("GET", f"repos/{repo}/pulls/{facts.pr['number']}")
