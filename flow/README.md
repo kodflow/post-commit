@@ -299,6 +299,8 @@ The check works out the condition of the first job: any writing is accepted as
 long as the step fails for every pull request but a promotion, uses only the
 fields of the event and of `github` it knows, and its `run` is `echo` lines then
 `exit 1`.
+That step is the first of its job. Summaries apart, a job may use `always()` only if it needs the
+first one and its condition adds `&& needs.<first job>.result == 'success'`.
 
 **CodeRabbit.** It reviews the pull requests to `develop`, and by default reads
 the default branch only. The pull request that brings the policy sets this in
