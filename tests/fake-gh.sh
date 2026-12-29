@@ -23,6 +23,7 @@
 #   branch_fails    the same on the chore/post-commit branch
 #   rulesets_plan   present: GitHub refuses rulesets for the repository's plan
 #   rulesets_fail   present: listing the rulesets fails with HTTP 502
+#   bypass_fails    present: reading one ruleset fails with HTTP 502
 #   content_fails   present: downloading that file's content fails
 #   open_pr         a URL: an open pull request exists on the enforce branch
 #   open_pr.fork    a URL: an open pull request from a FORK's branch of the same
@@ -42,7 +43,10 @@
 #   cr-fail/<file>  present: reading that file on the default branch fails
 #                   with HTTP 502 (not a 404)
 #   open_pr.cr      a URL: an open pull request on chore/coderabbit
-#   cr-branch-exists  present: creating a branch fails, as for one left behind
+#   cr-branch-exists  present: chore/coderabbit exists and creating it fails; its
+#                   lines are the files it changes
+#   list.<owner>, user.json, user.orgs.json (beside the owners): what the listings
+#                   by hand answer; absent: HTTP 502
 #   cr-too-large    present: a CodeRabbit file comes back with encoding "none"
 #   pr_list_fails   present: listing pull requests fails
 #   empty           present: the repository has no default branch
@@ -102,7 +106,7 @@ while [ $# -gt 0 ]; do
         --body-file) body="$(cat "$2")"; shift ;;
         --head) head="$2"; shift ;;
         --base) base="$2"; shift ;;
-        --json|--state|--title|--comment) shift ;;
+        --json|--state|--title|--comment|--limit) shift ;;
         --paginate|--delete-branch) ;;
         -*) unknown ;;
         *) if [ -z "$endpoint" ]; then endpoint="$1"; elif [ -z "$pos2" ]; then pos2="$1"; fi ;;
@@ -120,7 +124,11 @@ file_json() {   # file_json <path>: the contents API's answer for one file
 }
 
 case "$sub" in
-    repo)   # gh repo view <owner/repo> --json defaultBranchRef --jq ...
+    repo)   # gh repo view <owner/repo> --json defaultBranchRef --jq ... | gh repo list <owner>
+        if [ "$endpoint" = list ]; then
+            [ -s "$D/list.$pos2" ] || die "HTTP 502 (repositories listing failed)"
+            out "$(cat "$D/list.$pos2")"; exit 0
+        fi
         [ "$endpoint" = view ] || unknown
         [ -n "$pos2" ] && [ -e "$D/$pos2/view_fails" ] && die "HTTP 502 (repository lookup failed)"
         if [ -n "$pos2" ] && [ -e "$D/$pos2/empty" ]; then out '{"defaultBranchRef":null}'
@@ -167,6 +175,10 @@ case "$sub" in
         if [ "$endpoint" = installation/repositories ]; then
             [ -s "$D/installation.${GH_TOKEN:-}" ] || refuse 401 "no installation for this token"
             out "$(cat "$D/installation.$GH_TOKEN")"; exit 0
+        fi
+        if [ "$endpoint" = user ] || [ "$endpoint" = user/orgs ]; then
+            f="$D/${endpoint//\//.}.json"; [ -s "$f" ] || refuse 502 "lookup failed"
+            out "$(cat "$f")"; exit 0
         fi
         path="${endpoint%%\?*}"; query=""
         case "$endpoint" in *\?*) query="${endpoint#*\?}" ;; esac
@@ -228,6 +240,10 @@ case "$sub" in
             "DELETE /contents/.coderabbit.yml")
                 f="${tail#/contents/}"; [ "$branch" = chore/coderabbit ] || die "DELETE on $branch, not chore/coderabbit"
                 mkdir -p "$R/cr-del"; printf '%s' "$sha" > "$R/cr-del/$f"; printf '%s\n' "-$f" >> "$R/cr-put.order"; out '{"commit":{}}' ;;
+            "GET /compare/main...chore/coderabbit"|"GET /compare/develop...chore/coderabbit")
+                [ -e "$R/cr-branch-exists" ] || refuse 404 "Not Found"
+                out "$(jq -Rn '{files: [inputs | {filename: .}]}' < "$R/cr-branch-exists")" ;;
+            "DELETE /git/refs/heads/chore/coderabbit") rm -f "$R/cr-branch-exists"; rm -rf "${R:?}/cr-branch" ;;
             "GET /git/refs/heads/chore/coderabbit") out '{"ref":"refs/heads/chore/coderabbit"}' ;;
             "GET /git/ref/heads/main"|"GET /git/ref/heads/develop") out '{"object":{"sha":"0000000000000000000000000000000000000001"}}' ;;
             "POST /git/refs")
@@ -239,7 +255,7 @@ case "$sub" in
                 [ -e "$R/rulesets_plan" ] && refuse 403 "Upgrade to GitHub Pro or make this repository public to enable this feature."
                 [ -e "$R/rulesets_fail" ] && refuse 502 "rulesets lookup failed"
                 out '[{"id":1,"name":"post-commit"}]' ;;
-            "GET /rulesets/1") out '{"id":1,"name":"post-commit","bypass_actors":[]}' ;;
+            "GET /rulesets/1") [ -e "$R/bypass_fails" ] && refuse 502 "ruleset lookup failed"; out '{"id":1,"name":"post-commit","bypass_actors":[]}' ;;
             "PUT /rulesets/1"|"POST /rulesets") out '{"id":1}' ;;
             *) unknown ;;
         esac ;;

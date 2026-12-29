@@ -257,14 +257,18 @@ while [ $# -gt 0 ]; do
                 done
                 shift; continue
             fi
-            OWNER="$(gh api user --jq .login)"
-            mapfile -t ORGS < <(gh api user/orgs --jq '.[].login')
-            LISTED=("$OWNER" "${ORGS[@]}")
-            for o in "$OWNER" "${ORGS[@]}"; do
-                while IFS= read -r r; do TARGETS+=("$r"); done < <(
-                    gh repo list "$o" --limit 1000 --json nameWithOwner,isArchived,isFork,defaultBranchRef \
-                        --jq ".[] | select(.isArchived==false and ($AUDIT or (.isFork==false and .defaultBranchRef!=null))) | .nameWithOwner")
-            done ;;
+            # As above: a listing that fails is said, never read as an empty one.
+            OWNER="$(gh api user --jq .login)" || { echo "cannot tell whose repositories to list" >&2; exit 2; }
+            orgs="$(gh api --paginate user/orgs --jq '.[].login')" || { orgs=""; FLEET_ERRORS+=("organizations: list unreadable"); }
+            while IFS= read -r o; do
+                [ -n "$o" ] || continue
+                if ! listing="$(gh repo list "$o" --limit 1000 --json nameWithOwner,isArchived,isFork,defaultBranchRef \
+                        --jq ".[] | select(.isArchived==false and ($AUDIT or (.isFork==false and .defaultBranchRef!=null))) | .nameWithOwner")"; then
+                    FLEET_ERRORS+=("$o: repositories unreadable"); continue
+                fi
+                while IFS= read -r r; do [ -n "$r" ] && TARGETS+=("$r"); done <<< "$listing"
+                LISTED+=("$o")
+            done <<< "$OWNER"$'\n'"$orgs" ;;
         -*) echo "unknown option: $1" >&2; exit 2 ;;
         *) TARGETS+=("$1") ;;
     esac
@@ -840,10 +844,13 @@ ensure_coderabbit() {   # ensure_coderabbit <owner/repo> <default-branch> -> CR_
 
     if [ -n "$CR_PR" ] && misplaced; then replace_cr "$@"; return; fi
     if [ -z "$CR_PR" ]; then
-        # No sync open, so the branch must not exist: one that does was left
-        # behind by hand (enforce closes its own with --delete-branch) and may
-        # carry anything. It is never reused for a new pull request.
+        # No sync open, so the branch must not exist. One that does was left by a
+        # run cut short, or by a person, and may carry anything: it is made again
+        # when it changes nothing but the files of a sync, and kept otherwise.
         sha="$(gh api "repos/$repo/git/ref/heads/$db" --jq .object.sha 2>/dev/null)" || { CR_STATE="error:no-sha"; return; }
+        if gh api "repos/$repo/compare/$db...$CR_BRANCH" --jq '.files | map(.filename) - [".coderabbit.yaml", ".coderabbit.local.yaml", ".coderabbit.yml"] | length' 2>/dev/null | grep -qx 0; then
+            gh api "repos/$repo/git/refs/heads/$CR_BRANCH" -X DELETE >/dev/null 2>&1
+        fi
         if ! gh api "repos/$repo/git/refs" -X POST -f ref="refs/heads/$CR_BRANCH" -f sha="$sha" >/dev/null 2>&1; then
             if gh api "repos/$repo/git/refs/heads/$CR_BRANCH" >/dev/null 2>&1; then
                 CR_STATE="error:stale-branch"
@@ -1267,20 +1274,31 @@ if $AUDIT; then
                 audit_error "$repo" "flow profile missing"
             fi
         fi
-        if gh api "repos/$repo/contents/$STUB_PATH?ref=$db" --jq .content >/dev/null 2>&1 \
-           || [ "$repo" = "$SELF_REPO" ]; then wf=yes; else wf=NO; fi
-        raw="$(gh api "repos/$repo/rulesets" 2>&1)"
-        if grep -q 'Upgrade to GitHub' <<< "$raw"; then
-            req="unavailable"; byp="-"
-            [ "$FLOW_STATE" = enrolled ] && FLOW_STATE="not-locked"
+        unread=""; wf=yes
+        if [ "$repo" != "$SELF_REPO" ]; then
+            workflow_blob "$repo" "${STUB_PATH##*/}" "$db" >/dev/null
+            case $? in 0) ;; 1) wf=NO ;; *) wf="-"; unread="gate workflow" ;; esac
+        fi
+        if ! raw="$(gh api "repos/$repo/rulesets" 2>&1)"; then
+            byp="-"
+            if grep -q 'Upgrade to GitHub' <<< "$raw"; then
+                req="unavailable"
+                [ "$FLOW_STATE" = enrolled ] && FLOW_STATE="not-locked"
+            else req="-"; unread="rulesets"; fi
         else
             id="$(printf '%s' "$raw" | jq -r --arg n "$RULESET_NAME" '.[]|select(.name==$n)|.id' 2>/dev/null | head -1)"
             if [ -z "$id" ]; then req=NO; byp="-"
             else
                 req=yes
-                byp="$(gh api "repos/$repo/rulesets/$id" --jq '[.bypass_actors[]?]|length' 2>/dev/null)"
-                [ "$byp" = "0" ] || byp="$byp BYPASSABLE"
+                if ! byp="$(gh api "repos/$repo/rulesets/$id" --jq '[.bypass_actors[]?]|length' 2>/dev/null)"; then
+                    byp="-"; unread="rulesets"
+                elif [ "$byp" != 0 ]; then byp="$byp BYPASSABLE"; fi
             fi
+        fi
+        # Neither enforced nor a gap: this run could not tell.
+        if [ -n "$unread" ]; then
+            total=$((total - 1)); audit_error "$repo" "$unread unreadable"
+            audit_row "$repo" "$vis" "$wf" "$req" "$byp" error:read; continue
         fi
         # Three outcomes, not two. A repository GitHub refuses a ruleset on is
         # not the same failure as one where nobody created it: the first is a
@@ -1305,7 +1323,7 @@ if $AUDIT; then
     exit $?
 fi
 
-ROWS=(); RT_ROWS=(); RT_SEEN=(); CR_ROWS=()
+ROWS=(); RT_ROWS=(); CR_ROWS=()
 for err in "${FLEET_ERRORS[@]}"; do
     ROWS+=("${err%%:*}/*"$'\t'"-"$'\t'"error:listing"$'\t'"-"$'\t'"")
 done
@@ -1315,13 +1333,16 @@ for repo in "${TARGETS[@]}"; do
         ROWS+=("$repo"$'\t'"-"$'\t'"error:no-token"$'\t'"-"$'\t'""); echo "$repo: no token for its owner"
         FLEET_ERRORS+=("$repo: no token for its owner"); continue
     fi
-    db="$(gh repo view "$repo" --json defaultBranchRef --jq '.defaultBranchRef.name // empty' 2>/dev/null)"
+    if ! db="$(gh repo view "$repo" --json defaultBranchRef --jq '.defaultBranchRef.name // empty' 2>/dev/null)"; then
+        ROWS+=("$repo"$'\t'"-"$'\t'"error:read"$'\t'"-"$'\t'""); echo "$repo: default branch unreadable"
+        FLEET_ERRORS+=("$repo: default branch unreadable"); continue
+    fi
     if [ -z "$db" ]; then
         ROWS+=("$repo"$'\t'"-"$'\t'"skip:empty"$'\t'"-"$'\t'""); echo "$repo: empty, skipped"
         # An empty runner-template exists: it is not "missing", and the stubs
         # need a first commit to land on, which is a person's to make.
         if [ "${repo#*/}" = "$RT_REPO" ] && [ -d "$RT_STUB_ROOT/${repo%%/*}" ]; then
-            RT_ROWS+=("$repo"$'\t'"skip:empty"$'\t'""); RT_SEEN+=("${repo%%/*}")
+            RT_ROWS+=("$repo"$'\t'"skip:empty"$'\t'"")
             printf '%-40s runner-template-stubs=%s\n' "$repo" "skip:empty"
         fi
         continue
@@ -1351,7 +1372,6 @@ for repo in "${TARGETS[@]}"; do
         RT_ROWS+=("$repo"$'\t'"$RT_STATE"$'\t'"$RT_PR")
         printf '%-40s runner-template-stubs=%s %s\n' "$repo" "$RT_STATE" "$RT_PR"
         case "$RT_STATE" in error:*) FLEET_ERRORS+=("$repo: runner-template stubs $RT_STATE") ;; esac
-        RT_SEEN+=("${repo%%/*}")
     fi
     if $FLOW; then
         flow_registry="$SCRIPT_DIR/../flow/projects.json"
@@ -1370,7 +1390,10 @@ for repo in "${TARGETS[@]}"; do
         fi
         # Of a promotion nobody finished, only this run would ever speak.
         overdue="$(python3 "$SCRIPT_DIR/../flow/promote.py" overdue "$repo" "$db")" \
-            || FLEET_ERRORS+=("${overdue:-$repo: open promotions unreadable}")
+            || case "$overdue" in
+                "$repo: "*) FLEET_ERRORS+=("$overdue") ;;
+                *) FLEET_ERRORS+=("$repo: open promotions unreadable") ;;
+            esac
     fi
     ensure_coderabbit "$repo" "$SYNC_BASE"
     if [ -n "$CR_STATE" ]; then
@@ -1391,7 +1414,7 @@ reveal
 if $ALL; then
     for o in ${LISTED[@]+"${LISTED[@]}"}; do
         [ -d "$RT_STUB_ROOT/$o" ] || continue
-        case " ${RT_SEEN[*]-} " in *" $o "*) continue ;; esac
+        case " ${TARGETS[*]} " in *" $o/$RT_REPO "*) continue ;; esac
         RT_ROWS+=("$o/$RT_REPO"$'\t'"missing"$'\t'"")
         echo "::warning::$o has runner-template stubs (stub/runner-template/$o) but no $o/$RT_REPO repository: create it (public, environment private-source on main)" >&2
         printf '%-40s runner-template-stubs=%s\n' "$o/$RT_REPO" "missing"

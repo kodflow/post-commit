@@ -1822,7 +1822,10 @@ grep -q 'coderabbit=error:no-python-yaml' <<< "$EOUT" && [ "$rc" -eq 1 ]; eok "n
 
 # A branch left behind with no sync open is never reused; a file the API
 # returns without base64 content is a failed read, not a file.
-fx="$(crfx kodflow/fresh)"; : > "$fx/kodflow/fresh/cr-branch-exists"
+fx="$(crfx kodflow/fresh)"; printf '.coderabbit.yaml\n.coderabbit.local.yaml\n' > "$fx/kodflow/fresh/cr-branch-exists"
+EOUT="$(erun "$fx" --apply kodflow/fresh)"; rc=$?
+[ "$rc" -eq 0 ] && grep -q 'coderabbit=create:pr-created' <<< "$EOUT"; eok "chore/coderabbit left by a run cut short: made again, the sync opened" $?
+fx="$(crfx kodflow/fresh)"; printf '.coderabbit.yaml\nmain.go\n' > "$fx/kodflow/fresh/cr-branch-exists"
 EOUT="$(erun "$fx" --apply kodflow/fresh)"; rc=$?
 grep -q 'coderabbit=error:stale-branch' <<< "$EOUT" && [ "$rc" -eq 1 ]; eok "chore/coderabbit left behind, no sync open: an error, the branch not reused" $?
 ! grep -qE -- 'contents/\.coderabbit[^ ]* -X PUT|^pr create .*--head chore/coderabbit' "$fx/calls.log"; eok "...nothing written to it, no pull request" $?
@@ -1896,6 +1899,29 @@ fx="$(efx $S private "$OLDSTUB")"; mkdir "$fx/$S/develop"; printf '{"version": 1
 grep -q "^pr create --repo $S --base main " "$fx/calls.log"; eok "version 1 on develop: the sync goes to the default branch, as before" $?
 fx="$(efx $S private "$OLDSTUB")"; mkdir "$fx/$S/develop"; : > "$fx/$S/develop/policy_fails"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
 [ "$rc" -eq 1 ] && grep -q 'flow policy unreadable' <<< "$EOUT" && ! grep -qE '^pr create|-X ' "$fx/calls.log"; eok "develop's policy unreadable: an error, and no sync sent to the trunk" $?
+
+echo "== enforce: what could not be read is said =="
+fx="$(efx $S private "$STUB" view_fails)"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
+[ "$rc" -eq 1 ] && grep -q "$S: default branch unreadable" <<< "$EOUT" && ! grep -q 'empty, skipped' <<< "$EOUT"; eok "the default branch unreadable: an error, not an empty repository" $?
+for f in workflow_fails rulesets_fail; do
+    fx="$(efx $S private "$STUB" $f)"; EOUT="$(erun "$fx" --audit $S)"; rc=$?
+    [ "$rc" -eq 1 ] && grep -q "^$S .* error:read" <<< "$EOUT" && ! grep -qE 'gaps:|BYPASSABLE' <<< "$EOUT"; eok "audit, $f: error:read and exit 1, no gap" $?
+done
+fx="$(efx $S private "$STUB" bypass_fails)"; EOUT="$(erun "$fx" --audit $S)"; rc=$?
+[ "$rc" -eq 1 ] && ! grep -q BYPASSABLE <<< "$EOUT"; eok "audit, one ruleset unreadable: error:read, not bypassable" $?
+RT=kodflow/runner-template
+fx="$(efx $RT public "$STUB")"; mkdir "$fx/$RT/develop"; : > "$fx/$RT/develop/policy_fails"
+listing() { printf '[{"nameWithOwner":"%s","isArchived":false,"isFork":false,"defaultBranchRef":{"name":"main"}}]' "$1"; }
+printf '{"login":"kodflow"}' > "$fx/user.json"; printf '[{"login":"someone-else"}]' > "$fx/user.orgs.json"; listing $RT > "$fx/list.kodflow"
+EOUT="$(erun "$fx" --all)"; rc=$?
+! grep -q "no $RT repository" <<< "$EOUT"; eok "a runner-template that could not be read is not called missing" $?
+[ "$rc" -eq 1 ] && grep -q 'someone-else: repositories unreadable' <<< "$EOUT"; eok "by hand, an owner whose listing fails: said, exit 1" $?
+EOUT="$(erun "$fx" --audit --all)"; rc=$?
+[ "$rc" -eq 1 ] && grep -q 'someone-else: repositories unreadable' <<< "$EOUT"; eok "...the audit too" $?
+rm "$fx/user.orgs.json"; EOUT="$(erun "$fx" --audit --all)"; rc=$?
+[ "$rc" -eq 1 ] && grep -q 'organizations: list unreadable' <<< "$EOUT"; eok "...and organizations that cannot be listed" $?
+rm "$fx/user.json"; EOUT="$(erun "$fx" --audit --all)"; rc=$?
+eok "...nor the account: exit 2" $(( rc == 2 ? 0 : 1 ))
 
 echo "== block-merge pin =="
 # The gate at @main, the token-bearing action at a full SHA — and the script

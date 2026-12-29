@@ -9,9 +9,10 @@
 #   base on version 2      refusals: exit 1
 #   the pull request only  warnings: exit 0 (the repository is being enrolled)
 #
-# It then needs git 2.38 and python3 3.10, or later, with PyYAML. Without PyYAML it installs
-# the version pinned by hash in lanes-requirements.txt, for this run only. What
-# it cannot get or read refuses an enrolled repository: never green by default.
+# It then needs git 2.38 and python3 3.10, or later, with PyYAML. When that is
+# missing, it installs for this run the version pinned by hash in
+# lanes-requirements.txt (Linux, Python 3.10 to 3.14). What it cannot get or read
+# refuses an enrolled repository: never green by default.
 #
 # usage: lanes.sh <report-file>, with
 #   LANES_EVENT LANES_ACTION LANES_NUMBER LANES_DRAFT LANES_REPOSITORY
