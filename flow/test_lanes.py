@@ -281,6 +281,7 @@ class WorkflowTests(LaneCase):
                 ("permissions:", "  push:\npermissions:", []), ("permissions:", "  pull_request_target:\npermissions:", []),
                 (types, "types: [reopened, ready_for_review]", ["events"]), (types, "types: [opened, reopened]", ["events"]),
                 (f"    {types}\n", "", ["events"]), (branches, "branches: [main]", ["events"]),
+                (branches, "branches: [develop, '!develop']", ["events"]), (branches, "branches: [develop, '!dev*']", ["events"]),
                 ("permissions:", "    paths: [src/**]\npermissions:", ["events"])):
             self.assertEqual(self.rules(**{QUICK: quick.replace(old, new, 1), POLICY: allowed}), expected, new)
 

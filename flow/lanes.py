@@ -251,6 +251,8 @@ def check_events(policy, lane, path, document, branch, types, found):
         branches, kinds = as_list(settings.get("branches")), set(map(str, as_list(settings.get("types"))))
         if branches != [branch] and not (excepted and (branch in branches or "branches" not in settings)):
             wrong.append(f"`branches` must {'hold' if excepted else 'be'} `[{branch}]`")
+        elif any(str(name).startswith("!") for name in branches):
+            wrong.append("`branches` must exclude none")
         if not (kinds >= set(types) if excepted else kinds == set(types)):
             wrong.append(f"`types` must {'hold' if excepted else 'be'} `[{', '.join(types)}]`")
         filters = [key for key in ("branches-ignore", "paths", "paths-ignore") if key in settings]
