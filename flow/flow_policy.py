@@ -215,6 +215,8 @@ EXCEPTION_KEYS = {
     "summary-needs": {"workflow", "job"},
     # A job of quick may run longer than QUICK_JOB_MINUTES.
     "timeout": {"job", "minutes"},
+    # A job of quick or full, or what it calls, may carry continue-on-error.
+    "continue-on-error": {"job"},
 }
 
 
@@ -325,6 +327,8 @@ def _exceptions(policy):
             minutes = item["minutes"]
             if type(minutes) is not int or not QUICK_JOB_MINUTES < minutes <= MAX_JOB_MINUTES:
                 raise ValueError(f"{label}: minutes must be above {QUICK_JOB_MINUTES}, {MAX_JOB_MINUTES} at most")
+        if rule == "continue-on-error" and "quick" not in policy:
+            raise ValueError(f"{label}: {rule} is about a job of quick or full, and the policy names none")
         key = (rule, item.get("workflow"), item.get("job"))
         if key in seen:
             raise ValueError(f"{label}: this deviation is declared twice")

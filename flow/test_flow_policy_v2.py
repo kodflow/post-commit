@@ -68,7 +68,9 @@ class PolicyV2Tests(unittest.TestCase):
             {"rule": "timeout", "job": "cross", "minutes": 35, "reason": "26 minutes at most"},
             {"rule": "extra-workflow", "workflow": ".github/workflows/docs.yml", "reason": "preview"},
             {"rule": "events", "workflow": QUICK, "reason": "why"},
-            {"rule": "summary-needs", "workflow": FULL, "job": "latest", "reason": "informative"}]))
+            {"rule": "summary-needs", "workflow": FULL, "job": "latest", "reason": "informative"},
+            {"rule": "continue-on-error", "job": "flaky", "reason": "uploads the traces"}]))
+        self.assertEqual(len(exceptions(policy, "continue-on-error", job="flaky")), 1)
         self.assertEqual(exceptions(policy, "timeout", job="cross")[0]["minutes"], 35)
         self.assertEqual(exceptions(policy, "timeout", job="lint"), [])
         self.assertEqual(exceptions(policy_v2(), "events"), [])
@@ -99,6 +101,10 @@ class PolicyV2Tests(unittest.TestCase):
                 self.refused(message, exceptions=[item])
         self.refused("declared twice", exceptions=[timeout, {**timeout, "minutes": 40}])
         self.refused("the policy names none", quick=None, full=None, promotion_checks=None, exceptions=[timeout])
+        forgiven = {"rule": "continue-on-error", "job": "test", "reason": "why"}
+        self.refused("takes exactly", exceptions=[{**forgiven, "workflow": QUICK}])
+        self.refused("declared twice", exceptions=[forgiven, forgiven])
+        self.refused("the policy names none", quick=None, full=None, promotion_checks=None, exceptions=[forgiven])
 
     def test_reading_the_version_never_raises(self):
         self.assertEqual(policy_version(json.dumps(policy_v2()).encode()), 2)
