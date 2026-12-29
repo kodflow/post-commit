@@ -29,6 +29,11 @@ from flow_policy import (POLICY_PATH, PROMOTION_PREFIX, QUICK_JOB_MINUTES, STUB_
 
 DEVELOP = "develop"
 WORKFLOWS = ".github/workflows/"
+ACTION_FILES = ("action.yml", "action.yaml")
+# What a `uses` may be: a path of the repository, or something named by its content.
+PINNED = re.compile(r"\./.*|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[^@\s]+)?@[0-9a-f]{40}|docker://[^@\s]+@sha256:[0-9a-f]{64}")
+# The only exemption, and only in the stub's own file: the gate follows this repository.
+UNPINNED_GATE = "kodflow/post-commit@main"
 QUICK_SUMMARY = "ci-develop"
 QUICK_TYPES = ("opened", "reopened", "ready_for_review")
 FULL_TYPES = ("opened", "reopened")
@@ -86,16 +91,26 @@ def commit(revision):
     return found.decode().strip() if found else None
 
 
+def is_workflow(path):
+    """Whether GitHub reads it as a workflow: directly in the folder."""
+    return (path.startswith(WORKFLOWS) and "/" not in path[len(WORKFLOWS):]
+            and path.endswith((".yml", ".yaml")))
+
+
+def is_action(path):
+    return path.startswith(".github/") and path.rsplit("/", 1)[-1] in ACTION_FILES and not is_workflow(path)
+
+
 def tree_files(revision):
-    """{path: blob} of the policy and of the workflows GitHub would read."""
+    """{path: blob} of the policy, of the workflows and of the action files under .github."""
     found = {}
     if revision is None:
         return found
-    for entry in git("ls-tree", "-z", revision, "--", WORKFLOWS, POLICY_PATH).decode(errors="replace").split("\0"):
+    for entry in git("ls-tree", "-r", "-z", revision, "--", ".github/").decode(errors="replace").split("\0"):
         if entry:
             meta, path = entry.split("\t", 1)
             _, kind, blob = meta.split()
-            if kind == "blob" and (path == POLICY_PATH or path.endswith((".yml", ".yaml"))):
+            if kind == "blob" and (path == POLICY_PATH or is_workflow(path) or is_action(path)):
                 found[path] = blob
     return found
 
@@ -391,6 +406,34 @@ def forgiven(label, job, files, seen):
         yield from forgiven(f"{label} / {key}", item, files, seen)
 
 
+def uses_of(document, action):
+    """Each `uses` GitHub reads: the calling jobs and the steps of a workflow, the
+    steps of a composite action."""
+    if action:
+        holders = [document.get("runs")]
+    else:
+        jobs = document.get("jobs")
+        holders = list(jobs.values()) if isinstance(jobs, dict) else []
+    for holder in holders:
+        if not isinstance(holder, dict):
+            continue
+        if not action and "uses" in holder:
+            yield holder["uses"]
+        for step in as_list(holder.get("steps")):
+            if isinstance(step, dict) and "uses" in step:
+                yield step["uses"]
+
+
+def check_pinned(documents, found):
+    for path, document in documents.items():
+        for value in uses_of(document, is_action(path)):
+            if isinstance(value, str) and (PINNED.fullmatch(value)
+                                           or path == STUB_WORKFLOW and value == UNPINNED_GATE):
+                continue
+            found.add("pinned", f"`{path}` uses `{value}`, which can change under you. Pin it to a full commit SHA, "
+                      "`owner/repo@<40 hex>  # version`, or `docker://image@sha256:<64 hex>`.")
+
+
 # --- the first job of full ------------------------------------------------------
 
 PROMOTION = ("!(startsWith(github.head_ref,'promote/')"
@@ -515,6 +558,8 @@ def check_workflows(policy, files, found):
             documents[path] = load_workflow(raw)
         except Unreadable as error:
             found.add("workflow", f"`{path}`: {error}.")
+    check_pinned(documents, found)
+    documents = {path: document for path, document in documents.items() if not is_action(path)}
     check_extra(policy, documents, found)
     if "quick" not in policy:
         return

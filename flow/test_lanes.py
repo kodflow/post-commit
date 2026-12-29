@@ -28,6 +28,10 @@ def example(name):
     return re.search(rf"<!-- example: {name} -->\n```yaml\n(.*?)```", README, re.S).group(1)
 
 
+# The step of the two examples, as they pin it.
+CHECKOUT = re.search(r"      - uses: actions/checkout@.*\n", example("quick")).group(0)
+
+
 def policy(**changes):
     value = {"version": 2, "quick": QUICK, "full": FULL, "promotion_checks": ["ci-main"], **changes}
     return json.dumps({key: item for key, item in value.items() if item is not None})
@@ -367,7 +371,7 @@ class WorkflowTests(LaneCase):
 
     def test_time_limits_of_a_called_workflow(self):
         inner = ".github/workflows/called.yml"
-        steps = "    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    steps:\n      - uses: actions/checkout@v7\n      - run: make test\n"
+        steps = f"    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    steps:\n{CHECKOUT}      - run: make test\n"
         def quick(target):
             text = example("quick").replace(steps, f"    uses: {target}\n")
             self.assertIn("uses: " + target, text)
@@ -382,7 +386,7 @@ class WorkflowTests(LaneCase):
         self.assertEqual(self.rules(**{QUICK: call, inner: body("timeout-minutes: 45"), POLICY: allowed}), [])
         self.assertEqual(self.rules(**{QUICK: call}), ["timeout"])
         self.assertEqual(self.rules(**{QUICK: call, inner: f"on: workflow_call\njobs: {{a: {{uses: ./{inner}}}}}\n"}), ["timeout"])
-        far = quick("owner/other/.github/workflows/x.yml@main")
+        far = quick("owner/other/.github/workflows/x.yml@" + "a" * 40)
         self.assertEqual(self.rules(**{QUICK: far}), ["timeout"])
         self.assertEqual(self.rules(**{QUICK: far, POLICY: allowed}), [])
 
@@ -394,8 +398,7 @@ class WorkflowTests(LaneCase):
             for value, expected in (("false", []), ("true", ["continue-on-error"]), ("'${{ true }}'", ["continue-on-error"]),
                                     ("", ["continue-on-error"])):
                 job = lane.replace("  test:\n", f"  test:\n    continue-on-error: {value}\n")
-                step = lane.replace("      - uses: actions/checkout@v7\n",
-                                    f"      - uses: actions/checkout@v7\n        continue-on-error: {value}\n")
+                step = lane.replace(CHECKOUT, f"{CHECKOUT}        continue-on-error: {value}\n")
                 for text in (job, step):
                     self.assertNotEqual(text, lane)
                     self.assertEqual(self.rules(**{name: text}), expected, (name, value))
@@ -406,7 +409,7 @@ class WorkflowTests(LaneCase):
 
     def test_continue_on_error_in_a_called_workflow(self):
         inner, deeper = ".github/workflows/called.yml", ".github/workflows/deeper.yml"
-        steps = "    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    steps:\n      - uses: actions/checkout@v7\n      - run: make test\n"
+        steps = f"    runs-on: ubuntu-latest\n    timeout-minutes: 15\n    steps:\n{CHECKOUT}      - run: make test\n"
         def body(job):
             return f"on: workflow_call\njobs: {{unit: {{runs-on: x, timeout-minutes: 5, {job}}}}}\n"
         call = example("quick").replace(steps, f"    uses: ./{inner}\n")
@@ -418,8 +421,8 @@ class WorkflowTests(LaneCase):
                   deeper: body("continue-on-error: true")}
         self.assertEqual(self.rules(**nested), ["continue-on-error"])
         # full follows its calls too.
-        text = example("full").replace("    timeout-minutes: 60\n    steps:\n      - uses: actions/checkout@v7\n"
-                                       "      - run: make test-all\n", f"    uses: ./{inner}\n")
+        text = example("full").replace(f"    timeout-minutes: 60\n    steps:\n{CHECKOUT}      - run: make test-all\n",
+                                       f"    uses: ./{inner}\n")
         self.assertIn(inner, text)
         self.assertEqual(self.rules(**{FULL: text, inner: body("continue-on-error: true")}), ["continue-on-error"])
         # A workflow that neither calls is not read for this.
@@ -526,6 +529,88 @@ class WorkflowTests(LaneCase):
 
     def test_a_workflow_the_policy_names_and_nobody_wrote(self):
         self.change("does not exist", "workflow", **{FULL: None})
+
+
+class PinnedTests(LaneCase):
+    """Every outside action is pinned to a commit."""
+
+    SHA, DIGEST = "0123456789abcdef" * 2 + "01234567", "0123456789abcdef" * 4
+    ACTION = ".github/actions/build/action.yml"
+
+    def judged(self, **files):
+        found = lanes.Findings()
+        files = {path: text.encode() for path, text in enrolled(**files).items() if path.startswith(".github/")}
+        lanes.check_workflows(lanes.parse_policy_v2(files[POLICY]), files, found)
+        return found.items
+
+    def rules(self, **files):
+        return [rule for rule, _ in self.judged(**files)]
+
+    def places(self, value):
+        """The same `uses` in each place GitHub reads one."""
+        extra = ".github/workflows/other.yml"
+        return {
+            "step": {extra: f"on: push\njobs: {{a: {{runs-on: x, steps: [{{uses: {value}}}]}}}}\n"},
+            "call": {extra: f"on: push\njobs: {{a: {{uses: {value}}}}}\n"},
+            "action.yml": {self.ACTION: f"runs:\n  using: composite\n  steps:\n    - uses: {value}\n"},
+            "action.yaml": {".github/x/action.yaml": f"runs: {{using: composite, steps: [{{uses: {value}}}]}}\n"},
+        }
+
+    def test_what_is_pinned(self):
+        for value in ("./select", "./.github/actions/build", f"actions/checkout@{self.SHA}",
+                      f"owner/repo/path/to/it@{self.SHA}", f"docker://alpine@sha256:{self.DIGEST}",
+                      f"docker://ghcr.io:5000/o/i:1.2@sha256:{self.DIGEST}"):
+            for place, files in self.places(f"'{value}'").items():
+                self.assertEqual(self.rules(**files), [], (place, value))
+
+    def test_what_is_not(self):
+        for value in ("actions/checkout@v7", "actions/checkout@main", "actions/checkout", f"actions/checkout@{self.SHA[:12]}",
+                      f"actions/checkout@{self.SHA}0", f"checkout@{self.SHA}", "docker://alpine:3", "docker://alpine@sha256:abc",
+                      "kodflow/post-commit@main", "kodflow/post-commit/select@main", "kodflow/post-commit/block-merge@main",
+                      "owner/repo/.github/workflows/x.yml@v1", "${{ matrix.action }}", ""):
+            for place, files in self.places(f"'{value}'").items():
+                found = self.judged(**files)
+                self.assertEqual([rule for rule, _ in found], ["pinned"], (place, value))
+                self.assertIn(next(iter(files)), found[0][1])
+
+    def test_the_one_exemption(self):
+        self.assertIn("kodflow/post-commit@main", enrolled()[STUB])
+        self.assertEqual(self.rules(), [])
+        for name in ("post-commit.yml", "post-commit-v2.yml"):
+            self.assertEqual(self.rules(**{STUB: (ROOT / "stub" / name).read_text()}), [], name)
+        stub = enrolled()[STUB]
+        for other in ("kodflow/post-commit@v1", "kodflow/post-commit/select@main", "kodflow/post-commit/block-merge@main",
+                      "Kodflow/post-commit@main"):
+            text = stub.replace("kodflow/post-commit@main", other)
+            self.assertEqual(self.rules(**{STUB: text}), ["pinned"], other)
+
+    def test_a_comment_or_a_text_is_not_a_use(self):
+        body = ("on: push\n# uses: a/b@v1\njobs:\n  a:\n    runs-on: x\n    env: {uses: a/b@v1}\n    steps:\n"
+                "      - run: |\n          echo 'uses: a/b@v1'\n        with: {uses: a/b@v1}\n")
+        self.assertEqual(self.rules(**{".github/workflows/other.yml": body}), [])
+
+    def test_no_exception_allows_it(self):
+        with self.assertRaisesRegex(ValueError, "rule must be one of"):
+            lanes.parse_policy_v2(policy(exceptions=[{"rule": "pinned", "reason": "why"}]))
+
+    def test_without_a_ci(self):
+        files = {POLICY: '{"version": 2}', QUICK: None, FULL: None, **self.places("a/b@v1")["step"]}
+        self.assertEqual(self.rules(**files), ["pinned"])
+
+    def test_through_the_check_an_action_under_github_is_read(self):
+        repo = self.repository()
+
+        def judged(name, files):
+            repo.branch(name, "develop", files)
+            return self.lanes(repo, name)
+
+        self.assertRefused(judged("feat/tag", self.places("a/b@v1")["action.yml"]), "pinned", says=self.ACTION)
+        self.assertRefused(judged("feat/broken", {self.ACTION: "runs: [\n"}), "workflow", says="not valid YAML")
+        # An action is no workflow: `on` means nothing there.
+        action = f"on: pull_request\nruns: {{using: composite, steps: [{{uses: a/b@{self.SHA}}}]}}\n"
+        self.assertGreen(judged("feat/pinned", {self.ACTION: action}))
+        # Nor is another file under .github anything this reads.
+        self.assertGreen(judged("feat/other", {".github/actions/build/other.yml": "uses: [\n"}))
 
 
 class PolicyTests(LaneCase):
