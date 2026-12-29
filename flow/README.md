@@ -93,9 +93,9 @@ never on its organization:
 
 | Ruleset | Branch | Holds |
 |---|---|---|
-| `flow-develop` | `develop` | Pull request, `post-commit`, `ci-develop` when the policy names `quick`; no deletion, no force push. GitHub merges |
-| `flow-main` | the trunk | Pull request, merge commits only, `post-commit`, `flow-promotion` from the App, the `promotion_checks`; no deletion, no force push |
-| `flow-writer` | the trunk | Updates by the App alone, through a pull request |
+| `promotion-develop` | `develop` | Pull request, `post-commit`, `ci-develop` when the policy names `quick`; no deletion, no force push. GitHub merges |
+| `promotion-trunk` | the trunk | Pull request, merge commits only, `post-commit`, `flow-promotion` from the App, the `promotion_checks`; no deletion, no force push |
+| `promotion-writer` | the trunk | Updates by the App alone, through a pull request |
 
 Neither branch asks for an approval, resolved conversations or an up-to-date
 branch. `install` also cuts `develop` from the trunk when it is missing and
@@ -111,10 +111,10 @@ ruleset is reported as a blocker: only its administrator can change it.
 
 The former rules are saved first, as JSON in a comment on the enrolment pull
 request, and the first copy is never replaced. Without a pull request to save
-them on, nothing is lifted and the state is `blocked`. That holds for a `flow-*`
-ruleset too, until `flow-writer` covers the trunk alone: it is installed last, so
-from then on a difference is a drift of our own rules, which the daily run
-repairs without a copy.
+them on, nothing is lifted and the state is `blocked`. The version 1 rulesets
+(`flow-develop`, `flow-main`, `flow-writer`) are former rules like the others. The
+three names above belong to this program: a difference in one of them is a drift,
+which the daily run repairs without a copy.
 
 - With a CI, or from version 1, the first promotion installs the rules.
 - Without a CI, once the policy is on the trunk:
@@ -125,15 +125,15 @@ repairs without a copy.
 
 **Going back**, by an administrator, in this order:
 
-1. Disable the three `flow-*` rulesets.
+1. Disable the three `promotion-*` rulesets.
 2. Take the version 2 policy off the trunk, or the daily run puts them back. On a
    repository that was on version 1 (post-commit, ktn-linter), put the version 1
    policy and every file its `managed_files` pins back on the trunk **and** on
    `develop`: the version 1 controller skips a repository whose `develop` holds
    version 2, and its rules would then wait for ever.
 3. Only then, put the saved rules back: set the disabled rulesets to `active`,
-   and `PUT repos/{repo}/rulesets/{id}` the saved copy of those named `flow-*` or
-   that were excluded from a branch.
+   and `PUT repos/{repo}/rulesets/{id}` the saved copy of those that were excluded
+   from a branch.
 4. For each branch under `branch_protection` in the saved copy, `PUT
    repos/{repo}/branches/{branch}/protection` with its `protection` object, as it
    is; when its `required_signatures` is true, `POST` to
@@ -334,7 +334,7 @@ repositories included.
 | Step | On a person's command | On the run that takes over |
 |---|---|---|
 | 1 | The person is an administrator of the target, or nothing is done. So is whoever runs an old run again | The App opened the pull request it was given as a promotion, or the run stops |
-| 2 | A red left on the trunk by the last promotion is reported, if it was not | |
+| 2 | A red left on the trunk by the last promotion, or by one merged in the last 24 hours, is reported, if it was not | |
 | 3 | An open promotion, neither red nor refused, is followed | |
 | 4 | `develop` holds a valid version 2 policy, is ahead of the trunk, and its last pull request has a green `ci-develop` when the policy names `quick` | |
 | 5 | A red or refused promotion is closed, its branch deleted | |
@@ -379,7 +379,7 @@ been open for more than a day.
 | `workflows: write` | a branch or a merge that carries changed workflow files |
 | `pull-requests: write` | opening, closing, commenting |
 | `actions: read` | runs and jobs |
-| `statuses: write` | `flow-promotion`; not in the token of steps 1 to 7 |
+| `statuses: write` | `flow-promotion` |
 | `administration: write` | the rules of step 6; only in the token of steps 1 to 7 |
 
 **When the command itself is broken**, run the repaired one before it is merged:

@@ -60,6 +60,7 @@ jobs:
           permission-administration: write
           permission-contents: write
           permission-pull-requests: write
+          permission-statuses: write
           permission-workflows: write
       - name: find or open the promotion
         id: order

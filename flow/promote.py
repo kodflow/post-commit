@@ -37,6 +37,9 @@ RETRY_AFTER = (10, 20, 40, 60)
 # GitHub starts the runs of a push, and those chained to them, a little later.
 SETTLED_AFTER = timedelta(minutes=3)
 CHAINED_WITHIN = timedelta(minutes=2)
+# A command replaces the run in progress, which may still owe a report on the
+# promotions before it: they are all looked at again, for as long as this.
+REPORTED_FOR = timedelta(days=1)
 OVERDUE_AFTER = timedelta(days=1)
 # A run is listed as soon as it is queued, however long it then waits for a machine.
 STARTED_WITHIN = timedelta(minutes=30)
@@ -186,17 +189,20 @@ class Promoter:
         run = max(runs, key=lambda item: item["id"])
         return self.api.pages(f"repos/{self.repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs")
 
-    def last_merged(self, other_than=None):
-        """The last promotion that was merged, leaving out one number."""
+    def recently_merged(self, other_than=None):
+        """The promotions whose report may still be due, leaving out one number:
+        the last one merged, and those merged since REPORTED_FOR."""
+        since = self.now() - REPORTED_FOR
         found, page = [], 1
         while True:
             listed = self.get(f"pulls?state=closed&base={quote(self.trunk, safe='')}&sort=updated&direction=desc"
                               f"&per_page=100&page={page}")
             found += [pr for pr in listed if pr["merged_at"] and pr["number"] != other_than
                       and is_promotion(self.repo, self.trunk, pr)]
-            newest = max(found, key=lambda pr: when(pr["merged_at"]), default=None)
-            if len(listed) < 100 or (newest and when(listed[-1]["updated_at"]) < when(newest["merged_at"])):
-                return newest
+            found.sort(key=lambda pr: when(pr["merged_at"]), reverse=True)
+            # A pull request merged since then was updated since then.
+            if len(listed) < 100 or (found and when(listed[-1]["updated_at"]) < min(since, when(found[0]["merged_at"]))):
+                return found[:1] + [pr for pr in found[1:] if when(pr["merged_at"]) >= since]
             page += 1
 
     def push_runs(self, pr):
@@ -234,9 +240,8 @@ class Promoter:
         """The number of the promotion to follow, opened when there is none."""
         for login in dict.fromkeys(logins):
             self.require_administrator(login)
-        previous = self.retry("read the last promotion", self.last_merged)
-        if previous:
-            self.report(previous)
+        for pr in self.retry("read the last promotions", self.recently_merged):
+            self.report(pr)
         dead = []
         for pr in self.retry("list the open promotions", lambda: open_promotions(self.api, self.repo, self.trunk)):
             facts, decision = self.retry("judge the open promotion",
@@ -379,11 +384,10 @@ class Promoter:
 
     def watch(self, number, author):
         until = self.now() + timedelta(seconds=FOLLOW_FOR)
-        previous = self.retry("read the last promotion", lambda: self.last_merged(other_than=number))
+        previous = self.retry("read the last promotions", lambda: self.recently_merged(other_than=number))
         merged, published = None, None
         while True:
-            if previous and self.report(previous) is not None:
-                previous = None
+            previous = [pr for pr in previous if self.report(pr) is None]
             if merged is None:
                 facts, decision = self.retry("look at the promotion",
                                              lambda: settle(self.api, self.repo, number, apply=True))
