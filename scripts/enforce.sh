@@ -726,12 +726,11 @@ ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STAT
 # commit made there would have to be merged back. Everywhere else, the default
 # branch. A failed read is not "no policy": it could send a sync to the trunk.
 sync_branch() {   # sync_branch <owner/repo> <default-branch> -> SYNC_BASE, DEFAULT_BRANCH; rc 1 lookup failed
-    local json
+    local json version
     DEFAULT_BRANCH="$2"; SYNC_BASE="$2"
     if json="$(gh api "repos/$1/contents/.github/flow-policy.json?ref=develop" 2>"$WORKDIR/sync-branch.err")"; then
-        if printf '%s' "$json" | jq -r .content | base64 -d 2>/dev/null | jq -e '.version == 2' >/dev/null 2>&1; then
-            SYNC_BASE=develop
-        fi
+        version="$(printf '%s' "$json" | jq -r .content | base64 -d 2>/dev/null | jq -r .version 2>/dev/null)" || return 1
+        [ "$version" != 2 ] || SYNC_BASE=develop
         return 0
     fi
     grep -q 'HTTP 404' "$WORKDIR/sync-branch.err"
@@ -741,12 +740,14 @@ sync_branch() {   # sync_branch <owner/repo> <default-branch> -> SYNC_BASE, DEFA
 # on a push nor on a change of base. So an open sync is made a draft before either
 # (hold_sync), and settle_sync marks it ready once both are done. A draft is thus
 # always unfinished work, whatever stopped the run, and the next run finishes it.
+# Elsewhere a sync is never a draft; one left on develop by a repository that went
+# back to version 1 still returns to the default branch.
 hold_sync() {   # hold_sync <pr-url>: rc 1 when it is not a draft: write nothing then
     [ "$SYNC_BASE" = "$DEFAULT_BRANCH" ] || gh pr ready "$1" --undo >/dev/null 2>&1
 }
 settle_sync() {   # settle_sync <owner/repo> <state> <pr-url>
     local base draft
-    $APPLY && [ "$SYNC_BASE" != "$DEFAULT_BRANCH" ] && [ -n "$3" ] || return 0
+    $APPLY && [ -n "$3" ] || return 0
     case "$2" in error:*|*close*) return 0 ;; esac
     if ! base="$(gh api "repos/$1/pulls/${3##*/}" --jq '"\(.base.ref) \(.draft)"' 2>/dev/null)"; then
         FLEET_ERRORS+=("$1: base of its sync unreadable"); return
@@ -757,7 +758,7 @@ settle_sync() {   # settle_sync <owner/repo> <state> <pr-url>
             || { FLEET_ERRORS+=("$1: sync not moved to $SYNC_BASE"); return; }
         draft=true
     fi
-    [ "$draft" = true ] || return 0
+    [ "$draft" = true ] && [ "$SYNC_BASE" != "$DEFAULT_BRANCH" ] || return 0
     gh pr ready "$3" >/dev/null 2>&1 || FLEET_ERRORS+=("$1: sync not marked ready again")
 }
 
