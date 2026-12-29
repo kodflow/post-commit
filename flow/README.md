@@ -135,7 +135,9 @@ which the daily run repairs without a copy.
 - Without a CI, once the policy is on the trunk:
   `python3 flow/rules.py --repository owner/name --saved-on <pull request> --apply`
 - The daily run keeps them once the trunk holds a version 2 policy. A `blocked`
-  repository makes it red; the command above clears it.
+  repository makes it red; the command above clears it. It visits no fork:
+  `bash scripts/enforce.sh --flow --apply owner/fork` does it by hand, and each
+  promotion puts the rules back.
 - Where GitHub refuses rules for the plan, the state is `not-locked`.
 
 **Going back**, by an administrator, in one sitting: the daily run undoes it
@@ -193,11 +195,11 @@ being enrolled. Everywhere else the check says nothing.
 | Rule | Refused | Way out |
 |---|---|---|
 | `policy` | The policy the pull request leaves is absent or invalid | Correct it |
-| `trunk-source` | A pull request to the trunk that is not from a `promote/` branch of the repository | `block-merge` moves it to `develop`; then `gh pr ready --undo N && gh pr ready N` |
+| `trunk-source` | A pull request to the trunk that is not from a `promote/` branch of the repository | `block-merge` moves it to `develop`, unless it is a draft or comes from a fork: then `gh pr edit N --base develop`. In both cases, `gh pr ready --undo N && gh pr ready N` starts its checks |
 | `trunk-commit` | The trunk holds a commit `develop` cannot reach, other than a merge whose second parent it reaches: that one is a promotion | Merge the trunk into a branch cut from `develop`. Its pull request to `develop` is let through; merge it with a merge commit |
 | `new-commit` | A push to a pull request to `develop` already marked ready | `gh pr ready --undo N && gh pr ready N` |
 | `extra-workflow` | Another workflow starts on `pull_request` or `pull_request_target` | Move its jobs, or an exception |
-| `events` | `quick` or `full` starts on other events than the ones below | An exception allows more events, never fewer |
+| `events` | `quick` or `full` starts on other events than the ones below | An exception allows more events, never fewer, and never `pull_request_target` on `full`: the guard of its first job lets that event through |
 | `summary` | A summary is missing, held by two jobs, a matrix or a called workflow, or has another condition than `always()` | |
 | `summary-needs` | No summary of the workflow lists this job in its `needs` | List it, or an exception |
 | `timeout` | A job of `quick` without `timeout-minutes`, or above 30 | Shorten it, move it to `full`, or an exception |
@@ -217,10 +219,10 @@ repository cannot be read from here: it always takes the exception.
 **Several summaries in `full`.** Each name of `promotion_checks` is required, so
 a job needs to be in the `needs` of one of them only.
 
-**What the runner needs.** git, bash, and for a version 2 repository python3
-3.10 or later with PyYAML. When PyYAML is missing it is installed for the run,
-pinned by hash, on Linux with Python 3.10 to 3.14 only; on any other runner,
-install it yourself. What the check cannot get or read refuses the pull request.
+**What the runner needs.** git, bash, and for a version 2 repository git 2.38 and
+python3 3.10, or later. PyYAML, when it is missing, is installed for the run,
+pinned by hash, on Linux with Python 3.10 to 3.14; on any other runner, install it
+yourself. What the check cannot get or read refuses the pull request.
 
 ### Writing `quick` and `full`
 
@@ -350,7 +352,8 @@ python3 scripts/coderabbit.py render --root stub/coderabbit --owner <owner> \
 
 **Syncs.** Once `develop` holds a version 2, `enforce.sh` compares the stub, the
 runner-template stubs and `.coderabbit.yaml` with `develop` and opens its pull
-requests there. One still open on the trunk is moved, and marked ready again.
+requests there. An open one that is behind, or still on the trunk, is closed and
+replaced: opening it is what starts its checks.
 
 ### The command
 
@@ -392,8 +395,7 @@ A publication that ends red gets one too: the push of the merge, and the
 workflows that start within two minutes of the end of one of its runs
 (`workflow_run`). A run that waits for an approval is not waited for. A deployment
 that the push of a later promotion cancelled is said red too. The logs are public:
-for a private target they hold its name, the number of the pull request and the
-outcome only.
+for a private target they hold its name and the outcome only.
 
 **After a red.** If a machine failed, "Re-run failed jobs" on the pull request,
 then the same command: it follows the same commit. Otherwise correct it on
@@ -406,7 +408,7 @@ green, or when another run has taken over. Each error of GitHub is tried five
 times; then the run is red, and the pull request says that nobody follows it any
 more. A newer command for the same target replaces the run in progress, and
 follows the same promotion. The daily `enforce` run is red while a promotion has
-been open for more than a day.
+been open for more than a day, on a fork excepted.
 
 **The App's token**, limited to the target:
 

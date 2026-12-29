@@ -13,6 +13,8 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, unquote
 
+import yaml
+
 import promote
 from flow_api import APIError
 from flow_controller import blob_sha
@@ -887,24 +889,35 @@ class ErrorTests(PromoteCase):
 
 
 class CommandTests(unittest.TestCase):
-    def run_main(self, api, *arguments):
+    def run_main(self, api, *arguments, left=None, event=None):
+        """(exit code, outputs, what is printed); left and self.left are the
+        number in the file that the steps share, before and after."""
         api.now = datetime.now(timezone.utc)
         text = io.StringIO()
-        with tempfile.NamedTemporaryFile("r") as file, patch.object(promote, "GitHub", lambda: api), \
-                patch.dict("os.environ", {"GITHUB_OUTPUT": file.name}), patch.object(promote.time, "sleep", api.sleep), \
+        with tempfile.TemporaryDirectory() as folder, tempfile.NamedTemporaryFile("r") as file, patch.object(promote, "GitHub", lambda: api), \
+                patch.dict("os.environ", {
+                    "GITHUB_OUTPUT": file.name, "RUNNER_TEMP": folder, "GITHUB_EVENT_PATH": folder + "/event"}), patch.object(promote.time, "sleep", api.sleep), \
                 contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
-            return main(arguments), file.read(), text.getvalue()
+            shared = Path(folder, "promotion")
+            if left is not None:
+                shared.write_text(left)
+            Path(folder, "event").write_text(json.dumps({"inputs": event}))
+            code = main(arguments)
+            self.left = shared.read_text() if shared.exists() else None
+            return code, file.read(), text.getvalue()
 
     def test_order_gives_the_number(self):
         with patch.object(promote, "install_rules"):
-            self.assertEqual(self.run_main(FakeGitHub(), "order", "a/b", "owner", "owner")[:2], (0, "number=3\n"))
+            self.assertEqual(self.run_main(FakeGitHub(), "order", "a/b", "owner", "owner")[:2], (0, ""))
+        self.assertEqual(self.left, "3")
 
     def test_a_stopped_order_names_what_is_left_to_follow(self):
-        for due, written in ((7, "due=7\n"), (None, "")):
+        for due, written in ((7, "left=true\n"), (None, "")):
             stop = Stop("no")
             stop.due = due
             with patch.object(Promoter, "order", side_effect=stop):
                 self.assertEqual(self.run_main(FakeGitHub(), "order", "a/b", "owner")[:2], (1, written))
+            self.assertEqual(self.left, due and str(due))
 
     def test_only_an_administrator_passes_the_first_job(self):
         api = FakeGitHub()
@@ -924,13 +937,36 @@ class CommandTests(unittest.TestCase):
     def test_the_workflow_hands_over_after_a_failed_order_too(self):
         workflow = (Path(promote.__file__).parent.parent / ".github/workflows/promote.yml").read_text()
         step = workflow.split("- name: hand over to a new run")[1]
-        self.assertIn("if: (!cancelled()) && (steps.follow.outputs.restart == 'true' || steps.order.outputs.due != '')", step)
-        self.assertIn("inputs.follow || steps.order.outputs.number || steps.order.outputs.due", step)
+        self.assertIn("if: (!cancelled()) && (steps.follow.outputs.restart == 'true' || steps.order.outputs.left == 'true')", step)
+        self.assertIn('$RUNNER_TEMP/promotion', step)
 
     def test_the_restart_is_asked_only_when_the_time_is_up(self):
         for result, expected in ((None, (0, "restart=true\n")), (0, (0, "")), (1, (1, ""))):
-            with patch.object(Promoter, "follow", return_value=result):
-                self.assertEqual(self.run_main(FakeGitHub(), "follow", "a/b", "3")[:2], expected)
+            with patch.object(Promoter, "follow", return_value=result) as follow:
+                self.assertEqual(self.run_main(FakeGitHub(), "follow", "a/b", left="3")[:2], expected)
+                follow.assert_called_once_with(3)
+
+    def test_the_run_that_takes_over_reads_the_number_in_its_event(self):
+        with patch.object(Promoter, "follow", return_value=None) as follow:
+            self.assertEqual(self.run_main(FakeGitHub(), "follow", "a/b", event={"follow": "12"})[0], 0)
+            follow.assert_called_once_with(12)
+        # The step that hands over reads the file, in every run.
+        self.assertEqual(self.left, "12")
+        for event in (None, {}, {"follow": ""}, {"follow": "1; x"}, {"follow": "-1"}):
+            code, _, text = self.run_main(FakeGitHub(), "follow", "a/b", event=event)
+            self.assertEqual((code, self.left), (1, None))
+            self.assertIn("no number to follow", text)
+            self.assertNotIn("; x", text)
+
+    def test_the_workflow_never_prints_the_number(self):
+        # GitHub prints the env, the inputs and the script of each step.
+        workflow = yaml.safe_load((Path(promote.__file__).parent.parent / ".github/workflows/promote.yml").read_text())
+        self.assertNotIn("follow", workflow["run-name"])
+        for job in workflow["jobs"].values():
+            for step in [{"env": job.get("env"), "with": job.get("outputs"), "run": workflow.get("env")}, *job["steps"]]:
+                printed = json.dumps([step.get("env"), step.get("with"), step.get("run"), step.get("name")])
+                for secret in ("inputs.follow", "event.inputs", "toJSON", "outputs.number", "outputs.due", "echo $", "cat "):
+                    self.assertNotIn(secret, printed)
 
     def test_an_error_is_a_red_run_that_says_what_it_may(self):
         api = FakeGitHub(private=True)
@@ -948,7 +984,7 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("secret", text)
 
     def test_usage(self):
-        for arguments in ((), ("order", "a/b"), ("follow", "a/b"), ("overdue", "a/b"), ("administrator", "a/b"), ("other", "a/b", "1")):
+        for arguments in ((), ("order", "a/b"), ("follow",), ("follow", "a/b", "3"), ("overdue", "a/b"), ("administrator", "a/b"), ("other", "a/b", "1")):
             self.assertEqual(self.run_main(FakeGitHub(), *arguments)[0], 2)
 
     def test_a_promotion_open_for_more_than_a_day_is_overdue(self):

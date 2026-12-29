@@ -1,8 +1,8 @@
 """Promote develop to the trunk of one repository, on the order of a person.
 
   promote.py administrator TARGET LOGIN...   exit 1 unless each person is one of the target
-  promote.py order TARGET LOGIN...   on a person's command: give the number of the promotion to follow
-  promote.py follow TARGET NUMBER    follow that one until it is merged and published, red or refused
+  promote.py order TARGET LOGIN...   on a person's command: find or open the promotion to follow
+  promote.py follow TARGET           follow that one until it is merged and published, red or refused
   promote.py overdue TARGET TRUNK    exit 1 when a promotion has been open for more than a day
 
 promote.yml runs administrator, then order, then follow. After FOLLOW_FOR it
@@ -11,7 +11,8 @@ opens nor closes a promotion. What a promotion needs to merge is promotion.py's 
 
 This repository's logs are public. A line printed here names the target and
 nothing else about a private one: job names, reasons and GitHub's answers go on
-the pull request of the target. Its number shows, in the steps of promote.yml.
+the pull request of the target. Its number goes from a step to the next in a
+file, and to the next run in its event: GitHub prints the env of every step.
 
 Any call may be lost after GitHub acted on it, so each write first looks at what
 is already there, and retry() may run the whole of it again.
@@ -24,6 +25,7 @@ import sys
 import time
 import traceback
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from urllib.parse import quote
 
 from flow_api import APIError, GitHub, repository_name
@@ -545,6 +547,20 @@ def overdue(api, repo, trunk, now):
     return [pr["number"] for pr in open_promotions(api, repo, trunk) if now - when(pr["created_at"]) > OVERDUE_AFTER]
 
 
+def shared_file():
+    return Path(os.environ["RUNNER_TEMP"], "promotion")
+
+
+def number_to_follow():
+    """The one order left, or the one this run was started with."""
+    if not shared_file().exists():
+        given = (json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()).get("inputs") or {}).get("follow") or ""
+        if not re.fullmatch(r"[0-9]+", given):
+            raise Stop("no number to follow")
+        shared_file().write_text(given)
+    return int(shared_file().read_text())
+
+
 def output(name, value):
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
         file.write(f"{name}={value}\n")
@@ -552,9 +568,9 @@ def output(name, value):
 
 def main(argv=None):
     command, *arguments = (sys.argv[1:] if argv is None else argv) or [""]
-    if (command, len(arguments)) not in (("follow", 2), ("overdue", 2)) and not (
+    if (command, len(arguments)) not in (("follow", 1), ("overdue", 2)) and not (
             command in ("administrator", "order") and len(arguments) > 1):
-        print("usage: promote.py administrator TARGET LOGIN... | order TARGET LOGIN... | follow TARGET NUMBER"
+        print("usage: promote.py administrator TARGET LOGIN... | order TARGET LOGIN... | follow TARGET"
               " | overdue TARGET TRUNK", file=sys.stderr)
         return 2
     promoter = None
@@ -570,9 +586,9 @@ def main(argv=None):
                 promoter.require_administrator(login)
             return 0
         if command == "order":
-            output("number", promoter.order(arguments[1:]))
+            shared_file().write_text(str(promoter.order(arguments[1:])))
             return 0
-        result = promoter.follow(int(arguments[1]))
+        result = promoter.follow(number_to_follow())
         if result is None:
             output("restart", "true")
         return result or 0
@@ -584,7 +600,8 @@ def main(argv=None):
         detail = f" ({error.detail})" if error.detail and promoter and promoter.public else ""
         print(f"::error::{error}{detail}".replace("\n", " "))
         if error.due:
-            output("due", error.due)
+            shared_file().write_text(str(error.due))
+            output("left", "true")
     except Exception as error:  # noqa: BLE001 - its text may hold what a private target answered
         print("".join(traceback.format_tb(error.__traceback__)), file=sys.stderr)
         print(f"::error::unexpected {type(error).__name__}")
