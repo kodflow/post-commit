@@ -44,7 +44,7 @@
 #                   with HTTP 502 (not a 404)
 #   open_pr.cr      a URL: an open pull request on chore/coderabbit
 #   cr-branch-exists  present: chore/coderabbit exists and creating it fails; its
-#                   lines are the files it changes
+#                   lines are the files it changes, "new <- old" for a rename
 #   list.<owner>, user.json, user.orgs.json (beside the owners): what the listings
 #                   by hand answer; absent: HTTP 502
 #   cr-too-large    present: a CodeRabbit file comes back with encoding "none"
@@ -242,7 +242,7 @@ case "$sub" in
                 mkdir -p "$R/cr-del"; printf '%s' "$sha" > "$R/cr-del/$f"; printf '%s\n' "-$f" >> "$R/cr-put.order"; out '{"commit":{}}' ;;
             "GET /compare/main...chore/coderabbit"|"GET /compare/develop...chore/coderabbit")
                 [ -e "$R/cr-branch-exists" ] || refuse 404 "Not Found"
-                out "$(jq -Rn '{files: [inputs | {filename: .}]}' < "$R/cr-branch-exists")" ;;
+                out "$(jq -Rn '{files: [inputs | split(" <- ") | {filename: .[0]} + (if .[1] then {previous_filename: .[1]} else {} end)]}' < "$R/cr-branch-exists")" ;;
             "DELETE /git/refs/heads/chore/coderabbit") rm -f "$R/cr-branch-exists"; rm -rf "${R:?}/cr-branch" ;;
             "GET /git/refs/heads/chore/coderabbit") out '{"ref":"refs/heads/chore/coderabbit"}' ;;
             "GET /git/ref/heads/main"|"GET /git/ref/heads/develop") out '{"object":{"sha":"0000000000000000000000000000000000000001"}}' ;;

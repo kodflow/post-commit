@@ -176,10 +176,21 @@ def check_new_commit(pull, policy, files, found):
 
 # --- workflows ----------------------------------------------------------------
 
+class Loader(yaml.BaseLoader):
+    """Every scalar as text: `on` stays `on`, 30 stays "30". A key written twice is
+    refused, as GitHub refuses it: keeping one would judge half of the file."""
+
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise yaml.constructor.ConstructorError(
+                None, None, f"a key is written twice in the block of line {node.start_mark.line + 1}", node.start_mark)
+        return mapping
+
+
 def load_workflow(raw):
-    # BaseLoader reads every scalar as text: `on` stays `on`, 30 stays "30".
     try:
-        document = yaml.load(raw, Loader=yaml.BaseLoader)
+        document = yaml.load(raw, Loader=Loader)
     except (yaml.YAMLError, UnicodeDecodeError) as error:
         raise Unreadable("not valid YAML: " + str(error).splitlines()[0]) from None
     if not isinstance(document, dict):
@@ -306,13 +317,14 @@ def check_timeouts(policy, path, jobs, files, found):
     for key, job in jobs.items():
         allowed = exceptions(policy, "timeout", job=key)
         limit = allowed[0]["minutes"] if allowed else QUICK_JOB_MINUTES
-        for label, problem in timeout_problems(key, job, limit, bool(allowed), files, ()):
+        for label, problem in timeout_problems(key, job, limit, bool(allowed), files, (), set()):
             found.add("timeout", f"`{path}` (quick): job `{label}` {problem}")
 
 
-def timeout_problems(label, job, limit, excepted, files, callers):
+def timeout_problems(label, job, limit, excepted, files, callers, seen):
     """(job, what is wrong). A job that calls a workflow of this repository cannot
-    carry a limit: each job of that workflow must."""
+    carry a limit: each job of that workflow must. Each workflow is read once, by
+    the first job that calls it."""
     called = job.get("uses")
     if called is None:
         written = str(job.get("timeout-minutes", ""))
@@ -321,8 +333,8 @@ def timeout_problems(label, job, limit, excepted, files, callers):
         elif not re.fullmatch(r"[0-9]+(\.[0-9]+)?", written):
             yield label, f"has a `timeout-minutes` that is not a number: write one, {limit} at most."
         elif not 0 < float(written) <= limit:
-            yield label, (f"has `timeout-minutes: {written}`: it must be above 0, and {limit} at most. Correct it, move it to `full`, or declare a "
-                          "`timeout` exception with its reason.")
+            yield label, (f"has `timeout-minutes: {written}`: it must be above 0, and {limit} at most. Correct it, move it "
+                          "to `full`, or declare a `timeout` exception with its reason.")
         return
     called = str(called)
     if not called.startswith("./"):
@@ -334,6 +346,9 @@ def timeout_problems(label, job, limit, excepted, files, callers):
     if path in callers:
         yield label, f"calls `{path}`, which calls itself."
         return
+    if path in seen:
+        return
+    seen.add(path)
     if path not in files:
         yield label, f"calls `{path}`, which does not exist."
         return
@@ -343,7 +358,7 @@ def timeout_problems(label, job, limit, excepted, files, callers):
         yield label, f"calls `{path}`: {error}."
         return
     for key, item in inner.items():
-        yield from timeout_problems(f"{label} / {key}", item, limit, excepted, files, (*callers, path))
+        yield from timeout_problems(f"{label} / {key}", item, limit, excepted, files, (*callers, path), seen)
 
 
 # --- the first job of full ------------------------------------------------------

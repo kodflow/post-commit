@@ -731,7 +731,7 @@ sync_branch() {   # sync_branch <owner/repo> <default-branch> -> SYNC_BASE, FLOW
     local json
     SYNC_BASE="$2"; FLOW_VERSION=""
     if json="$(gh api "repos/$1/contents/.github/flow-policy.json?ref=develop" 2>"$WORKDIR/sync-branch.err")"; then
-        FLOW_VERSION="$(printf '%s' "$json" | jq -r .content | base64 -d 2>/dev/null | jq -r .version 2>/dev/null)" || return 1
+        FLOW_VERSION="$(printf '%s' "$json" | jq -r .content | base64 -d 2>/dev/null | jq -c .version 2>/dev/null)" || return 1
         [ "$FLOW_VERSION" != 2 ] || SYNC_BASE=develop
         return 0
     fi
@@ -848,7 +848,7 @@ ensure_coderabbit() {   # ensure_coderabbit <owner/repo> <default-branch> -> CR_
         # run cut short, or by a person, and may carry anything: it is made again
         # when it changes nothing but the files of a sync, and kept otherwise.
         sha="$(gh api "repos/$repo/git/ref/heads/$db" --jq .object.sha 2>/dev/null)" || { CR_STATE="error:no-sha"; return; }
-        if gh api "repos/$repo/compare/$db...$CR_BRANCH" --jq '.files | map(.filename) - [".coderabbit.yaml", ".coderabbit.local.yaml", ".coderabbit.yml"] | length' 2>/dev/null | grep -qx 0; then
+        if [ "$(gh api "repos/$repo/compare/$db...$CR_BRANCH" --jq '.files | map(.filename, .previous_filename // empty) - [".coderabbit.yaml", ".coderabbit.local.yaml", ".coderabbit.yml"] | length' 2>/dev/null)" = 0 ]; then
             gh api "repos/$repo/git/refs/heads/$CR_BRANCH" -X DELETE >/dev/null 2>&1
         fi
         if ! gh api "repos/$repo/git/refs" -X POST -f ref="refs/heads/$CR_BRANCH" -f sha="$sha" >/dev/null 2>&1; then

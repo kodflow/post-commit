@@ -456,6 +456,24 @@ class WorkflowTests(LaneCase):
         self.change("not valid YAML", "workflow", **{QUICK: "on: [\n"})
         self.assertEqual(self.rules(**{FULL: "on: {pull_request: {branches: [main], types: [opened, reopened]}}\n"}), ["workflow"])
 
+    def test_a_key_written_twice(self):
+        # GitHub refuses the file; a parser that keeps the last one would judge half of it.
+        text = example("quick").replace("    if: always()\n", "    if: failure()\n    if: always()\n")
+        self.assertIn("written twice", self.judged(**{QUICK: text})[0][1])
+        self.assertEqual(self.rules(**{QUICK: text}), ["workflow"])
+        self.assertEqual(self.rules(**{".github/workflows/x.yml": "on: push\non: pull_request\njobs: {a: {runs-on: x}}\n"}),
+                         ["workflow"])
+
+    def test_workflows_that_call_each_other_are_read_once(self):
+        steps = re.search(r"    runs-on: ubuntu-latest\n    timeout-minutes: 15\n.*?make test\n", example("quick"), re.S).group(0)
+        def called(number):
+            return f".github/workflows/c{number}.yml"
+        files = {called(number): "on: workflow_call\njobs:\n" + "".join(
+            f"  {name}: {{uses: ./{called(number + 1)}}}\n" for name in "abc") for number in range(20)}
+        files[called(20)] = "on: workflow_call\njobs: {last: {runs-on: x}}\n"
+        files[QUICK] = example("quick").replace(steps, f"    uses: ./{called(0)}\n")
+        self.assertEqual(self.rules(**files), ["timeout"])
+
     def test_a_workflow_the_policy_names_and_nobody_wrote(self):
         self.change("does not exist", "workflow", **{FULL: None})
 
