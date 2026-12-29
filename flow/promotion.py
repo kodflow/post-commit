@@ -336,6 +336,7 @@ def changed_ci_files(api, repo, trunk_ref, commit):
 
 # --- writing ------------------------------------------------------------------
 
+MOVE_REF = "mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }"
 STATES = {READY: "success", WAITING: "pending", RED: "failure", REFUSED: "failure"}
 
 
@@ -360,8 +361,6 @@ def refusal(error):
     # 403 for a rate limit, 405 while another merge is written: a minute is enough.
     if error.status == 403 and "rate limit" in text or error.status == 405 and "base branch was modified" in text:
         return Decision(WAITING, (Finding(WAITING, "merge-to-retry", error.message),))
-    if error.status == 422 and "fast forward" in text.replace("-", " "):
-        return Decision(REFUSED, (Finding(REFUSED, "trunk-moved"),))
     if error.status in (403, 404, 405, 409, 422):
         return Decision(REFUSED, (Finding(REFUSED, f"merge-refused-{error.status}", error.message),))
     return None
@@ -407,9 +406,9 @@ def rules_refused(api, repo, trunk):
 def land(api, facts):
     """Merge a ready promotion where nothing holds the trunk.
 
-    GitHub's merge takes the head it expects, not the base. A branch that is
-    moved without force does: GitHub refuses it when the trunk is no longer the
-    first parent. The tree is the one of the trial merge, which the CI tested.
+    GitHub's merge takes the head it expects, not the base. updateRefs does, in
+    beforeOid: a trunk that has moved stays where it is, and the next look finds
+    it. The tree is the one of the trial merge, which the CI tested.
     GitHub shows the pull request as merged once its head is on the trunk.
     """
     repo = facts.repo
@@ -428,7 +427,9 @@ def land(api, facts):
         commit = api.request("POST", f"repos/{repo}/git/commits", {
             "message": f"Merge pull request #{pr['number']} from {repo.split('/')[0]}/{pr['head']['ref']}",
             "tree": trial["tree"]["sha"], "parents": parents})["sha"]
-        api.request("PATCH", f"repos/{repo}/git/refs/heads/{facts.trunk}", {"sha": commit, "force": False})
+        api.request("POST", "graphql", {"query": MOVE_REF, "variables": {"input": {
+            "repositoryId": pr["base"]["repo"]["node_id"], "refUpdates": [{
+                "name": "refs/heads/" + facts.trunk, "beforeOid": facts.trunk_sha, "afterOid": commit, "force": False}]}}})
         return Decision(WAITING, (Finding(WAITING, NOT_SHOWN),))
     except APIError as error:
         if said := refusal(error):

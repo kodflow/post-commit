@@ -79,7 +79,7 @@ class FakeGitHub:
     def pull(self, number, login, ref, head, base, base_sha, **changes):
         return {"number": number, "state": "open", "merged": False, "merged_at": None, "merge_commit_sha": None,
                 "draft": False, "mergeable": True, "created_at": stamp(self.now), "updated_at": stamp(self.now),
-                "user": {"login": login}, "body": "", "base": {"ref": base, "sha": base_sha},
+                "user": {"login": login}, "body": "", "base": {"ref": base, "sha": base_sha, "repo": {"node_id": "R"}},
                 "head": {"ref": ref, "sha": head, "repo": {"full_name": "a/b"}}, **changes}
 
     def run(self, path, head, jobs, *, event="pull_request", branch=None, status="completed", conclusion=None):
@@ -153,7 +153,7 @@ class FakeGitHub:
                 (r"GET rules/branches/main", self.rules),
                 (r"POST git/commits", lambda: {"sha": self.commit(payload["message"], *payload["parents"],
                                                                   policy=self.commits[payload["parents"][1]]["policy"])}),
-                (r"PATCH git/refs/heads/main", lambda: self.move_trunk(payload)),
+                (r"POST graphql", lambda: self.move_trunk(payload["variables"]["input"]["refUpdates"][0])),
                 (r"GET compare/(\w+)\.\.\.(\w+)", self.compare),
                 (r"GET contents/(.+)", lambda name: self.content(name, query["ref"], endpoint)),
                 (r"GET commits", lambda: self.history(query)),
@@ -260,15 +260,15 @@ class FakeGitHub:
         return []
 
     def move_trunk(self, payload):
-        assert payload["force"] is False
-        if self.refs["main"] not in self.reachable(payload["sha"]):
-            raise APIError("ref", 422, message="Update is not a fast forward")
-        self.refs["main"] = payload["sha"]
+        assert (payload["name"], payload["force"]) == ("refs/heads/main", False)
+        if self.refs["main"] != payload["beforeOid"]:
+            raise APIError("graphql")
+        self.refs["main"] = payload["afterOid"]
         # GitHub finds out by itself, a moment later.
         self.on_sleep.insert(0, lambda: [pr.update(
             state="closed", merged=True, merged_at=stamp(self.now), updated_at=stamp(self.now),
-            merged_by={"login": BOT_LOGIN}, merge_commit_sha=payload["sha"]) for pr in self.pulls.values() if pr["head"]["sha"] == self.commits[
-                payload["sha"]]["parents"][1] and pr["base"]["ref"] == "main"])
+            merged_by={"login": BOT_LOGIN}, merge_commit_sha=payload["afterOid"]) for pr in self.pulls.values() if pr["head"]["sha"] == self.commits[
+                payload["afterOid"]]["parents"][1] and pr["base"]["ref"] == "main"])
 
     def merge(self, number, payload, by=BOT_LOGIN):
         pr = self.pulls[number]

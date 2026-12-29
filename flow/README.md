@@ -82,8 +82,8 @@ once the run is over. In a red run, a skipped or missing summary counts as red.
 the trunk. Where GitHub refuses rules, anybody may push to it, and GitHub's merge
 does not take the base it expects. There the App writes the merge commit itself,
 with the tree of the trial merge that the CI tested, and moves the trunk to it
-without force: GitHub refuses when the trunk has moved, and shows the pull request
-as merged otherwise. A promotion that a person merged is said red on its pull
+naming the commit it expects there: GitHub refuses when the trunk has moved, and
+shows the pull request as merged otherwise. A promotion that a person merged is said red on its pull
 request: the App merges what is proved, and only that.
 
 **Renaming a promotion check** takes two promotions, since the trunk still asks

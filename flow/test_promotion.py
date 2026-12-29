@@ -34,7 +34,7 @@ class FakeGitHub:
         self.compare = "ahead"
         self.pr = {"number": 7, "state": "open", "merged": False, "draft": False, "mergeable": True,
                    "created_at": "2026-12-28T10:00:00Z", "user": {"login": BOT_LOGIN},
-                   "base": {"ref": "main", "sha": TRUNK},
+                   "base": {"ref": "main", "sha": TRUNK, "repo": {"node_id": "R"}},
                    "head": {"ref": branch_name(HEAD), "sha": HEAD, "repo": {"full_name": "a/b"}}}
         self.files = {(TRUNK, POLICY): policy_v2(), (HEAD, POLICY): policy_v2()}
         self.runs = [self.run(1, FULL), self.run(2, GATE)]
@@ -81,11 +81,13 @@ class FakeGitHub:
                 return self.merge_answer
             if endpoint == "repos/a/b/git/commits":
                 return {"sha": OURS}
-            if endpoint == f"repos/a/b/git/refs/heads/{self.default_branch}":
-                assert payload == {"sha": OURS, "force": False}
+            if endpoint == "graphql":
+                update = {"name": "refs/heads/" + self.default_branch, "beforeOid": TRUNK, "afterOid": OURS, "force": False}
+                assert payload["variables"] == {"input": {"repositoryId": "R", "refUpdates": [update]}}
                 self.on_update()
-                if self.trunk_sha != TRUNK:
-                    raise APIError(endpoint, 422, message="Update is not a fast forward")
+                if self.trunk_sha != update["beforeOid"]:
+                    # All it says: an error without a status.
+                    raise APIError(endpoint)
                 self.trunk_sha, self.trunk_parents = OURS, [TRUNK, HEAD]
                 return {}
             self.statuses.insert(0, {**payload, "creator": {"login": BOT_LOGIN}})
@@ -477,7 +479,7 @@ class UnlockedTests(PromotionCase):
     def test_the_merge_github_tested_goes_on_the_trunk_that_was_judged(self):
         decision = self.settle()
         self.assertEqual((decision.outcome, decision.reason), (WAITING, "merge-not-shown-yet"))
-        self.assertEqual(self.writes(), [("POST", "git/commits"), ("PATCH", "git/refs/heads/main")])
+        self.assertEqual(self.writes(), [("POST", "git/commits"), ("POST", "graphql")])
         self.assertEqual(next(payload for _, endpoint, payload in self.api.writes if endpoint.endswith("git/commits")), {
             "message": f"Merge pull request #7 from a/{branch_name(HEAD)}", "tree": "tree", "parents": [TRUNK, HEAD]})
         # Until GitHub shows the pull request as merged, nothing more is done or said.
@@ -488,9 +490,12 @@ class UnlockedTests(PromotionCase):
         self.assertEqual((self.api.writes, self.api.statuses[0]["state"]), ([], "success"))
 
     def test_a_trunk_that_moves_at_the_last_moment_refuses_the_merge(self):
+        # An ancestor of the promoted commit too: a fast-forward would take it.
         def pushed():
             self.api.trunk_sha = "2" * 40
         self.api.on_update = pushed
+        self.assertEqual(self.settle().reason, "merge-outcome-unknown")
+        self.api.files["2" * 40, POLICY] = policy_v2()
         decision = self.settle()
         self.assertEqual((decision.outcome, decision.reason), (REFUSED, "trunk-moved"))
         self.assertEqual((self.api.trunk_sha, self.api.statuses[0]["state"]), ("2" * 40, "failure"))
@@ -522,7 +527,6 @@ class UnlockedTests(PromotionCase):
         for error, outcome, reason in (
                 (APIError("refs", 403, message="no"), REFUSED, "merge-refused-403: no"),
                 (APIError("refs", 403, message="API rate limit exceeded"), WAITING, "merge-to-retry: API rate limit exceeded"),
-                (APIError("refs", 422, message="odd"), REFUSED, "merge-refused-422: odd"),
                 (APIError("refs", 502), WAITING, "merge-outcome-unknown"), (OSError(), WAITING, "merge-outcome-unknown")):
             self.api = FakeGitHub()
             self.api.locked = False
