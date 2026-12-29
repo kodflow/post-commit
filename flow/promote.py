@@ -86,7 +86,7 @@ def unless_stalled(facts, decision, now):
     """The decision, or a refusal when the checks never started: no run will
     ever end the wait."""
     never = [item for item in decision.findings if item.reason in ("full-not-started", "check-not-started")]
-    if (decision.outcome != WAITING or not never or now - when(facts.pr["created_at"]) < STARTED_WITHIN
+    if (decision.outcome != WAITING or not never or now - facts.since < STARTED_WITHIN
             or any(run["status"] != "completed" for run in facts.runs.values())):
         return decision
     return Decision(REFUSED, tuple(Finding(REFUSED, item.reason, item.subject) for item in never))

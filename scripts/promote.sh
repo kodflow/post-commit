@@ -38,10 +38,12 @@ while [ "$look" -lt "$LOOKS" ]; do
     case "$state" in
         *" in_progress"|"completed success "*)
             # Before that step the open one may be a red one about to be closed.
-            pr="$(gh api "repos/$target/pulls?state=open&per_page=100" --jq '[.[]
-                | select(.user.login == "kodflow-ci[bot]" and (.head.ref | startswith("promote/")))]
-                | max_by(.number) | .html_url // empty')" \
+            pr="$(gh api --paginate "repos/$target/pulls?state=open&per_page=100" --jq '.[]
+                | select(.user.login == "kodflow-ci[bot]" and (.head.ref | startswith("promote/")))
+                | .html_url')" \
                 || { echo "the run follows a promotion, but its pull request could not be read: look at the run above" >&2; exit 1; }
+            # GitHub lists the latest first.
+            pr="${pr%%$'\n'*}"
             echo "pull request: ${pr:-already merged or closed}"
             exit 0 ;;
         "completed "*)

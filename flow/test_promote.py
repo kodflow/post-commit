@@ -48,7 +48,7 @@ class FakeGitHub:
         self.admins, self.calls, self.failures = {"owner"}, [], []
         self.commits, self.refs, self.files = {}, {}, {}
         self.pulls, self.runs, self.jobs = {}, [], {}
-        self.comments, self.statuses, self.on_sleep = {}, {}, []
+        self.comments, self.statuses, self.events, self.on_sleep = {}, {}, {}, []
         self.locked, self.policy = True, policy_v2()
         base = self.commit("m0", policy=self.policy)
         self.refs = {"main": base, "develop": base}
@@ -167,7 +167,7 @@ class FakeGitHub:
                 (r"GET pulls/(\d+)", lambda number: dict(self.pulls[int(number)])),
                 (r"PATCH pulls/(\d+)", lambda number: self.change(int(number), payload)),
                 (r"PUT pulls/(\d+)/merge", lambda number: self.merge(int(number), payload)),
-                (r"GET issues/(\d+)/events", lambda number: []),
+                (r"GET issues/(\d+)/events", lambda number: self.events.get(int(number), [])),
                 (r"GET issues/(\d+)/comments", lambda number: self.comments.get(int(number), [])),
                 (r"POST issues/(\d+)/comments", lambda number: self.comments.setdefault(int(number), []).append(
                     {"user": {"login": BOT_LOGIN}, "body": payload["body"]})),
@@ -590,6 +590,15 @@ class FollowTests(PromoteCase):
         # The next command does not follow it again for nothing.
         self.assertNotEqual(self.order(), number)
         self.assertEqual(self.api.pulls[number]["state"], "closed")
+
+    def test_the_half_hour_counts_from_the_last_opening(self):
+        number = self.api.promotion()
+        self.api.now += timedelta(hours=2)
+        self.api.events[number] = [{"event": "reopened", "created_at": stamp(self.api.now)}]
+        self.assertEqual(self.order(), number)
+        reopened = self.api.now
+        self.assertEqual(self.follow(number), 1)
+        self.assertEqual(self.api.now - reopened, timedelta(minutes=30))
 
     def test_a_check_still_going_on_is_not_a_check_that_never_started(self):
         number = self.api.promotion()
