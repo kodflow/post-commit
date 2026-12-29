@@ -40,7 +40,7 @@ one-line `reason`, and exactly the keys of its rule:
 | `rule` | Other keys | Allows |
 |---|---|---|
 | `extra-workflow` | `workflow` | This workflow, neither `quick` nor `full`, starts on a pull request |
-| `events` | `workflow` (`quick` or `full`) | It starts on other events than the ones of the model |
+| `events` | `workflow` (`quick` or `full`) | It starts on more events than the ones of the model, never on fewer |
 | `summary-needs` | `workflow` (`quick` or `full`), `job` | Its summary does not wait for this job |
 | `timeout` | `job`, `minutes` (31 to 360) | This job of `quick` may run up to `minutes` |
 
@@ -177,7 +177,7 @@ being enrolled. Everywhere else the check says nothing.
 | `trunk-commit` | The trunk holds a commit `develop` cannot reach, other than a merge whose second parent it reaches: that one is a promotion | Merge the trunk into a branch cut from `develop`. Its pull request to `develop` is let through; merge it with a merge commit |
 | `new-commit` | A push to a pull request to `develop` already marked ready | `gh pr ready --undo N && gh pr ready N` |
 | `extra-workflow` | Another workflow starts on `pull_request` or `pull_request_target` | Move its jobs, or an exception |
-| `events` | `quick` or `full` starts on other events than the ones below | An exception, if there is a reason |
+| `events` | `quick` or `full` starts on other events than the ones below | An exception allows more events, never fewer |
 | `summary` | A summary is missing, held by two jobs, a matrix or a called workflow, or has another condition than `always()` | |
 | `summary-needs` | No summary of the workflow lists this job in its `needs` | List it, or an exception |
 | `timeout` | A job of `quick` without `timeout-minutes`, or above 30 | Shorten it, move it to `full`, or an exception |

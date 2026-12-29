@@ -17,7 +17,7 @@ class EnforceFlowTests(unittest.TestCase):
 case "$*" in
   "repo view "*) echo main ;;
   *" --input -"*) cat > /dev/null ;;
-  *contents/.coderabbit*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+  *contents/.coderabbit*|*flow-policy.json*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
   "pr list "*) ;;
   *rulesets/1*) echo 0 ;;
   *rulesets*) echo '[{"name":"post-commit","id":1}]' ;;
@@ -69,7 +69,8 @@ case "$*" in
   *flow-policy.json*)
     [ "$FLOW_POLICY" = absent ] && { echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }
     [ "$FLOW_POLICY" = broken ] && { echo 'gh: Bad gateway (HTTP 502)' >&2; exit 1; }
-    printf '%s' "$FLOW_POLICY" | base64 ;;
+    content="$(printf '%s' "$FLOW_POLICY" | base64)"
+    case "$*" in *" --jq .content"*) echo "$content" ;; *) printf '{"content":"%s"}' "$content" ;; esac ;;
   *" --input -"*) cat > /dev/null ;;
   *contents/.coderabbit*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
   "pr list "*) ;;

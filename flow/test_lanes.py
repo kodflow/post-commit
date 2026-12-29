@@ -271,6 +271,26 @@ class WorkflowTests(LaneCase):
         allowed = policy(exceptions=[{"rule": "events", "workflow": FULL, "reason": "why"}])
         self.assertEqual(self.judged(**{FULL: text, POLICY: allowed}), [])
 
+    def test_an_exception_adds_events_and_takes_none_away(self):
+        allowed = policy(exceptions=[{"rule": "events", "workflow": QUICK, "reason": "why"}])
+        quick = example("quick")
+        types, branches = "types: [opened, reopened, ready_for_review]", "branches: [develop]"
+        for old, new, expected in (
+                (types, "types: [opened, reopened, ready_for_review, synchronize]", []),
+                (branches, "branches: [develop, 'release/**']", []), (f"    {branches}\n", "", []),
+                ("permissions:", "  push:\npermissions:", []), ("permissions:", "  pull_request_target:\npermissions:", []),
+                (types, "types: [reopened, ready_for_review]", ["events"]), (types, "types: [opened, reopened]", ["events"]),
+                (f"    {types}\n", "", ["events"]), (branches, "branches: [main]", ["events"]),
+                ("permissions:", "    paths: [src/**]\npermissions:", ["events"])):
+            self.assertEqual(self.rules(**{QUICK: quick.replace(old, new, 1), POLICY: allowed}), expected, new)
+
+    def test_a_push_that_starts_quick_by_exception_is_no_new_commit(self):
+        allowed = policy(exceptions=[{"rule": "events", "workflow": QUICK, "reason": "why"}])
+        repo = self.repository(enrolled(**{
+            POLICY: allowed, QUICK: example("quick").replace("ready_for_review]", "ready_for_review, synchronize]")}))
+        repo.branch("feat/x", "develop")
+        self.assertGreen(self.lanes(repo, "feat/x", LANES_ACTION="synchronize"))
+
     def judged(self, **files):
         """The workflow rules alone, without a repository."""
         found = lanes.Findings()
@@ -394,7 +414,10 @@ class WorkflowTests(LaneCase):
         for condition in ("always()", "${{ always() }}", "failure()", "cancelled()", "!cancelled()", "Always ()",
                           "always() && needs.promotion.result != 'success'", "success() || github.actor == 'x'",
                           "always() || needs.promotion.result == 'success'", "!success()",
-                          "always() && (needs.promotion.result == 'success' || true)"):
+                          "always() && (needs.promotion.result == 'success' || true)",
+                          # GitHub reads these as a text, which is always true.
+                          "${{ always() }} && needs.promotion.result == 'success' && ${{ true }}",
+                          "${{ always() }} && needs.promotion.result == 'success'"):
             self.assertEqual(rules(condition), ["full-guard"], condition)
         for condition in ("github.actor == 'x'", "success()", "success() && (github.actor == 'x' || true)",
                           "!cancelled() && needs.promotion.result == 'success'", "github.actor != 'always()'"):
@@ -631,7 +654,7 @@ case "$*" in
 esac
 """
 
-    def run_action(self, report, head="feat/x", base="main", current=None, refuse=False):
+    def run_action(self, report, head="feat/x", base="main", current=None, refuse=False, head_repo=REPO):
         fake = self.folder / "fake"
         fake.mkdir(exist_ok=True)
         (fake / "gh").write_text(self.GH)
@@ -643,7 +666,8 @@ esac
             (fake / "refuse").touch()
         values = {"inputs.token": "t", "inputs.report": report, "github.event.pull_request.number": "7",
                   "github.repository": REPO, "github.base_ref": base, "github.head_ref": head, "github.run_id": "1",
-                  "github.server_url": "https://github.com", "github.event.pull_request.head.sha": "0123456789abcdef"}
+                  "github.server_url": "https://github.com", "github.event.pull_request.head.sha": "0123456789abcdef",
+                  "github.event.pull_request.head.repo.full_name": head_repo}
         outputs = {}
         for step in yaml.safe_load((ROOT / "block-merge/action.yml").read_text())["runs"]["steps"]:
             if "if" in step:
@@ -690,7 +714,10 @@ esac
     def test_a_promotion_is_left_alone(self):
         calls, _ = self.run_action("## post-commit\nx", head="promote/0123456789ab")
         self.assertEqual(calls, "")
-        # A branch that only looks like one is not.
+        # Nor is the branch of a fork, nor one that only looks like one.
+        calls, comment = self.run_action("## post-commit\nx", head="promote/0123456789ab", head_repo="someone/name")
+        self.assertIn("pr ready --undo", calls)
+        self.assertTrue(comment)
         self.assertIn("pr ready --undo", self.run_action("## post-commit\nx", head="promote/other")[0])
 
 

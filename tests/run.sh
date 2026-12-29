@@ -1883,6 +1883,11 @@ for f in undo_fails pr_read_fails ready_fails; do
     : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
     [ "$rc" -eq 0 ] && test ! -e "$fx/$S/pr_draft" && grep -qx "pr ready $OPEN" "$fx/calls.log"; eok "...the next run finishes it" $?
 done
+fx="$(efx $S private "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$STUB" "$fx/$S/branch.yml"; printf develop > "$fx/$S/pr_base"
+EOUT="$(erun "$fx" --apply $S)"
+grep -qx main "$fx/$S/pr_base" && ! grep -q '^pr ready' "$fx/calls.log"; eok "back on version 1, a sync left on develop: moved to the default branch, never a draft" $?
+fx="$(v2fx $S "$OLDSTUB")"; printf '{"version": 2,' > "$fx/$S/develop/policy.json"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
+[ "$rc" -eq 1 ] && ! grep -qE '^pr create|-X ' "$fx/calls.log"; eok "develop's policy is no JSON: an error, and no sync sent to the trunk" $?
 fx="$(efx $S private "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$OLDSTUB" "$fx/$S/branch.yml"; EOUT="$(erun "$fx" --apply $S)"
 ! grep -q '^pr ready' "$fx/calls.log" && grep -q -- 'contents/.* -X PUT' "$fx/calls.log"; eok "without a version 2: updated in place, never a draft" $?
 fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; EOUT="$(erun "$fx" $S)"

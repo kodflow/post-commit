@@ -178,9 +178,12 @@ def check_trunk_commits(pull, trunk, found):
               "merge it with a merge commit, never a squash.")
 
 
-def check_new_commit(pull, policy, found):
+def check_new_commit(pull, policy, files, found):
     # Without quick there is no run to start again.
     if pull.base == DEVELOP and pull.action == "synchronize" and not pull.draft and "quick" in policy:
+        # An exception may have it start on a push.
+        if exceptions(policy, "events", workflow=policy["quick"]) and starts_on_push(files.get(policy["quick"])):
+            return
         found.add("new-commit", "a commit was pushed to a pull request already marked ready, and the quick CI does not "
                   f"start on a push. Mark it ready again: `{pull.ready_command}`.")
 
@@ -237,26 +240,37 @@ def check_extra(policy, documents, found):
 
 
 def check_events(policy, lane, path, document, branch, types, found):
-    if exceptions(policy, "events", workflow=path):
-        return
+    # An exception adds events, it never takes one of the model away: the syncs of
+    # enforce.sh and the promotions count on each of them.
+    excepted = exceptions(policy, "events", workflow=path)
     declared, wrong = events(document), []
     settings = declared.get("pull_request")
     if settings is None:
         wrong.append("it does not start on `pull_request`")
     else:
-        if as_list(settings.get("branches")) != [branch]:
-            wrong.append(f"`branches` must be `[{branch}]`")
-        if sorted(map(str, as_list(settings.get("types")))) != sorted(types):
-            wrong.append(f"`types` must be `[{', '.join(types)}]`")
+        branches, kinds = as_list(settings.get("branches")), set(map(str, as_list(settings.get("types"))))
+        if branches != [branch] and not (excepted and (branch in branches or "branches" not in settings)):
+            wrong.append(f"`branches` must {'hold' if excepted else 'be'} `[{branch}]`")
+        if not (kinds >= set(types) if excepted else kinds == set(types)):
+            wrong.append(f"`types` must {'hold' if excepted else 'be'} `[{', '.join(types)}]`")
         filters = [key for key in ("branches-ignore", "paths", "paths-ignore") if key in settings]
         if filters:
             wrong.append(f"{quoted(filters)} would leave its summary pending for ever")
-    if "pull_request_target" in declared:
+    if "pull_request_target" in declared and not excepted:
         wrong.append("it starts on `pull_request_target`")
-    if "push" in declared and pushes_anywhere(declared["push"]):
+    if "push" in declared and not excepted and pushes_anywhere(declared["push"]):
         wrong.append("its `push` starts at each push of a pull request's branch: name the branches")
     if wrong:
         found.add("events", f"`{path}` ({lane}): " + "; ".join(wrong) + ".")
+
+
+def starts_on_push(raw):
+    """Whether a push to a pull request starts it, in so many words."""
+    try:
+        settings = events(load_workflow(raw or b"")).get("pull_request", {})
+    except Unreadable:
+        return False
+    return "synchronize" in as_list(settings.get("types"))
 
 
 def pushes_anywhere(settings):
@@ -355,7 +369,7 @@ def tokens(condition):
     its quoted texts."""
     text = str(condition)
     # Text around the braces makes GitHub read a string, always true: it is kept.
-    if text.startswith("${{") and text.endswith("}}"):
+    if text.startswith("${{") and text.endswith("}}") and "${{" not in text[3:]:
         text = text[3:-2]
     return re.findall(r"'(?:[^']|'')*'|&&|\|\||\S", text)
 
@@ -404,7 +418,9 @@ def always_fails(step):
 
 def conjuncts(condition):
     """The parts of a condition joined by && outside parentheses, without spaces;
-    None when a || stands beside them."""
+    None when a || stands beside them, or when GitHub reads a string."""
+    if "${{" in "".join(tokens(condition)):
+        return None
     parts, depth = [""], 0
     for token in tokens(condition):
         depth += {"(": 1, ")": -1}.get(token, 0)
@@ -529,7 +545,7 @@ def judge(pull):
         trunk = trunk_branch(read_policy(base_raw)[0] or policy)
         check_source(pull, trunk, found)
         check_trunk_commits(pull, trunk, found)
-        check_new_commit(pull, policy, found)
+        check_new_commit(pull, policy, files, found)
     return enrolled, found
 
 
