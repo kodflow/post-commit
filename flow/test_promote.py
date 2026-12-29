@@ -167,6 +167,7 @@ class FakeGitHub:
                 (r"GET pulls/(\d+)", lambda number: dict(self.pulls[int(number)])),
                 (r"PATCH pulls/(\d+)", lambda number: self.change(int(number), payload)),
                 (r"PUT pulls/(\d+)/merge", lambda number: self.merge(int(number), payload)),
+                (r"GET issues/(\d+)/events", lambda number: []),
                 (r"GET issues/(\d+)/comments", lambda number: self.comments.get(int(number), [])),
                 (r"POST issues/(\d+)/comments", lambda number: self.comments.setdefault(int(number), []).append(
                     {"user": {"login": BOT_LOGIN}, "body": payload["body"]})),
@@ -190,7 +191,7 @@ class FakeGitHub:
         if name not in self.refs:
             raise APIError("branch", 404)
         value = self.refs[name]
-        return {"commit": {"sha": value, "parents": [{"sha": item} for item in self.commits[value]["parents"]], "commit": {"committer": {"date": stamp(self.commits[value]["date"])}}}}
+        return {"commit": {"sha": value, "parents": [{"sha": item} for item in self.commits[value]["parents"]]}}
 
     def ref(self, name):
         if name not in self.refs:
@@ -447,6 +448,12 @@ class OrderTests(PromoteCase):
         self.api.refs[branch_name(self.api.refs["develop"])] = self.api.refs["main"]
         self.refuses("exists on another commit")
 
+    def test_a_branch_a_rule_refuses_stops_the_command_and_says_so(self):
+        self.api.failures = [("POST .*/git/refs", APIError("refs", 422, message="Repository rule violations found"), False)] * 5
+        with self.assertRaisesRegex(Stop, "promotion, which a branch rule may refuse: HTTP 422") as raised:
+            self.order()
+        self.assertEqual(raised.exception.detail, "Repository rule violations found")
+        self.assertEqual(self.api.writes("POST .*/pulls"), [])
 
     def test_the_rules_of_the_trunk_are_put_back_before_anything_is_closed(self):
         # The former promotion may have changed the policy they come from.
@@ -507,7 +514,7 @@ class EnrolmentTests(PromoteCase):
         self.blockers = ["organization ruleset x (main: approval required)"]
         with self.assertRaisesRegex(Stop, "could not be installed"):
             self.order()
-        self.assertIn("a person must first lift organization ruleset x", self.api.said(3)[0])
+        self.assertIn("a person must first settle organization ruleset x", self.api.said(3)[0])
         self.nothing_opened_or_closed()
 
 
@@ -678,22 +685,6 @@ class FollowTests(PromoteCase):
         self.assertEqual(self.follow(newer), 1)
         self.assertNotIn(branch, self.api.refs)
 
-    def test_a_trunk_that_moves_during_the_merge_is_said_red(self):
-        number = self.api.promotion()
-        self.api.prove()
-        tested, merge = self.api.refs["main"], self.api.merge
-        def pushed_just_before(number, payload):
-            self.api.refs["main"] = self.api.commit("pushed", tested)
-            return merge(number, payload)
-        self.api.merge = pushed_just_before
-        self.assertEqual(self.follow(number), 1)
-        body, = self.api.said(number)
-        self.assertIn(f"**red**: it was tested on {tested}, but `main` had moved to {sha('pushed')}", body)
-        self.assertEqual(self.api.statuses[self.api.pulls[number]["head"]["sha"]][0]["state"], "failure")
-        # A later run finds it again, and does not repeat it.
-        self.assertEqual(self.follow(number), 1)
-        self.assertEqual(len(self.api.said(number)), 1)
-
 
 class PublicationTests(PromoteCase):
     def merged(self):
@@ -728,6 +719,14 @@ class PublicationTests(PromoteCase):
         self.publish("failure", event="workflow_run")
         self.assertEqual(self.follow(later), 0)
         self.assertIn("release", self.api.said(former)[0])
+
+    def test_a_failed_release_is_said_whatever_comes_after_it(self):
+        number = self.merged()
+        self.publish(name="ci")
+        self.publish("failure", event="workflow_run")
+        self.publish(event="workflow_run")
+        self.assertEqual(self.follow(number), 1)
+        self.assertEqual(self.api.said(number)[0].count("[`release`]"), 1)
 
     def test_a_deployment_that_replaces_its_own_former_run_is_judged_on_the_last(self):
         number = self.merged()

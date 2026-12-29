@@ -75,7 +75,6 @@ class Facts:
     # The trunk is the merge of this promotion, which GitHub does not show yet.
     landed: bool = False
     policy: dict = None
-    policy_from: str = ""      # "trunk" or "commit"
     policy_errors: tuple = ()
     in_develop: bool = False   # develop can reach the promoted commit
     # The latest pull_request run of each workflow on this promotion, by path;
@@ -273,8 +272,8 @@ def latest_runs(api, repo, pr, since):
     jobs of its last attempt.
 
     A commit may carry other runs: a develop to trunk pull request, or an
-    abandoned promotion of the same commit, tested against an older trunk.
-    since leaves the second out until the new run is listed.
+    earlier opening of a promotion, tested against an older trunk. since, the
+    last opening, leaves the second out until the new run is listed.
     """
     latest = {}
     for run in api.pages(f"repos/{repo}/actions/runs", "workflow_runs",
@@ -300,12 +299,12 @@ def read_facts(api, repo, number):
         return Facts(repo, trunk, pr)
     commit = pr["head"]["sha"]
     tip = api.request("GET", f"repos/{repo}/branches/{quote(trunk, safe='')}")["commit"]
-    policy, origin, errors = effective_policy(api, repo, trunk, tip["sha"], commit)
-    since = max(datetime.fromisoformat(pr["created_at"]),
-                datetime.fromisoformat(tip["commit"]["committer"]["date"]))
+    policy, _, errors = effective_policy(api, repo, trunk, tip["sha"], commit)
+    since = max(datetime.fromisoformat(item["created_at"]) for item in [
+        pr, *(event for event in api.pages(f"repos/{repo}/issues/{number}/events") if event["event"] == "reopened")])
     landed = [item["sha"] for item in tip.get("parents", ())] == [pr["base"]["sha"], commit]
-    return Facts(repo, trunk, pr, trunk_sha=tip["sha"], landed=landed, policy=policy, policy_from=origin, policy_errors=errors,
-                 in_develop=reachable_from_develop(api, repo, commit),
+    return Facts(repo, trunk, pr, trunk_sha=tip["sha"], landed=landed, policy=policy,
+                 policy_errors=errors, in_develop=reachable_from_develop(api, repo, commit),
                  runs=latest_runs(api, repo, pr, since))
 
 
@@ -333,18 +332,6 @@ def changed_ci_files(api, repo, trunk_ref, commit):
         return found
     before, after = managed(trunk_ref), managed(commit)
     return sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
-
-
-def merged_elsewhere(api, repo, pr):
-    """The commit of the trunk a promotion was merged on, when it is not the one
-    it was judged on; None when it is.
-
-    With the rules on, the App alone updates the trunk, and without any the
-    trunk only moves from the commit judged: this is for what is in between,
-    rules that somebody suspended.
-    """
-    parent = api.request("GET", f"repos/{repo}/git/commits/{pr['merge_commit_sha']}")["parents"][0]["sha"]
-    return None if parent == pr["base"]["sha"] else parent
 
 
 # --- writing ------------------------------------------------------------------
@@ -451,16 +438,15 @@ def land(api, facts):
     return Decision(WAITING, (Finding(WAITING, "merge-outcome-unknown"),))
 
 
-def settle(api, repo, number, *, apply=False):
+def settle(api, repo, number):
     """Judge one promotion, say it on its commit, and merge it when it is ready.
 
-    (facts, decision), decision being merged after a merge. Without apply,
-    nothing is written and a promotion that could merge stays ready.
+    (facts, decision), decision being merged after a merge.
     """
     facts, decision = judge(api, repo, number)
     # Only a promotion of the App gets a status: not a pull request it did not
     # open, nor one that is over.
-    if not apply or decision.outcome == MERGED or facts.landed or source_findings(repo, facts.trunk, facts.pr):
+    if decision.outcome == MERGED or facts.landed or source_findings(repo, facts.trunk, facts.pr):
         return facts, decision
     # The rules of the trunk require this status: it goes on before the merge.
     post_status(api, facts, decision)

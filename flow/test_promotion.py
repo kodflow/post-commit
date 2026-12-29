@@ -30,7 +30,7 @@ class FakeGitHub:
 
     def __init__(self):
         self.default_branch, self.trunk_sha = "main", TRUNK
-        self.trunk_date = "2026-12-28T09:00:00Z"
+        self.events = [{"event": "labeled", "created_at": "2026-12-28T12:00:00Z"}]
         self.compare = "ahead"
         self.pr = {"number": 7, "state": "open", "merged": False, "draft": False, "mergeable": True,
                    "created_at": "2026-12-28T10:00:00Z", "user": {"login": BOT_LOGIN},
@@ -66,6 +66,8 @@ class FakeGitHub:
             run = next(item for item in self.runs if item["id"] == int(number))
             assert int(attempt) == run["run_attempt"], "jobs of another attempt"
             return self.jobs[int(number)]
+        if endpoint == "repos/a/b/issues/7/events":
+            return self.events
         if endpoint == f"repos/a/b/commits/{HEAD}/statuses":
             return self.statuses
         raise AssertionError("unexpected read " + endpoint)
@@ -93,8 +95,7 @@ class FakeGitHub:
         if endpoint == "repos/a/b/pulls/7":
             return self.pr
         if endpoint == f"repos/a/b/branches/{self.default_branch.replace('/', '%2F')}":
-            return {"commit": {"sha": self.trunk_sha, "commit": {"committer": {"date": self.trunk_date}},
-                               "parents": [{"sha": item} for item in self.trunk_parents]}}
+            return {"commit": {"sha": self.trunk_sha, "parents": [{"sha": item} for item in self.trunk_parents]}}
         if endpoint == f"repos/a/b/git/commits/{TRIAL}":
             return self.trial
         if endpoint == f"repos/a/b/rules/branches/{self.default_branch.replace('/', '%2F')}?per_page=1":
@@ -136,7 +137,7 @@ class PromotionCase(unittest.TestCase):
         _, decision = judge(self.api, "a/b", 7)
         self.assertEqual((decision.outcome, decision.reason), (outcome, reason or outcome))
         self.assertEqual(self.api.writes, [])
-        settle(self.api, "a/b", 7, apply=True)
+        settle(self.api, "a/b", 7)
         self.assertEqual(len(self.api.merges), int(outcome == READY))
         return decision
 
@@ -249,10 +250,15 @@ class CheckTests(PromotionCase):
                 self.api.runs[0].update(changes)
                 self.verdict(WAITING, "full-not-started")
 
-    def test_a_run_older_than_the_trunk_tip_proves_nothing(self):
-        # The pull request was closed, the trunk moved, and it was reopened.
-        self.api.trunk_date = "2026-12-28T11:00:00Z"
+    def test_a_run_of_an_earlier_opening_proves_nothing(self):
+        # Closed, then reopened: the trunk may have moved in between.
+        self.api.events += [{"event": "closed", "created_at": "2026-12-28T10:30:00Z"},
+                            {"event": "reopened", "created_at": "2026-12-28T11:00:00Z"}]
         self.verdict(WAITING, "full-not-started; check-not-started: post-commit")
+        self.api.writes.clear()
+        for run in self.api.runs:
+            run["created_at"] = "2026-12-28T11:00:00Z"
+        self.verdict(READY)
 
     def test_post_commit_must_be_green(self):
         gate, job = FakeGitHub.run, FakeGitHub.job
@@ -316,8 +322,6 @@ class PolicyTests(PromotionCase):
                 self.api.files.pop((TRUNK, POLICY))
                 if trunk:
                     self.api.files[TRUNK, POLICY] = trunk
-                facts, _ = judge(self.api, "a/b", 7)
-                self.assertEqual(facts.policy_from, "commit")
                 self.verdict(READY)
                 self.api.jobs[1] = [self.api.job("ci-main", "failure")]
                 self.assertEqual(judge(self.api, "a/b", 7)[1].outcome, RED)
@@ -378,15 +382,11 @@ class PolicyTests(PromotionCase):
 
 
 class SettleTests(PromotionCase):
-    def settle(self, apply=True):
-        return settle(self.api, "a/b", 7, apply=apply)[1]
+    def settle(self):
+        return settle(self.api, "a/b", 7)[1]
 
     def states(self):
         return [item[2]["state"] for item in self.api.writes if "/statuses/" in item[1]]
-
-    def test_a_dry_run_writes_nothing(self):
-        self.assertEqual(self.settle(apply=False).outcome, READY)
-        self.assertEqual(self.api.writes, [])
 
     def test_the_status_goes_on_before_the_merge(self):
         self.assertEqual(self.settle().outcome, MERGED)
@@ -468,7 +468,7 @@ class UnlockedTests(PromotionCase):
         self.api.locked = False
 
     def settle(self):
-        return settle(self.api, "a/b", 7, apply=True)[1]
+        return settle(self.api, "a/b", 7)[1]
 
     def writes(self):
         return [(method, endpoint.removeprefix("repos/a/b/")) for method, endpoint, _ in self.api.writes

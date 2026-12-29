@@ -371,6 +371,14 @@ class InstallTests(unittest.TestCase):
         self.assertEqual((repo.rulesets[1]["enforcement"], len(repo.protections), repo.comments), ("active", 1, []))
         self.assertIn("promotion-trunk", repo.on("main"))
 
+    def test_without_a_place_to_save_it_the_merge_setting_stays(self):
+        for plan in (True, False):
+            repo = FakeRepository(GATE, plan=plan)
+            repo.metadata["allow_merge_commit"] = False
+            report = self.install(repo, saved_on=None)
+            self.assertEqual((report["state"], report["blockers"]), ("blocked", ["merge commits are not allowed"]))
+            self.assertIs(repo.metadata["allow_merge_commit"], False)
+
     def test_a_dry_run_writes_nothing(self):
         repo = FakeRepository(ruleset("main", checks("old")), develop=False)
         report = self.install(repo, apply=False)
@@ -444,73 +452,41 @@ class VersionOneTests(unittest.TestCase):
 
 
 class MissingDevelopTests(unittest.TestCase):
-    """GitHub refuses a branch that a rule on its name keeps from being created."""
+    """develop is created before anything else is written, or nothing is."""
 
-    def repository(self, **changes):
-        repo = FakeRepository(GATE, ruleset("Protect", {"type": "creation"}, include=("~ALL",), **changes), develop=False)
-        write = repo.write
-        def guarded(method, path, payload):
-            if path == "/git/refs" and any(repo.applies(item, "develop") for item in repo.rulesets.values()):
-                raise APIError("refs", 422, message="Repository rule violations found")
-            return write(method, path, payload)
-        repo.write = guarded
-        return repo
-
-    def test_it_is_cut_after_the_copy_and_the_lift_and_before_our_rules(self):
-        repo = self.repository()
-        report = install(repo, "a/b", policy_v2(), saved_on=5, apply=True)
-        self.assertEqual(report["state"], "repaired")
-        self.assertIn("develop", repo.refs)
+    def test_it_is_cut_first(self):
+        repo = FakeRepository(ruleset("main", checks("old")), develop=False)
+        self.assertEqual(install(repo, "a/b", policy_v2(), saved_on=5, apply=True)["state"], "repaired")
         self.assertEqual([path for _, path, _ in repo.writes],
-                         ["/issues/5/comments", "/rulesets/2", "/git/refs", "/rulesets", "/rulesets", "/rulesets",
-                          "/rulesets/2"])
-        self.assertIn("Protect", repo.on("feature"))
-        self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "conform")
+                         ["/git/refs", "/issues/5/comments", "/rulesets", "/rulesets", "/rulesets", "/rulesets/1"])
 
-    def test_a_check_that_holds_on_creation_lets_develop_alone_go(self):
-        everywhere = ("refs/heads/main", "refs/heads/develop")
-        exempt = checks("post-commit")
-        exempt["parameters"]["do_not_enforce_on_create"] = True
-        for rule, creating, left in ((checks("post-commit"), True, {"all"}), (exempt, False, {"all"})):
-            repo = FakeRepository(ruleset("all", rule, include=everywhere), develop=False)
-            report = install(repo, "a/b", policy_v2(), saved_on=5, apply=True)
-            self.assertEqual(report["state"], "repaired")
-            self.assertEqual(any("branch creation refused" in item for item in report["drift"]), creating)
-            # It holds no merge back: the trunk keeps it.
-            self.assertEqual(repo.on("main"), left | {"promotion-trunk", "promotion-writer"})
-            self.assertEqual("all" in repo.on("develop"), not creating)
-            self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "conform")
-        repo = FakeRepository(ruleset("all", checks("post-commit"), include=everywhere), develop=False)
-        self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "blocked")
-        self.assertEqual(repo.writes, [])
-
-    def test_the_trunk_keeps_its_rules_when_the_branch_is_refused(self):
-        for include in (("~ALL",), ("refs/heads/main", "refs/heads/develop")):
-            repo = FakeRepository(ruleset("all", {"type": "creation"}, checks("old"), include=include), develop=False)
+    def test_a_refusal_changes_nothing_and_says_who_must_create_it(self):
+        for status in (403, 422):
+            repo = FakeRepository(ruleset("Protect", {"type": "creation"}, checks("old"), include=("~ALL",)), develop=False)
             write = repo.write
-            def refusing(method, path, payload):
+            def guarded(method, path, payload, write=write, status=status):
                 if path == "/git/refs":
-                    raise APIError("refs", 502)
+                    raise APIError("refs", status, message="Repository rule violations found")
                 return write(method, path, payload)
-            repo.write = refusing
-            with self.assertRaises(APIError):
-                install(repo, "a/b", policy_v2(), saved_on=5, apply=True)
-            self.assertEqual(repo.on("main"), {"all"})
-            repo.write = write
+            repo.write = guarded
+            before = copy.deepcopy((repo.rulesets, repo.metadata))
+            report = install(repo, "a/b", policy_v2(), saved_on=5, apply=True)
+            self.assertEqual((report["state"], report["changes"]), ("blocked", []))
+            self.assertEqual(report["blockers"], [
+                "develop is missing and GitHub refuses it: an administrator must create it from main "
+                "(Repository rule violations found)"])
+            self.assertEqual(((repo.rulesets, repo.metadata), repo.comments), (before, []))
+            # Once somebody has created it, the same call goes on.
+            repo.refs["develop"] = repo.refs["main"]
             self.assertEqual(install(repo, "a/b", policy_v2(), saved_on=5, apply=True)["state"], "repaired")
-            self.assertEqual(repo.on("main"), {"promotion-trunk", "promotion-writer"})
-            self.assertEqual(len(repo.comments), 1)
 
-    def test_a_rule_that_stays_is_a_blocker_not_an_error(self):
-        for changes, saved_on in (({}, None), ({"source_type": "Organization"}, 5)):
-            repo = self.repository(**changes)
-            # Lifted without ours in its place, it would leave the trunk bare.
-            repo.rulesets[9] = ruleset("main", checks("old"))
-            report = install(repo, "a/b", policy_v2(), saved_on=saved_on, apply=True)
-            self.assertEqual(report["state"], "blocked")
-            self.assertIn("develop: branch creation refused", report["blockers"][0])
-            # Our own rules would refuse the branch next time.
-            self.assertEqual(repo.writes, [])
+    def test_an_answer_that_says_nothing_is_an_error(self):
+        repo = FakeRepository(develop=False)
+        def failing(method, path, payload):
+            raise APIError("refs", 502)
+        repo.write = failing
+        with self.assertRaises(APIError):
+            install(repo, "a/b", policy_v2(), saved_on=5, apply=True)
 
 
 class PromotionBranchTests(unittest.TestCase):
@@ -534,7 +510,7 @@ class PromotionBranchTests(unittest.TestCase):
                 self.assertEqual(install(repo, "a/b", policy_v2(), apply=True)["state"], "conform")
 
     def test_a_rule_for_promotion_branches_alone_counts_too(self):
-        repo = FakeRepository(ruleset("Protect", {"type": "creation"}, include=("refs/heads/promote/**",)))
+        repo = FakeRepository(ruleset("Protect", {"type": "creation"}, include=("refs/heads/promote/[0-9a-f]*",)))
         report = install(repo, "a/b", policy_v2(), apply=True)
         self.assertEqual(report["blockers"], ["ruleset Protect (promote/*: branch creation refused)"])
         repo.rulesets[1]["source_type"] = "Organization"

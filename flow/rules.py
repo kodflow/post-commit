@@ -29,8 +29,8 @@ SAVED_MARKER = "<!-- flow-former-rules -->"
 # GitHub refuses a longer comment.
 COMMENT_LIMIT = 65536
 VERSION_1 = {"flow-develop", "flow-main", "flow-writer"}
-# A branch that stands for those of the promotions, and the pattern of them all.
-A_PROMOTION, PROMOTIONS = PROMOTION_PREFIX + "x", PROMOTION_PREFIX + "*"
+# A name a promotion can have, and the pattern of them all.
+A_PROMOTION, PROMOTIONS = PROMOTION_PREFIX + "0123456789ab", PROMOTION_PREFIX + "*"
 # They hold no merge back. Any rule this file does not know is taken as one
 # that does.
 HARMLESS_RULES = {"deletion", "non_fast_forward", "creation", "copilot_code_review"}
@@ -142,6 +142,16 @@ def protection_blocks(protection, contexts):
 
 # --- reading ------------------------------------------------------------------
 
+def absent(api, endpoint):
+    try:
+        api.request("GET", endpoint)
+        return False
+    except APIError as error:
+        if error.status == 404:
+            return True
+        raise
+
+
 def read_protection(api, repo, branch):
     try:
         return api.request("GET", f"repos/{repo}/branches/{quote(branch, safe='')}/protection")
@@ -246,33 +256,30 @@ def restorable(protection):
 
 # --- installing ---------------------------------------------------------------
 
-def excluding(ruleset, branches):
-    """What to write on a ruleset so that it leaves these branches alone."""
-    names = ruleset["conditions"]["ref_name"]
-    excluded = names.get("exclude", []) + [ref for branch in branches
-                                           if (ref := "refs/heads/" + branch) not in names.get("exclude", [])]
-    return {"conditions": {**ruleset["conditions"], "ref_name": {**names, "exclude": excluded}}}
-
-
 def without_branches(ruleset, branches, trunk):
     """What to write on a ruleset so that it leaves these branches.
 
     Disabled when it covers nothing else; otherwise they are excluded, and it
     stays as it is for the others.
     """
-    ours = {"refs/heads/develop", "refs/heads/" + trunk, "~DEFAULT_BRANCH"}
-    if set(ruleset["conditions"]["ref_name"]["include"]) <= ours:
+    names = ruleset["conditions"]["ref_name"]
+    if set(names["include"]) <= {"refs/heads/develop", "refs/heads/" + trunk, "~DEFAULT_BRANCH"}:
         return {"enforcement": "disabled"}
-    return excluding(ruleset, branches)
+    excluded = names.get("exclude", [])
+    return {"conditions": {**ruleset["conditions"], "ref_name": {**names, "exclude": excluded + [
+        ref for branch in branches if (ref := "refs/heads/" + branch) not in excluded]}}}
 
 
 def install(api, repo, policy, *, saved_on=None, apply=False):
     """Put the version 2 rules on develop and on the trunk.
 
+    develop is created before anything else is written; when GitHub refuses it,
+    nothing changes and the state is blocked.
+
     saved_on is the number of the pull request that receives the former rules;
-    what a copy there already holds is not saved again. Without it nothing former is lifted nor
-    replaced: what is in the way is reported, and the state is blocked. A drift
-    of the rules this program installed is repaired either way.
+    what a copy there already holds is not saved again. Without it nothing
+    former is changed: what is in the way is reported, and the state is blocked.
+    A drift of the rules this program installed is repaired either way.
 
     The report: state (conform, drift in a dry run, repaired, blocked, or
     not-locked when GitHub refuses rules for the plan), drift, changes,
@@ -285,8 +292,21 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
         raise ValueError(f"trunk is {trunk_branch(policy)}, but the default branch is {trunk}")
     endpoint, desired = f"repos/{repo}/rulesets", desired_rules(policy, trunk)
     contexts, drift, changes, blockers = required_contexts(policy, trunk), [], [], []
-    lifts, lifted, on_develop = [], set(), []
-    saved, locked = None, True
+    lifts, lifted, saved, locked = [], set(), None, True
+
+    if absent(api, f"repos/{repo}/git/ref/heads/develop"):
+        drift.append("develop-missing")
+        if apply:
+            tip = api.request("GET", f"repos/{repo}/git/ref/heads/{trunk}")["object"]["sha"]
+            try:
+                api.request("POST", f"repos/{repo}/git/refs", {"ref": "refs/heads/develop", "sha": tip})
+            except APIError as error:
+                if error.status not in (403, 422):
+                    raise
+                blockers = [f"develop is missing and GitHub refuses it: an administrator must create it from {trunk} "
+                            f"({error.message})"]
+                return {"state": "blocked", "drift": drift, "changes": [], "blockers": blockers, "saved": None}
+            changes.append({"created": "develop", "sha": tip})
 
     try:
         missing = reconcile_rules(api, endpoint, desired, local_only=True)
@@ -295,15 +315,6 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
         if not plan_refuses_rules(error):
             raise
         locked, missing, rulesets, applying, protections = False, [], {}, {}, {}
-
-    try:
-        api.request("GET", f"repos/{repo}/git/ref/heads/develop")
-        absent = False
-    except APIError as error:
-        if error.status != 404:
-            raise
-        absent = True
-        drift.append("develop-missing")
 
     own = {item["name"] for item in desired}
     for number, ruleset in rulesets.items():
@@ -317,21 +328,15 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
                           else rule_blocks(rule, contexts[branch]))
                 if reason:
                     reasons[branch] = reason
-        merging = bool(reasons)
-        # The branches to create: those of the promotions, and develop if need be.
-        for branch, name in ((A_PROMOTION, PROMOTIONS), *([("develop", "develop")] if absent else [])):
-            if any(refuses_creation(rule) for rule in applying.get((number, branch), ())):
-                reasons.setdefault(name, "branch creation refused")
+        if any(refuses_creation(rule) for rule in applying.get((number, A_PROMOTION), ())):
+            reasons[PROMOTIONS] = "branch creation refused"
         if not reasons:
             continue
         why = "; ".join(f"{branch}: {reason}" for branch, reason in reasons.items())
-        # A rule that holds no merge back stays on what it does not refuse.
-        payload = without_branches(ruleset, reasons, trunk) if merging else excluding(ruleset, reasons)
         if local:
-            lifts.append((f"ruleset {ruleset['name']} ({why})", "PUT", f"{endpoint}/{number}", payload))
+            lifts.append((f"ruleset {ruleset['name']} ({why})", "PUT", f"{endpoint}/{number}",
+                          without_branches(ruleset, reasons, trunk)))
             lifted.add(number)
-            if "develop" in reasons:
-                on_develop.append((number, ruleset))
         else:
             # Only an administrator of the organization can change it.
             blockers.append(f"organization ruleset {ruleset['name']} ({why})")
@@ -341,14 +346,11 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
                           f"repos/{repo}/branches/{quote(branch, safe='')}/protection", None))
             lifted.add(branch)
 
+    no_merge_commits = metadata.get("allow_merge_commit") is not True
     if saved_on is None:
-        blockers += [name for name, *_ in lifts]
-        lifts = []
-    if absent and blockers:
-        # develop comes before our rules, which would refuse a new branch, and
-        # something may refuse it already: a person's to lift before anything.
-        missing, lifts = [], []
-    if saved_on is not None:
+        blockers += [name for name, *_ in lifts] + ["merge commits are not allowed"] * no_merge_commits
+        lifts, no_merge_commits = [], False
+    else:
         copies = saved_copies(api, repo, saved_on)
         kept = {item["id"] for _, held in copies for item in held["rulesets"]}
         former = {
@@ -361,23 +363,13 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
         # is about to go: never our own rules, nor what a copy already holds.
         unsaved = any(item["id"] in lifted for item in former["rulesets"]) or any(
             branch in lifted for branch in former["branch_protection"])
-        if apply and (unsaved and lifts or not copies and (
-                missing or lifts or metadata.get("allow_merge_commit") is not True)):
+        if apply and (unsaved or not copies and (missing or no_merge_commits)):
             copies.append((api.request("POST", f"repos/{repo}/issues/{saved_on}/comments",
                                        {"body": saved_body(former)}), former))
             changes.append({"saved_on": saved_on})
         saved = copies[0][0].get("html_url") if copies else None
 
-    if absent and not blockers:
-        # Cut once the former rules that may refuse it let develop alone go, and
-        # before ours. The trunk keeps them until ours are on.
-        if apply:
-            for number, ruleset in on_develop:
-                api.request("PUT", f"{endpoint}/{number}", excluding(ruleset, ["develop"]))
-            tip = api.request("GET", f"repos/{repo}/git/ref/heads/{trunk}")["object"]["sha"]
-            api.request("POST", f"repos/{repo}/git/refs", {"ref": "refs/heads/develop", "sha": tip})
-            changes.append({"created": "develop", "sha": tip})
-    if metadata.get("allow_merge_commit") is not True:
+    if no_merge_commits:
         drift.append("merge-commits-disabled")
         if apply:
             api.request("PATCH", f"repos/{repo}", {"allow_merge_commit": True})
@@ -395,7 +387,7 @@ def install(api, repo, policy, *, saved_on=None, apply=False):
             changes.append({"lifted": name})
     drift += ["blocks: " + name for name in blockers]
 
-    state = ("not-locked" if not locked else "blocked" if blockers
+    state = ("blocked" if blockers else "not-locked" if not locked
              else "conform" if not drift else "repaired" if apply else "drift")
     return {"state": state, "drift": drift, "changes": changes, "blockers": blockers, "saved": saved}
 
