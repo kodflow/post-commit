@@ -200,8 +200,8 @@ repository cannot be read from here: it always takes the exception.
 **Several summaries in `full`.** Each name of `promotion_checks` is required, so
 a job needs to be in the `needs` of one of them only.
 
-**What the runner needs.** git, bash, and for a version 2 repository python3
-3.10 or later. PyYAML is installed for the run, pinned by hash, when it is
+**What the runner needs.** git, bash, and for a version 2 repository git 2.38 and
+python3 3.10, or later. PyYAML is installed for the run, pinned by hash, when it is
 missing. What the check cannot get or read refuses the pull request.
 
 ### Writing `quick` and `full`
@@ -326,7 +326,8 @@ python3 scripts/coderabbit.py render --root stub/coderabbit --owner <owner> \
 
 **Syncs.** Once `develop` holds a version 2, `enforce.sh` compares the stub, the
 runner-template stubs and `.coderabbit.yaml` with `develop` and opens its pull
-requests there. One still open on the trunk is moved, and marked ready again.
+requests there. An open one that is behind, or still on the trunk, is closed and
+replaced: opening it is what starts its checks.
 
 ### The command
 

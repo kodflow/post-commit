@@ -9,7 +9,7 @@
 #   base on version 2      refusals: exit 1
 #   the pull request only  warnings: exit 0 (the repository is being enrolled)
 #
-# It then needs python3 (3.10 or later) with PyYAML. Without PyYAML it installs
+# It then needs git 2.38 and python3 3.10, or later, with PyYAML. Without PyYAML it installs
 # the version pinned by hash in lanes-requirements.txt, for this run only. What
 # it cannot get or read refuses an enrolled repository: never green by default.
 #
@@ -65,6 +65,8 @@ unable() {   # unable <why>: the rule could not be applied
     exit 0
 }
 
+git merge-tree --write-tree "$HEAD" "$HEAD" >/dev/null 2>&1 \
+    || unable "This repository is on a version 2 policy, and the git of its runner is older than 2.38. Update it on the runner."
 # -c and -m put the current folder first on the import path, and that one is the
 # pull request's: a yaml.py or a pip/ there would run. So they start in $WORK. A
 # script gets its own folder instead, so lanes.py may stay here, where git works.

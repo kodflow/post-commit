@@ -16,10 +16,7 @@
 #                   develop branch; absent: the branch holds none of them
 #   develop/policy_fails  present: reading develop's policy fails with HTTP 502
 #   pr_base         the base of the open pull requests; absent: main
-#   ready_fails     present: marking a pull request ready fails (not --undo)
-#   undo_fails      present: making a pull request a draft fails
-#   pr_read_fails   present: reading one pull request fails with HTTP 502
-#   pr_draft        present: the open pull requests are drafts
+#   close_fails     present: closing a pull request fails
 #   policy_fails    present: reading it fails with HTTP 502 (not a 404)
 #   view_fails      present: `gh repo view` fails
 #   workflow_fails  present: reading that file fails with HTTP 502 (not a 404)
@@ -56,8 +53,8 @@
 #                          request made with GH_TOKEN=<token>; absent: 401
 #
 # For the test to inspect afterwards: put.b64 (the content of a contents PUT),
-# put.branch (the branch that PUT wrote to), pr_base (the base of a pull
-# request it was asked to create or to move),
+# put.branch (the branch that PUT wrote to), pr_base (the base of the last pull
+# request it was asked to create),
 # pr.body (the body of a pull request it was asked to create), rt-put/<file>
 # and rt-pr.body (the same for the runner-template stubs), pr.closed (the pull
 # request it was asked to close), cr-put/<file> (the decoded content of a
@@ -98,7 +95,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --jq) jqf="$2"; shift ;;
         -X) method="$2"; shift ;;
-        -f|-F) case "$2" in content=*) content="${2#content=}" ;; branch=*) branch="${2#branch=}" ;; sha=*) sha="${2#sha=}" ;; base=*) base="${2#base=}" ;; esac; shift ;;
+        -f|-F) case "$2" in content=*) content="${2#content=}" ;; branch=*) branch="${2#branch=}" ;; sha=*) sha="${2#sha=}" ;; esac; shift ;;
         --input) [ "$2" = - ] && cat > /dev/null; shift ;;
         --repo|-R) repo="$2"; shift ;;
         --body) body="$2"; shift ;;
@@ -106,7 +103,7 @@ while [ $# -gt 0 ]; do
         --head) head="$2"; shift ;;
         --base) base="$2"; shift ;;
         --json|--state|--title|--comment) shift ;;
-        --paginate|--delete-branch|--undo) ;;
+        --paginate|--delete-branch) ;;
         -*) unknown ;;
         *) if [ -z "$endpoint" ]; then endpoint="$1"; elif [ -z "$pos2" ]; then pos2="$1"; fi ;;
     esac
@@ -132,16 +129,17 @@ case "$sub" in
         case "$endpoint" in
             list)
                 [ -e "$D/$repo/pr_list_fails" ] && die "HTTP 502 (pull request listing failed)"
+                prbase="$(cat "$D/$repo/pr_base" 2>/dev/null || echo main)"
                 if [ "$head" = chore/coderabbit ]; then
-                    if [ -s "$D/$repo/open_pr.cr" ]; then out "$(jq -n --arg u "$(cat "$D/$repo/open_pr.cr")" '[{url:$u, isCrossRepository:false}]')"
+                    if [ -s "$D/$repo/open_pr.cr" ]; then out "$(jq -n --arg u "$(cat "$D/$repo/open_pr.cr")" --arg b "$prbase" '[{url:$u, isCrossRepository:false, baseRefName:$b}]')"
                     else out '[]'; fi
                 elif [ "$head" = chore/runner-template ]; then
-                    if [ -s "$D/$repo/open_pr.rt" ]; then out "$(jq -n --arg u "$(cat "$D/$repo/open_pr.rt")" '[{url:$u}]')"
+                    if [ -s "$D/$repo/open_pr.rt" ]; then out "$(jq -n --arg u "$(cat "$D/$repo/open_pr.rt")" --arg b "$prbase" '[{url:$u, baseRefName:$b}]')"
                     else out '[]'; fi
                 else
                     list='[]'
                     [ -s "$D/$repo/open_pr.fork" ] && list="$(jq -c --arg u "$(cat "$D/$repo/open_pr.fork")" '. + [{url:$u, isCrossRepository:true}]' <<< "$list")"
-                    [ -s "$D/$repo/open_pr" ] && list="$(jq -c --arg u "$(cat "$D/$repo/open_pr")" '. + [{url:$u, isCrossRepository:false}]' <<< "$list")"
+                    [ -s "$D/$repo/open_pr" ] && list="$(jq -c --arg u "$(cat "$D/$repo/open_pr")" --arg b "$prbase" '. + [{url:$u, isCrossRepository:false, baseRefName:$b}]' <<< "$list")"
                     out "$list"
                 fi ;;
             create)
@@ -151,13 +149,18 @@ case "$sub" in
                 else printf '%s' "$body" > "$D/$repo/pr.body"; fi
                 echo "https://github.com/$repo/pull/4242" ;;
             close)
-                printf '%s' "$pos2" > "$D/$repo/pr.closed" ;;
-            ready)  # gh pr ready <url> [--undo]
-                repo="${pos2#https://github.com/}"; repo="${repo%/pull/*}"
-                case "$ARGS" in
-                    *--undo*) [ -e "$D/$repo/undo_fails" ] && die "HTTP 502 (draft failed)"; : > "$D/$repo/pr_draft" ;;
-                    *) [ -e "$D/$repo/ready_fails" ] && die "HTTP 502 (ready failed)"; rm -f "$D/$repo/pr_draft" ;;
-                esac ;;
+                [ -e "$D/$repo/close_fails" ] && die "HTTP 502 (close failed)"
+                printf '%s' "$pos2" > "$D/$repo/pr.closed"
+                # Its branch goes with it: every caller asks for that.
+                for f in "$D/$repo"/open_pr*; do
+                    [ "$(cat "$f" 2>/dev/null)" = "$pos2" ] || continue
+                    rm -f "$f"
+                    case "$f" in
+                        *.rt) rm -rf "${D:?}/${repo:?}/rt-branch" ;;
+                        *.cr) rm -rf "${D:?}/${repo:?}/cr-branch" ;;
+                        *) rm -f "${D:?}/${repo:?}/branch.yml" ;;
+                    esac
+                done ;;
             *) unknown ;;
         esac ;;
     api)
@@ -173,8 +176,6 @@ case "$sub" in
         F="$R"
         if [ "$query" = ref=develop ]; then F="$R/develop"; query=ref=main; fi
         case "$method $tail" in
-            "GET /pulls/"*) [ -e "$R/pr_read_fails" ] && refuse 502 "pull request lookup failed"; out "$(jq -n --arg b "$(cat "$R/pr_base" 2>/dev/null || echo main)" --argjson d "$([ -e "$R/pr_draft" ] && echo true || echo false)" '{base:{ref:$b}, draft:$d}')" ;;
-            "PATCH /pulls/"*) printf '%s' "$base" > "$R/pr_base"; out '{}' ;;
             "GET ")
                 [ -s "$R/visibility" ] || refuse 502 "visibility lookup failed"
                 out "$(jq -n --arg v "$(cat "$R/visibility")" '{visibility:$v, private:($v=="private")}')" ;;

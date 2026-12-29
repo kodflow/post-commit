@@ -8,7 +8,7 @@ policy, a deviation is a refusal. When only the pull request brings one, the
 repository is being enrolled and the same findings are warnings. Otherwise
 there is nothing to say.
 
-What is judged is what a merge would give, computed file by file: a branch cut
+What is judged is what a merge would give, as git computes it: a branch cut
 before the last change of develop is not blamed for the files it never touched.
 """
 
@@ -18,7 +18,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass, field
 
 if os.environ.get("LANES_YAML_DIR"):
@@ -102,38 +101,26 @@ def tree_files(revision):
 
 
 def merged_files(base_rev, head_rev):
-    """{path: bytes}: these files as a merge of the head into the base leaves them."""
-    ancestor = git("merge-base", base_rev, head_rev, check=False)
-    before = tree_files(ancestor.decode().split()[0] if ancestor else None)
-    ours, theirs = tree_files(head_rev), tree_files(base_rev)
-    result = {}
-    for path in sorted(before.keys() | ours.keys() | theirs.keys()):
-        old, head, base = before.get(path), ours.get(path), theirs.get(path)
-        chosen = base if head == old else head
-        if chosen is None:
-            continue
-        if old and head and base and len({old, head, base}) == 3:
-            result[path] = merge_blobs(head, old, base)
-        else:
-            result[path] = blob_bytes(chosen)
-    return result
+    """{path: bytes}: these files as GitHub's merge of the head into the base leaves
+    them. In a conflict the head's stands: GitHub does not merge before the author
+    has settled it, and this runs again then."""
+    done = subprocess.run(["git", "merge-tree", "--write-tree", "--allow-unrelated-histories", "--no-messages",
+                           "--name-only", "-z", base_rev, head_rev], capture_output=True)
+    if done.returncode not in (0, 1):
+        raise RuntimeError(f"git merge-tree: {done.stderr.decode(errors='replace').strip()}")
+    tree, *conflicts = done.stdout.decode(errors="replace").rstrip("\0").split("\0")
+    found = tree_files(tree)
+    if conflicts:
+        ours = tree_files(head_rev)
+        for path in conflicts:
+            found.pop(path, None)
+            if path in ours:
+                found[path] = ours[path]
+    return {path: blob_bytes(blob) for path, blob in found.items()}
 
 
 def blob_bytes(blob):
     return git("cat-file", "blob", blob)
-
-
-def merge_blobs(head, old, base):
-    """Both sides changed the file. In a conflict the head's stands: GitHub does
-    not merge it before the author has settled it, and this runs again then."""
-    with tempfile.TemporaryDirectory() as folder:
-        paths = []
-        for name, blob in (("head", head), ("old", old), ("base", base)):
-            paths.append(os.path.join(folder, name))
-            with open(paths[-1], "wb") as handle:
-                handle.write(blob_bytes(blob))
-        merged = git("merge-file", "-p", *paths, check=False)
-    return blob_bytes(head) if merged is None else merged
 
 
 # --- branches -----------------------------------------------------------------

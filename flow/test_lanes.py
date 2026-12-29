@@ -485,6 +485,21 @@ class PolicyTests(LaneCase):
         repo.commit({QUICK: "# top\n" + example("quick")})
         self.assertGreen(self.lanes(repo, "feat/x"))
 
+    def test_a_workflow_renamed_on_develop_is_judged_as_merged(self):
+        repo = self.repository()
+        repo.branch("feat/x", "develop", {QUICK: example("quick").replace("make test", "make check")})
+        repo.git("switch", "-q", "develop")
+        fast = ".github/workflows/fast.yml"
+        repo.commit({QUICK: None, fast: example("quick"), POLICY: policy(quick=fast)})
+        self.assertGreen(self.lanes(repo, "feat/x"))
+
+    def test_in_a_conflict_the_head_stands(self):
+        repo = self.repository()
+        repo.branch("feat/x", "develop", {QUICK: example("quick").replace("minutes: 15", "minutes: 45"), "code.txt": "two\n"})
+        repo.git("switch", "-q", "develop")
+        repo.commit({QUICK: example("quick").replace("minutes: 15", "minutes: 20"), "code.txt": "three\n"})
+        self.assertRefused(self.lanes(repo, "feat/x"), "timeout", says="timeout-minutes: 45")
+
 
 class NoChangeTests(LaneCase):
     """Without a version 2 policy on the base branch, no verdict changes."""

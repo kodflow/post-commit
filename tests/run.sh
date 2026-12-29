@@ -1859,44 +1859,37 @@ fx="$(v2fx $S "$OLDSTUB")"; EOUT="$(erun "$fx" --apply $S)"
 grep -q 'stub=sync-created ' <<< "$EOUT" && grep -q "^pr create --repo $S --base develop " "$fx/calls.log"; eok "version 2, stub behind on develop: the sync is opened on develop" $?
 grep -qx "api repos/$S/git/ref/heads/develop --jq .object.sha" "$fx/calls.log"; eok "...from a branch cut from develop" $?
 ! grep -q -- '--base main' "$fx/calls.log"; eok "...and nothing on the trunk" $?
-! grep -qE '^pr ready|-X PATCH' "$fx/calls.log"; eok "...nor moved or marked ready: its opening starts its checks" $?
 fx="$(v2fx $S "$STUB")"; EOUT="$(erun "$fx" --apply $S)"
 grep -q 'stub=present ' <<< "$EOUT" && ! grep -qE '^pr create|-X PUT.*contents' "$fx/calls.log"; eok "version 2, current on develop, behind on the trunk: a promotion brings it, no sync" $?
-fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$OLDSTUB" "$fx/$S/branch.yml"; EOUT="$(erun "$fx" --apply $S)"
-grep -qx develop "$fx/$S/pr_base"; eok "version 2, a sync left open on the trunk: moved to develop" $?
-grep '^pr ready' "$fx/calls.log" | cmp -s - <(printf 'pr ready %s --undo\npr ready %s\n' "$OPEN" "$OPEN"); eok "...and marked ready again, which starts its checks" $?
-cp "$STUB" "$fx/$S/branch.yml"; : > "$fx/$S/pr_draft"; : > "$fx/$S/ready_fails"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
-[ "$rc" -eq 1 ] && grep -q 'sync not marked ready again' <<< "$EOUT"; eok "...left a draft by a failure of ready: an error" $?
-rm "$fx/$S/ready_fails"; : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"
-! test -e "$fx/$S/pr_draft" && grep '^pr ready' "$fx/calls.log" | cmp -s - <(printf 'pr ready %s\n' "$OPEN"); eok "...and the next run marks it ready" $?
-: > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"
-! grep -qE '^pr ready|-X PATCH' "$fx/calls.log"; eok "...once it is there and current: left as it is" $?
-for f in undo_fails pr_read_fails ready_fails; do
-    # Whatever stops the run after an update leaves a draft; before it, nothing is written.
-    fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; printf develop > "$fx/$S/pr_base"
-    cp "$OLDSTUB" "$fx/$S/branch.yml"; : > "$fx/$S/$f"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
-    if [ "$f" = undo_fails ]; then
-        [ "$rc" -eq 1 ] && ! grep -q -- 'contents/.* -X PUT' "$fx/calls.log"; eok "an open sync that cannot be made a draft: an error, not updated" $?
-    else
-        [ "$rc" -eq 1 ] && ls "$fx/$S/pr_draft" "$fx/$S/put.b64" >/dev/null 2>&1; eok "$f after the update: an error, and the sync is left a draft" $?
-    fi
-    rm "$fx/$S/$f"; [ -e "$fx/$S/put.b64" ] && cp "$STUB" "$fx/$S/branch.yml"
-    : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
-    [ "$rc" -eq 0 ] && test ! -e "$fx/$S/pr_draft" && grep -qx "pr ready $OPEN" "$fx/calls.log"; eok "...the next run finishes it" $?
-done
+# An open sync is never touched there: neither a push nor a move starts the quick CI.
+renewed() {   # renewed <fixture> <base>: closed with its branch, a new one opened there
+    grep -q -- "^pr close $OPEN --repo $S .*--delete-branch" "$1/calls.log" && grep -q "^pr create --repo $S --base $2 " "$1/calls.log"
+}
+fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$STUB" "$fx/$S/branch.yml"; EOUT="$(erun "$fx" --apply $S)"
+renewed "$fx" develop; eok "version 2, a sync left open on the trunk: replaced by one on develop" $?
+printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$STUB" "$fx/$S/branch.yml"; : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"
+grep -q 'stub=stale:pr-open ' <<< "$EOUT" && ! grep -qE '^pr (close|create)|contents/.* -X' "$fx/calls.log"; eok "...once it is there and current: left as it is" $?
+cp "$OLDSTUB" "$fx/$S/branch.yml"; : > "$fx/$S/close_fails"; : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
+[ "$rc" -eq 1 ] && grep -q 'stub=error:close ' <<< "$EOUT" && ! grep -qE '^pr create|contents/.* -X' "$fx/calls.log"; eok "version 2, a sync behind that cannot be closed: an error, nothing written" $?
+rm "$fx/$S/close_fails"; : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"
+renewed "$fx" develop; eok "...the next run replaces it" $?
 fx="$(efx $S private "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$STUB" "$fx/$S/branch.yml"; printf develop > "$fx/$S/pr_base"
 EOUT="$(erun "$fx" --apply $S)"
-grep -qx main "$fx/$S/pr_base" && ! grep -q '^pr ready' "$fx/calls.log"; eok "back on version 1, a sync left on develop: moved to the default branch, never a draft" $?
-printf develop > "$fx/$S/pr_base"; : > "$fx/$S/pr_draft"; : > "$fx/$S/ready_fails"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
-[ "$rc" -eq 1 ] && grep -qx develop "$fx/$S/pr_base"; eok "...one left a draft that cannot be marked ready: an error, not moved" $?
-rm "$fx/$S/ready_fails"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
-[ "$rc" -eq 0 ] && test ! -e "$fx/$S/pr_draft" && grep -qx main "$fx/$S/pr_base"; eok "...the next run marks it ready and moves it" $?
+renewed "$fx" main; eok "without a policy any more, a sync left on develop: replaced by one on the default branch" $?
+fx="$(efx $S private "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$STUB" "$fx/$S/branch.yml"; printf develop > "$fx/$S/pr_base"
+mkdir "$fx/$S/develop"; printf '{"version": 1}' > "$fx/$S/develop/policy.json"; EOUT="$(erun "$fx" --apply $S)"
+grep -q 'stub=stale:pr-open ' <<< "$EOUT" && ! grep -q '^pr close' "$fx/calls.log"; eok "version 1, a sync its controller moved to develop: left there" $?
+RT=kodflow/runner-template; RTOPEN=https://github.com/$RT/pull/9; CROPEN=https://github.com/$RT/pull/10
+fx="$(v2fx $RT "$STUB")"; printf public > "$fx/$RT/visibility"; printf develop > "$fx/$RT/pr_base"
+printf '%s' "$RTOPEN" > "$fx/$RT/open_pr.rt"; printf '%s' "$CROPEN" > "$fx/$RT/open_pr.cr"; EOUT="$(erun "$fx" --apply $RT)"
+grep -q "^pr close $RTOPEN " "$fx/calls.log" && grep -q "^pr create --repo $RT --base develop --head chore/runner-template " "$fx/calls.log"; eok "version 2: a runner-template sync behind is replaced too" $?
+grep -q "^pr close $CROPEN " "$fx/calls.log" && grep -q "^pr create --repo $RT --base develop --head chore/coderabbit " "$fx/calls.log"; eok "...and so is a CodeRabbit one" $?
 fx="$(v2fx $S "$OLDSTUB")"; printf '{"version": 2,' > "$fx/$S/develop/policy.json"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
 [ "$rc" -eq 1 ] && ! grep -qE '^pr create|-X ' "$fx/calls.log"; eok "develop's policy is no JSON: an error, and no sync sent to the trunk" $?
 fx="$(efx $S private "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$OLDSTUB" "$fx/$S/branch.yml"; EOUT="$(erun "$fx" --apply $S)"
-! grep -q '^pr ready' "$fx/calls.log" && grep -q -- 'contents/.* -X PUT' "$fx/calls.log"; eok "without a version 2: updated in place, never a draft" $?
+! grep -qE '^pr (close|create)' "$fx/calls.log" && grep -q -- 'contents/.* -X PUT' "$fx/calls.log"; eok "without a version 2: updated in place" $?
 fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; EOUT="$(erun "$fx" $S)"
-! grep -qE '^pr ready|-X ' "$fx/calls.log"; eok "...and a dry-run touches nothing" $?
+! grep -qE '^pr (close|create)|-X ' "$fx/calls.log"; eok "...and a dry-run touches nothing" $?
 fx="$(v2fx kodflow/fresh "$STUB")"; EOUT="$(erun "$fx" --apply kodflow/fresh)"
 grep -q '^pr create --repo kodflow/fresh --base develop --head chore/coderabbit' "$fx/calls.log"; eok "version 2: the CodeRabbit sync goes to develop too" $?
 fx="$(efx $S private "$OLDSTUB")"; mkdir "$fx/$S/develop"; printf '{"version": 1}' > "$fx/$S/develop/policy.json"; EOUT="$(erun "$fx" --apply $S)"
