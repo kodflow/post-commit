@@ -56,7 +56,8 @@
 #                          request made with GH_TOKEN=<token>; absent: 401
 #
 # For the test to inspect afterwards: put.b64 (the content of a contents PUT),
-# put.branch (the branch that PUT wrote to), pr_base (after a change of base),
+# put.branch (the branch that PUT wrote to), pr_base (the base of a pull
+# request it was asked to create or to move),
 # pr.body (the body of a pull request it was asked to create), rt-put/<file>
 # and rt-pr.body (the same for the runner-template stubs), pr.closed (the pull
 # request it was asked to close), cr-put/<file> (the decoded content of a
@@ -103,7 +104,8 @@ while [ $# -gt 0 ]; do
         --body) body="$2"; shift ;;
         --body-file) body="$(cat "$2")"; shift ;;
         --head) head="$2"; shift ;;
-        --json|--base|--state|--title|--comment) shift ;;
+        --base) base="$2"; shift ;;
+        --json|--state|--title|--comment) shift ;;
         --paginate|--delete-branch|--undo) ;;
         -*) unknown ;;
         *) if [ -z "$endpoint" ]; then endpoint="$1"; elif [ -z "$pos2" ]; then pos2="$1"; fi ;;
@@ -143,6 +145,7 @@ case "$sub" in
                     out "$list"
                 fi ;;
             create)
+                [ -z "$base" ] || printf '%s' "$base" > "$D/$repo/pr_base"
                 if [ "$head" = chore/coderabbit ]; then printf '%s' "$body" > "$D/$repo/cr-pr.body"
                 elif [ "$head" = chore/runner-template ]; then printf '%s' "$body" > "$D/$repo/rt-pr.body"
                 else printf '%s' "$body" > "$D/$repo/pr.body"; fi

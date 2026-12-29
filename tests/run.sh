@@ -1859,6 +1859,7 @@ fx="$(v2fx $S "$OLDSTUB")"; EOUT="$(erun "$fx" --apply $S)"
 grep -q 'stub=sync-created ' <<< "$EOUT" && grep -q "^pr create --repo $S --base develop " "$fx/calls.log"; eok "version 2, stub behind on develop: the sync is opened on develop" $?
 grep -qx "api repos/$S/git/ref/heads/develop --jq .object.sha" "$fx/calls.log"; eok "...from a branch cut from develop" $?
 ! grep -q -- '--base main' "$fx/calls.log"; eok "...and nothing on the trunk" $?
+! grep -qE '^pr ready|-X PATCH' "$fx/calls.log"; eok "...nor moved or marked ready: its opening starts its checks" $?
 fx="$(v2fx $S "$STUB")"; EOUT="$(erun "$fx" --apply $S)"
 grep -q 'stub=present ' <<< "$EOUT" && ! grep -qE '^pr create|-X PUT.*contents' "$fx/calls.log"; eok "version 2, current on develop, behind on the trunk: a promotion brings it, no sync" $?
 fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$OLDSTUB" "$fx/$S/branch.yml"; EOUT="$(erun "$fx" --apply $S)"
