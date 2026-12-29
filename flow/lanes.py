@@ -20,7 +20,6 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
-from itertools import product
 
 if os.environ.get("LANES_YAML_DIR"):
     sys.path.append(os.environ["LANES_YAML_DIR"])
@@ -41,7 +40,7 @@ MAX_COMMITS = 10
 
 
 class Unreadable(ValueError):
-    """An expression or a file whose meaning this check does not know."""
+    """A file whose meaning this check does not know."""
 
 
 @dataclass(frozen=True)
@@ -344,120 +343,21 @@ def timeout_problems(label, job, limit, excepted, files, callers):
 
 # --- the first job of full ------------------------------------------------------
 
-TOKEN = re.compile(r"\s*(?:(?P<text>'(?:[^']|'')*')|(?P<op>&&|\|\||==|!=|[!(),])|(?P<name>[A-Za-z_][\w-]*(?:\.[\w-]+)*))")
-FUNCTIONS = {
-    "startswith": lambda text, start: str(text).lower().startswith(str(start).lower()),
-    "endswith": lambda text, end: str(text).lower().endswith(str(end).lower()),
-    "contains": lambda text, part: str(part).lower() in str(text).lower(),
-    "always": lambda: True, "success": lambda: True, "failure": lambda: False, "cancelled": lambda: False,
-}
+PROMOTION = ("!(startsWith(github.head_ref,'promote/')"
+             "&&github.event.pull_request.head.repo.full_name==github.repository)")
+# The conditions of a guard, as tokens() writes them. A closed list: no reading of
+# a free condition proves what it does for every branch name.
+GUARD_CONDITIONS = {PROMOTION, "github.event_name=='pull_request'&&" + PROMOTION}
 
 
-def evaluate(expression, context):
-    """A GitHub condition over a small context. Unreadable for anything unknown,
-    so that a guard is never believed on a guess."""
-    text = str(expression).strip()
+def tokens(condition):
+    """A condition without its ${{ }}, cut so that no space counts but the ones of
+    its quoted texts."""
+    text = str(condition)
+    # Text around the braces makes GitHub read a string, always true: it is kept.
     if text.startswith("${{") and text.endswith("}}"):
         text = text[3:-2]
-    tokens, position = [], 0
-    text = text.rstrip()
-    while position < len(text):
-        match = TOKEN.match(text, position)
-        if not match:
-            raise Unreadable("unknown syntax")
-        tokens.append((match.lastgroup, match.group(match.lastgroup)))
-        position = match.end()
-    tokens.append(("end", ""))
-
-    def take(value=None):
-        if value is not None and tokens[0] != ("op", value):
-            raise Unreadable("unknown syntax")
-        return tokens.pop(0)
-
-    def either():
-        left = both()
-        while tokens[0] == ("op", "||"):
-            take()
-            right = both()
-            left = left or right
-        return left
-
-    def both():
-        left = compared()
-        while tokens[0] == ("op", "&&"):
-            take()
-            right = compared()
-            left = left and right
-        return left
-
-    def compared():
-        left = single()
-        while tokens[0] in (("op", "=="), ("op", "!=")):
-            operator, right = take()[1], single()
-            if isinstance(left, str) and isinstance(right, str):
-                same = left.lower() == right.lower()
-            elif isinstance(left, bool) and isinstance(right, bool):
-                same = left == right
-            else:
-                raise Unreadable("a comparison between two types")
-            left = same if operator == "==" else not same
-        return left
-
-    def single():
-        kind, value = take()
-        if (kind, value) == ("op", "!"):
-            return not single()
-        if (kind, value) == ("op", "("):
-            inner = either()
-            take(")")
-            return inner
-        if kind == "text":
-            return value[1:-1].replace("''", "'")
-        if kind != "name":
-            raise Unreadable("unknown syntax")
-        if tokens[0] == ("op", "("):
-            return called(value)
-        if value.lower() in ("true", "false"):
-            return value.lower() == "true"
-        if value.lower() not in context:
-            raise Unreadable(f"`{value}` is not known here")
-        return context[value.lower()]
-
-    def called(name):
-        arguments = []
-        take("(")
-        while tokens[0] != ("op", ")"):
-            arguments.append(either())
-            if tokens[0] != ("op", ")"):
-                take(",")
-        take(")")
-        try:
-            return FUNCTIONS[name.lower()](*arguments)
-        except (KeyError, TypeError):
-            raise Unreadable(f"`{name}` is not known here") from None
-
-    result = either()
-    if tokens[0][0] != "end":
-        raise Unreadable("unknown syntax")
-    return bool(result)
-
-
-def pull_contexts(trunk):
-    """(context, whether it is a promotion) for the pull requests full can start on."""
-    here, fork = "owner/name", "someone/name"
-    heads = [(PROMOTION_PREFIX + "0123456789ab", here), (PROMOTION_PREFIX + "0123456789ab", fork), ("feat/x", here),
-             ("feat/x", fork), (DEVELOP, here), ("x/" + PROMOTION_PREFIX + "y", here), ("promote-x", here)]
-    for (head, repo), draft, action in product(heads, (False, True), FULL_TYPES):
-        promotion = repo == here and head.startswith(PROMOTION_PREFIX)
-        if promotion and draft:
-            continue  # the App opens none
-        yield {"github.event_name": "pull_request", "github.repository": here, "github.head_ref": head,
-               "github.base_ref": trunk, "github.event.action": action,
-               "github.event.pull_request.draft": draft, "github.event.pull_request.head.ref": head,
-               "github.event.pull_request.base.ref": trunk,
-               "github.event.pull_request.head.repo.full_name": repo,
-               "github.event.pull_request.base.repo.full_name": here,
-               "github.event.pull_request.head.repo.fork": repo == fork}, promotion
+    return re.findall(r"'(?:[^']|'')*'|&&|\|\||\S", text)
 
 
 # What cannot turn a failing step or its job into a success. Anything else (a
@@ -476,43 +376,37 @@ def tampered(document):
             or any(name in ("ENV", "PATH", "SHELLOPTS") or name.startswith(("BASH", "LD_")) for name in names))
 
 
-def is_guard(job, trunk):
+def is_guard(job):
     """Whether a job always runs, and fails for every pull request but a promotion."""
     if set(job) - GUARD_JOB_KEYS or job.get("continue-on-error", "false") != "false":
         return False
-    cases = list(pull_contexts(trunk))
-    try:
-        if "if" in job and not all(evaluate(job["if"], context) for context, _ in cases):
-            return False
-    except Unreadable:
+    if "if" in job and "".join(tokens(job["if"])) != "always()":
         return False
     # The first step: one before it could change the environment of this one.
     step = next(iter(as_list(job.get("steps"))), None)
     if not isinstance(step, dict) or "if" not in step or not always_fails(step):
         return False
-    try:
-        return all(evaluate(step["if"], context) != promotion for context, promotion in cases)
-    except Unreadable:
-        return False
+    return "".join(tokens(step["if"])) in GUARD_CONDITIONS
 
 
 def always_fails(step):
-    lines = [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()]
+    # GitHub writes the value of a ${{ }} into the script: it could be anything.
+    script = str(step.get("run", ""))
+    if "${{" in script:
+        return False
+    # Cut where a shell does, which is not everywhere splitlines() does.
+    lines = [line.strip(" \t") for line in script.split("\n") if line.strip(" \t")]
     return (not set(step) - GUARD_STEP_KEYS and step.get("continue-on-error", "false") == "false"
             and step.get("shell", "bash") in ("bash", "sh") and bool(lines)
-            and re.fullmatch(r"exit [1-9][0-9]*", lines[-1]) is not None
+            and lines[-1] == "exit 1"
             and all(line.startswith("#") or PLAIN_ECHO.fullmatch(line) for line in lines[:-1]))
 
 
 def conjuncts(condition):
     """The parts of a condition joined by && outside parentheses, without spaces;
     None when a || stands beside them."""
-    text = str(condition).strip()
-    if text.startswith("${{") and text.endswith("}}"):
-        text = text[3:-2]
     parts, depth = [""], 0
-    # A quoted text is kept whole, whatever it holds.
-    for token in re.findall(r"'(?:[^']|'')*'|&&|\|\||\S", text):
+    for token in tokens(condition):
         depth += {"(": 1, ")": -1}.get(token, 0)
         if depth == 0 and token == "||":
             return None
@@ -535,9 +429,9 @@ def outlives_guard(job, guards):
     return not held & set(parts)
 
 
-def check_guard(path, document, jobs, summaries, trunk, found):
+def check_guard(path, document, jobs, summaries, found):
     guards = set() if tampered(document) else {
-        key for key, job in jobs.items() if not needs_of(job) and is_guard(job, trunk)}
+        key for key, job in jobs.items() if not needs_of(job) and is_guard(job)}
     if not guards:
         found.add("full-guard", f"`{path}` (full): its first job must fail unless the head is a `promote/` branch of this "
                   f"repository, in a form this check can read: copy it from {README}.")
@@ -589,7 +483,7 @@ def check_workflows(policy, files, found):
         if lane == "quick":
             check_timeouts(policy, path, jobs, files, found)
         else:
-            check_guard(path, documents[path], jobs, names, trunk, found)
+            check_guard(path, documents[path], jobs, names, found)
 
 
 # --- verdict --------------------------------------------------------------------
@@ -611,7 +505,8 @@ def declares_v2(raw):
     version = policy_version(raw)
     if version is not None:
         return version == 2
-    return re.search(rb'"version"\s*:\s*2(?![0-9.])|\\u', raw.replace(b"\0", b"")) is not None
+    letters = re.sub(rb"\\u00([67][0-9a-fA-F])", lambda found: bytes([int(found[1], 16)]), raw.replace(b"\0", b""))
+    return re.search(rb'"version"\s*:\s*2(?![0-9.])', letters) is not None
 
 
 def judge(pull):

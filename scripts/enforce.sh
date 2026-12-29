@@ -600,6 +600,7 @@ ensure_stub() {   # -> sets STUB_STATE, PR_URL, STUB_NOTE
     else
         title="ci: add the mandatory post-commit gate"
     fi
+    [ -z "$PR_URL" ] || hold_sync "$PR_URL" || { STUB_STATE="error:draft"; return; }
     out="$(gh api "repos/$repo/contents/$STUB_PATH" -X PUT -f message="$title" \
             -f content="$want_b64" -f branch="$target" "${args[@]}" 2>&1)" \
         || { STUB_STATE="error:put:${out:0:60}"; return; }
@@ -706,6 +707,7 @@ ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STAT
         [ "$rc" -eq 2 ] && { RT_STATE="error:read:$name@$RT_BRANCH"; return; }
         [ "$onbranch" = "$want" ] && continue
         [ -n "$onbranch" ] && args=(-f "sha=$onbranch")
+        [ -z "$RT_PR" ] || hold_sync "$RT_PR" || { RT_STATE="error:draft"; return; }
         out="$(gh api "repos/$repo/contents/.github/workflows/$name" -X PUT \
                 -f message="ci(runner-template): sync $name with the central stub" \
                 -f content="$(base64 -w0 < "$f")" -f branch="$RT_BRANCH" "${args[@]}" 2>&1)" \
@@ -723,9 +725,9 @@ ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STAT
 # develop holds a version 2 policy: the trunk then takes promotions only, and a
 # commit made there would have to be merged back. Everywhere else, the default
 # branch. A failed read is not "no policy": it could send a sync to the trunk.
-sync_branch() {   # sync_branch <owner/repo> <default-branch> -> SYNC_BASE; rc 1 lookup failed
+sync_branch() {   # sync_branch <owner/repo> <default-branch> -> SYNC_BASE, DEFAULT_BRANCH; rc 1 lookup failed
     local json
-    SYNC_BASE="$2"
+    DEFAULT_BRANCH="$2"; SYNC_BASE="$2"
     if json="$(gh api "repos/$1/contents/.github/flow-policy.json?ref=develop" 2>"$WORKDIR/sync-branch.err")"; then
         if printf '%s' "$json" | jq -r .content | base64 -d 2>/dev/null | jq -e '.version == 2' >/dev/null 2>&1; then
             SYNC_BASE=develop
@@ -735,35 +737,28 @@ sync_branch() {   # sync_branch <owner/repo> <default-branch> -> SYNC_BASE; rc 1
     grep -q 'HTTP 404' "$WORKDIR/sync-branch.err"
 }
 
-# A sync already open when its repository was enrolled still targets the trunk,
-# and one updated in place is a ready pull request with a new commit. Neither
-# starts the quick CI, so it is moved, then marked ready again.
+# Under version 2 the quick CI starts when a pull request is marked ready, neither
+# on a push nor on a change of base. So an open sync is made a draft before either
+# (hold_sync), and settle_sync marks it ready once both are done. A draft is thus
+# always unfinished work, whatever stopped the run, and the next run finishes it.
+hold_sync() {   # hold_sync <pr-url>: rc 1 when it is not a draft: write nothing then
+    [ "$SYNC_BASE" = "$DEFAULT_BRANCH" ] || gh pr ready "$1" --undo >/dev/null 2>&1
+}
 settle_sync() {   # settle_sync <owner/repo> <state> <pr-url>
-    local base draft start=false
-    $APPLY && [ "$SYNC_BASE" != "$db" ] && [ -n "$3" ] || return 0
-    case "$2" in
-        *"updated(0)"*) ;;
-        *updated*) start=true ;;
-        *pr-open*) ;;
-        *) return 0 ;;
-    esac
+    local base draft
+    $APPLY && [ "$SYNC_BASE" != "$DEFAULT_BRANCH" ] && [ -n "$3" ] || return 0
+    case "$2" in error:*|*close*) return 0 ;; esac
     if ! base="$(gh api "repos/$1/pulls/${3##*/}" --jq '"\(.base.ref) \(.draft)"' 2>/dev/null)"; then
         FLEET_ERRORS+=("$1: base of its sync unreadable"); return
     fi
     draft="${base##* }"; base="${base% *}"
-    # A draft is one a former run could not finish. It is drafted before it is
-    # moved, so that a failure at any step leaves the next run something to see.
-    if [ "$base" != "$SYNC_BASE" ] || [ "$draft" = true ]; then start=true; fi
-    $start || return 0
-    if [ "$draft" != true ] && ! gh pr ready "$3" --undo >/dev/null 2>&1; then
-        FLEET_ERRORS+=("$1: sync not marked ready again"); return
-    fi
     if [ "$base" != "$SYNC_BASE" ]; then
-        gh api "repos/$1/pulls/${3##*/}" -X PATCH -f base="$SYNC_BASE" >/dev/null 2>&1 \
+        { [ "$draft" = true ] || hold_sync "$3"; } && gh api "repos/$1/pulls/${3##*/}" -X PATCH -f base="$SYNC_BASE" >/dev/null 2>&1 \
             || { FLEET_ERRORS+=("$1: sync not moved to $SYNC_BASE"); return; }
+        draft=true
     fi
-    gh pr ready "$3" >/dev/null 2>&1 \
-        || FLEET_ERRORS+=("$1: sync not marked ready again")
+    [ "$draft" = true ] || return 0
+    gh pr ready "$3" >/dev/null 2>&1 || FLEET_ERRORS+=("$1: sync not marked ready again")
 }
 
 # --- CodeRabbit ---------------------------------------------------------------
@@ -868,6 +863,7 @@ ensure_coderabbit() {   # ensure_coderabbit <owner/repo> <default-branch> -> CR_
             .coderabbit.local.yaml) msg="ci(coderabbit): keep this repository's own settings in .coderabbit.local.yaml" ;;
             *) msg="ci(coderabbit): render .coderabbit.yaml from the central template" ;;
         esac
+        [ -z "$CR_PR" ] || hold_sync "$CR_PR" || { CR_STATE="error:draft"; return; }
         out="$(gh api "repos/$repo/contents/$f" -X PUT -f message="$msg" \
                 -f content="$(base64 -w0 < "$d/plan/write/$f")" -f branch="$CR_BRANCH" "${args[@]}" 2>&1)" \
             || { CR_STATE="error:put:$f:${out:0:60}"; return; }
@@ -877,6 +873,7 @@ ensure_coderabbit() {   # ensure_coderabbit <owner/repo> <default-branch> -> CR_
         cr_get "$repo" "$f" "$CR_BRANCH" "$d/branch/$f"; rc=$?
         [ "$rc" -eq 2 ] && { CR_STATE="error:read:$f@$CR_BRANCH"; return; }
         [ "$rc" -eq 1 ] && continue
+        [ -z "$CR_PR" ] || hold_sync "$CR_PR" || { CR_STATE="error:draft"; return; }
         out="$(gh api "repos/$repo/contents/$f" -X DELETE \
                 -f message="ci(coderabbit): drop $f, superseded by the rendered .coderabbit.yaml" \
                 -f sha="$(cat "$d/branch/$f.sha")" -f branch="$CR_BRANCH" 2>&1)" \

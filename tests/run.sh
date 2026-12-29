@@ -1870,6 +1870,21 @@ rm "$fx/$S/ready_fails"; : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"
 ! test -e "$fx/$S/pr_draft" && grep '^pr ready' "$fx/calls.log" | cmp -s - <(printf 'pr ready %s\n' "$OPEN"); eok "...and the next run marks it ready" $?
 : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"
 ! grep -qE '^pr ready|-X PATCH' "$fx/calls.log"; eok "...once it is there and current: left as it is" $?
+for f in undo_fails pr_read_fails ready_fails; do
+    # Whatever stops the run after an update leaves a draft; before it, nothing is written.
+    fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; printf develop > "$fx/$S/pr_base"
+    cp "$OLDSTUB" "$fx/$S/branch.yml"; : > "$fx/$S/$f"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
+    if [ "$f" = undo_fails ]; then
+        [ "$rc" -eq 1 ] && ! grep -q -- 'contents/.* -X PUT' "$fx/calls.log"; eok "an open sync that cannot be made a draft: an error, not updated" $?
+    else
+        [ "$rc" -eq 1 ] && ls "$fx/$S/pr_draft" "$fx/$S/put.b64" >/dev/null 2>&1; eok "$f after the update: an error, and the sync is left a draft" $?
+    fi
+    rm "$fx/$S/$f"; [ -e "$fx/$S/put.b64" ] && cp "$STUB" "$fx/$S/branch.yml"
+    : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
+    [ "$rc" -eq 0 ] && test ! -e "$fx/$S/pr_draft" && grep -qx "pr ready $OPEN" "$fx/calls.log"; eok "...the next run finishes it" $?
+done
+fx="$(efx $S private "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$OLDSTUB" "$fx/$S/branch.yml"; EOUT="$(erun "$fx" --apply $S)"
+! grep -q '^pr ready' "$fx/calls.log" && grep -q -- 'contents/.* -X PUT' "$fx/calls.log"; eok "without a version 2: updated in place, never a draft" $?
 fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; EOUT="$(erun "$fx" $S)"
 ! grep -qE '^pr ready|-X ' "$fx/calls.log"; eok "...and a dry-run touches nothing" $?
 fx="$(v2fx kodflow/fresh "$STUB")"; EOUT="$(erun "$fx" --apply kodflow/fresh)"

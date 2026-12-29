@@ -349,15 +349,16 @@ class WorkflowTests(LaneCase):
         condition = re.search(r"if: >-\n(.*?)        run:", full, re.S).group(1)
         self.change("its first job must fail", "full-guard", **{FULL: full.replace("exit 1", "exit 0")})
         ref, own = "startsWith(github.head_ref, 'promote/')", "github.event.pull_request.head.repo.full_name == github.repository"
-        good = (f"!({ref} && {own})", f"!{ref} || {own.replace('==', '!=')}",
-                "${{ !startsWith(github.event.pull_request.head.ref, 'promote/') || github.event.pull_request.head.repo.fork }}")
-        bad = (f"!{ref}", f"!({own})", ref, "always()", "github.head_ref != 'promote/'", f"!({ref} || {own})",
-               f"!contains(github.head_ref, 'promote/') || {own.replace('==', '!=')}",
-               f"github.event.pull_request.draft == false && !({ref} && {own})", f"!({ref} && {own}) && vars.STRICT == 'yes'", "!(")
+        good = (f"!({ref} && {own})", f"github.event_name == 'pull_request' && !({ref} && {own})",
+                f"${{{{ !( {ref}&&{own} ) }}}}")
+        bad = (f"!{ref}", f"!({own})", f"!({ref} || {own})", "always()", f"!{ref} || {own.replace('==', '!=')}",
+               f"!({ref} && {own}) && github.head_ref != 'release/x'", f"github.actor != 'x' && !({ref} && {own})",
+               # A space in a quoted text counts, and so does a text around the braces.
+               f"github.event_name == 'pull_ request' && !({ref} && {own})", f"!({ref} && {own}) }}}}", "${{ 1 }} ")
         for text, expected in [(item, []) for item in good] + [(item, ["full-guard"]) for item in bad]:
             self.assertEqual(self.rules(**{FULL: full.replace(condition, f"          {text}\n")}), expected, text)
         for old, new in (("  promotion:\n", "  promotion:\n    continue-on-error: true\n"),
-                         ("  promotion:\n", "  promotion:\n    if: github.head_ref != 'x' && false\n"),
+                         ("  promotion:\n", "  promotion:\n    if: github.head_ref != 'x'\n"),
                          ("      - name: only a promotion\n", "      - name: only a promotion\n        continue-on-error: true\n"),
                          ("        if: >-\n" + condition, "")):
             self.assertEqual(self.rules(**{FULL: full.replace(old, new)}), ["full-guard"], new)
@@ -370,6 +371,13 @@ class WorkflowTests(LaneCase):
             self.assertEqual(self.rules(**{FULL: full.replace(echo, f"          {line}\n")}), ["full-guard"], line)
         for line in ("echo 'it goes to develop; exit 0'", 'echo "no" >&2', "# why"):
             self.assertEqual(self.rules(**{FULL: full.replace(echo, f"          {line}\n")}), [], line)
+        for last in ("exit 256", "exit 2", "exit 0", "exit", "false"):
+            self.assertEqual(self.rules(**{FULL: full.replace("exit 1", last)}), ["full-guard"], last)
+        for line in ("echo '${{ github.head_ref }}'", "# ${{ github.event.pull_request.body }}"):
+            self.assertEqual(self.rules(**{FULL: full.replace(echo, f"          {line}\n")}), ["full-guard"], line)
+        # One line for a shell, two for splitlines().
+        self.assertFalse(lanes.always_fails({"run": "echo 'a'\x0cexit 1"}))
+        self.assertEqual(self.rules(**{FULL: full.replace("  promotion:\n", "  promotion:\n    if: always()\n")}), [])
         step = "      - name: only a promotion\n"
         for old, new in ((step, step + "        shell: 'true {0}'\n"), (step, step + "        env: {BASH_ENV: ./x}\n"),
                          (step, "      - run: echo BASH_ENV=x >> $GITHUB_ENV\n" + step),
@@ -425,7 +433,7 @@ class PolicyTests(LaneCase):
         self.assertGreen(self.lanes(repo, "fix/policy"))
 
     def test_an_escaped_version_reads_as_the_parser_reads_it(self):
-        escaped = policy().replace('"version"', '"\\u0076ersion"')
+        escaped = policy().replace('"version"', '"\\u0076e\\u0072\\u0073i\\u006F\\u006e"')
         self.assertEqual(json.loads(escaped)["version"], 2)
         repo = self.repository(enrolled(**{POLICY: escaped}))
         repo.branch("feat/x", "develop")
@@ -435,7 +443,8 @@ class PolicyTests(LaneCase):
     def test_an_escape_in_a_version_1_changes_nothing(self):
         repo = self.repository({POLICY: '{"version": 1, "note": "\\u00e9"}', "code.txt": "one\n"})
         repo.branch("feat/x", "develop")
-        self.assertGreen(self.lanes(repo, "feat/x", LANES_ACTION="synchronize"))
+        for python in (sys.executable, "/nonexistent"):
+            self.assertGreen(self.lanes(repo, "feat/x", LANES_ACTION="synchronize", PC_LANES_PYTHON=python))
 
     def test_a_branch_cut_before_the_enrolment_is_judged_as_merged(self):
         repo = self.repository({"code.txt": "one\n"})
