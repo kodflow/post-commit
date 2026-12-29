@@ -40,7 +40,8 @@ while [ "$look" -lt "$LOOKS" ]; do
             # Before that step the open one may be a red one about to be closed.
             pr="$(gh api "repos/$target/pulls?state=open&per_page=100" --jq '[.[]
                 | select(.user.login == "kodflow-ci[bot]" and (.head.ref | startswith("promote/")))]
-                | max_by(.number) | .html_url // empty')" || pr=""
+                | max_by(.number) | .html_url // empty')" \
+                || { echo "the run follows a promotion, but its pull request could not be read: look at the run above" >&2; exit 1; }
             echo "pull request: ${pr:-already merged or closed}"
             exit 0 ;;
         "completed "*)
