@@ -72,7 +72,7 @@ class Facts:
     trunk: str
     pr: dict
     trunk_sha: str = ""
-    # The trunk is the merge of this promotion, which GitHub does not show yet.
+    # The trunk holds the promoted commit, which GitHub does not show yet.
     landed: bool = False
     policy: dict = None
     policy_errors: tuple = ()
@@ -258,9 +258,9 @@ def effective_policy(api, repo, trunk, trunk_ref, commit):
     return parsed(current, "trunk"), "trunk", tuple(errors)
 
 
-def reachable_from_develop(api, repo, commit):
+def reachable(api, repo, commit, ref):
     try:
-        compared = api.request("GET", f"repos/{repo}/compare/{commit}...develop?per_page=1")
+        compared = api.request("GET", f"repos/{repo}/compare/{commit}...{ref}?per_page=1")
     except APIError as error:
         if error.status == 404:
             return False
@@ -303,9 +303,9 @@ def read_facts(api, repo, number):
     policy, _, errors = effective_policy(api, repo, trunk, tip["sha"], commit)
     since = max(datetime.fromisoformat(item["created_at"]) for item in [
         pr, *(event for event in api.pages(f"repos/{repo}/issues/{number}/events") if event["event"] == "reopened")])
-    landed = [item["sha"] for item in tip.get("parents", ())] == [pr["base"]["sha"], commit]
+    landed = tip["sha"] != pr["base"]["sha"] and reachable(api, repo, commit, tip["sha"])
     return Facts(repo, trunk, pr, trunk_sha=tip["sha"], landed=landed, since=since, policy=policy,
-                 policy_errors=errors, in_develop=reachable_from_develop(api, repo, commit),
+                 policy_errors=errors, in_develop=reachable(api, repo, commit, "develop"),
                  runs=latest_runs(api, repo, pr, since))
 
 

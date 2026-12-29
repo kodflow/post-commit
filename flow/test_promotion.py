@@ -42,7 +42,7 @@ class FakeGitHub:
                                                                       self.job("block-merge", "skipped")]}
         self.statuses, self.writes = [], []
         self.merge_answer = {"merged": True, "sha": "m"}
-        self.locked, self.trunk_parents = True, []
+        self.locked, self.on_trunk = True, set()
         self.pr["merge_commit_sha"] = TRIAL
         self.trial = {"tree": {"sha": "tree"}, "parents": [{"sha": TRUNK}, {"sha": HEAD}]}
         self.on_update = lambda: None
@@ -87,7 +87,7 @@ class FakeGitHub:
                 self.on_update()
                 if self.trunk_sha != update["beforeOid"]:
                     raise APIError(endpoint, message="Something went wrong while executing your query")
-                self.trunk_sha, self.trunk_parents = OURS, [TRUNK, HEAD]
+                self.trunk_sha, self.on_trunk = OURS, {OURS}
                 return {}
             self.statuses.insert(0, {**payload, "creator": {"login": BOT_LOGIN}})
             return {}
@@ -96,7 +96,7 @@ class FakeGitHub:
         if endpoint == "repos/a/b/pulls/7":
             return self.pr
         if endpoint == f"repos/a/b/branches/{self.default_branch.replace('/', '%2F')}":
-            return {"commit": {"sha": self.trunk_sha, "parents": [{"sha": item} for item in self.trunk_parents]}}
+            return {"commit": {"sha": self.trunk_sha}}
         if endpoint == f"repos/a/b/git/commits/{TRIAL}":
             return self.trial
         if endpoint == f"repos/a/b/rules/branches/{self.default_branch.replace('/', '%2F')}?per_page=1":
@@ -108,6 +108,9 @@ class FakeGitHub:
             if self.compare is None:
                 raise APIError(endpoint, 404)
             return {"status": self.compare}
+        if endpoint == f"repos/a/b/compare/{HEAD}...{self.trunk_sha}?per_page=1":
+            assert self.trunk_sha != TRUNK, "a read that says nothing"
+            return {"status": "ahead" if self.trunk_sha in self.on_trunk else "diverged"}
         if endpoint.startswith("repos/a/b/contents/"):
             path, ref = endpoint.removeprefix("repos/a/b/contents/").split("?ref=")
             return self.content(path, ref, endpoint)
@@ -483,6 +486,10 @@ class UnlockedTests(PromotionCase):
             "message": f"Merge pull request #7 from a/{branch_name(HEAD)}", "tree": "tree", "parents": [TRUNK, HEAD]})
         # Until GitHub shows the pull request as merged, nothing more is done or said.
         self.api.writes.clear()
+        self.assertEqual(self.settle().reason, "merge-not-shown-yet")
+        # Nor when somebody has pushed on top of it.
+        self.api.trunk_sha = "2" * 40
+        self.api.on_trunk.add(self.api.trunk_sha)
         self.assertEqual(self.settle().reason, "merge-not-shown-yet")
         self.api.pr.update(merged=True, state="closed")
         self.assertEqual(self.settle().outcome, MERGED)

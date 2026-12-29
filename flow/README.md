@@ -113,7 +113,9 @@ any rule it does not know, and what refuses the creation of a `promote/` branch.
 ruleset for `develop` or the trunk alone is disabled; one that also covers other
 branches keeps them and excludes the ones it is in the way of; a classic branch protection is deleted. Tags, other branches and whatever does
 not block, the `post-commit` ruleset included, stay as they are. An organization
-ruleset is reported as a blocker: only its administrator can change it.
+ruleset is reported as a blocker: only its administrator can change it. A classic
+protection of `promote/*` is not read: if it refuses the branch, the command stops
+and says that a branch rule may be the cause.
 
 The former rules are saved first, as JSON in a comment on the enrolment pull
 request. That copy is never replaced; a former rule that appears later is saved
@@ -361,8 +363,8 @@ replaced: opening it is what starts its checks.
 bash scripts/promote.sh owner/name
 ```
 
-It starts `promote.yml` in this repository as you, prints the run, then the pull
-request. Nothing else is asked: a green promotion merges by itself, deploying
+It starts `promote.yml` in this repository as you, prints the run, then where to
+find the pull request. Nothing else is asked: a green promotion merges by itself, deploying
 repositories included.
 
 | Step | On a person's command | On the run that takes over |
