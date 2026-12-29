@@ -4,8 +4,8 @@
 # usage: promote.sh owner/name [--ref BRANCH]
 #
 # Starts promote.yml in kodflow/post-commit as you, who must be an administrator
-# of the target, prints the run, then the pull request once the run has found or
-# opened it. The run goes on without this script. --ref runs the workflow of
+# of the target, prints the run, then where its pull request is once the run has
+# found or opened it. The run goes on without this script. --ref runs the workflow of
 # another branch of kodflow/post-commit, to try a repair.
 set -euo pipefail
 CENTER=kodflow/post-commit
@@ -37,14 +37,8 @@ while [ "$look" -lt "$LOOKS" ]; do
         "\(.status // "queued") \(.conclusion // "-") \([.steps[]? | select(.name == "follow the promotion") | .status][0] // "-")"')" || state=""
     case "$state" in
         *" in_progress"|"completed success "*)
-            # Before that step the open one may be a red one about to be closed.
-            pr="$(gh api --paginate "repos/$target/pulls?state=open&per_page=100" --jq '.[]
-                | select(.user.login == "kodflow-ci[bot]" and (.head.ref | startswith("promote/")))
-                | .html_url')" \
-                || { echo "the run follows a promotion, but its pull request could not be read: look at the run above" >&2; exit 1; }
-            # GitHub lists the latest first.
-            pr="${pr%%$'\n'*}"
-            echo "pull request: ${pr:-already merged or closed}"
+            # Several may be open: the run alone knows which one it follows.
+            echo "pull request: https://github.com/$target/pulls?q=is%3Apr+author%3Aapp%2Fkodflow-ci+promote+in%3Atitle"
             exit 0 ;;
         "completed "*)
             echo "the run ended with $(set -- $state; echo "$2"). Its log or the pull request says why, and whether it was merged." >&2
