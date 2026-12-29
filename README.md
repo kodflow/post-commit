@@ -217,8 +217,10 @@ range, so like format and secrets it does not run this check.
 ## Install
 
 `.github/workflows/post-commit.yml` in the target repo is `stub/post-commit.yml`,
-copied verbatim — `enforce.sh` does it and keeps it in sync. Stripped of its
-comments it is this:
+copied verbatim — `enforce.sh` does it and keeps it in sync. A repository on a
+version 2 policy (`flow/README.md`) carries `stub/post-commit-v2.yml` instead: the
+same file but for the commit `block-merge` is pinned to, and `tests/run.sh` refuses
+any other difference. Stripped of its comments it is this:
 
 ```yaml
 name: post-commit
@@ -275,9 +277,9 @@ that token to whatever `@main` becomes. See *Moving the block-merge pin*.
 `block-merge` is the fallback for a failed pull request: it comments the
 verdict (one comment, rewritten in place, saying whether a ruleset actually
 enforces it) and puts the pull request back into draft if the head it judged is
-still the head. A promotion (`promote/<commit>`) is left as it is, and a pull
-request opened on the trunk of a repository on a version 2 policy is moved to
-`develop`, with the command that starts its checks. Its logic lives in `block-merge/action.yml`; only its `if:`
+still the head. In a repository on a version 2 policy, a promotion
+(`promote/<commit>`) is left as it is, and a pull request opened on the trunk is
+moved to `develop`, with the command that starts its checks. Its logic lives in `block-merge/action.yml`; only its `if:`
 stays in the stub, because a job that never starts is what keeps its
 `pull-requests: write` token away from push, manual and fork runs, and away
 from the gate job.
@@ -314,23 +316,28 @@ inside the caller's job, on the caller's runner, under the caller's job name.
 
 ### Moving the block-merge pin
 
-A change to `block-merge/action.yml` reaches no repository until the pin moves,
-and the pin moves in one place:
+A change to `block-merge/action.yml` reaches no repository until a pin moves.
+There are three:
+
+| Pin | For | Moved by |
+|---|---|---|
+| `stub/post-commit-v2.yml` | Repositories on a version 2 policy | `scripts/bump-block-merge.sh` |
+| `stub/post-commit.yml` | Every other one | Nothing: moving it opens a pull request in each of them |
+| `.github/workflows/post-commit.yml` | This repository | Hand |
 
 ```sh
 git fetch origin
-scripts/bump-block-merge.sh --check   # is the stub pinned to main's latest block-merge commit?
+scripts/bump-block-merge.sh --check   # is the version 2 stub pinned to main's latest block-merge commit?
 scripts/bump-block-merge.sh           # rewrite the pin to it, dated
-# commit stub/post-commit.yml, open a PR, merge it
+# commit stub/post-commit-v2.yml, open a PR, merge it
 ```
 
 The script pins the last commit on `origin/main` that touched `block-merge/`,
 refuses a commit `main` does not contain (a squashed branch's commit survives
 only as long as some ref keeps it), and changes that one line. Rolling it out
-is then `enforce.sh`'s ordinary job: every deployed stub now differs from the
-central one, so the next enforce run — nightly, or
-`scripts/enforce.sh --apply --all` — opens a sync pull request on every
-repository.
+is then `enforce.sh`'s ordinary job: every enrolled repository now differs from
+its stub, so the next enforce run — nightly, or
+`scripts/enforce.sh --apply --all` — opens a sync pull request in each.
 
 The first pin is the commit that introduced the action. Merge that pull request
 with a **merge commit**, not a squash, so the pinned commit is on `main`; if it
@@ -737,7 +744,7 @@ reviewed change in the consumer, like the `block-merge` pin.
 action.yml                    the action (composite): checkout → resolve → gate
 block-merge/action.yml        the stub's block-merge job: verdict comment + draft (pinned by SHA)
 select/                       which jobs a pull request reaches (select/README.md)
-scripts/bump-block-merge.sh   move that pin in the stub
+scripts/bump-block-merge.sh   move that pin in stub/post-commit-v2.yml
 scripts/lanes.sh              the lane rule of version 2 repositories (flow/lanes.py)
 scripts/post-commit.sh        the gate
 scripts/patterns.txt          default forbidden patterns (attribution-shaped)
@@ -752,7 +759,8 @@ scripts/coderabbit_metrics.py weekly CodeRabbit report (stdlib), written to buil
 scripts/bump-runner-template.sh  move every runner-template stub to one kodflow/runner-template commit
 scripts/promote.sh            promote develop to the trunk of one repository (flow/README.md)
 scripts/rewrite-history.sh    history scrub (messages + identities), dry-run by default
-stub/post-commit.yml          the file installed in each repo
+stub/post-commit.yml          the file installed in each repo without a version 2 policy
+stub/post-commit-v2.yml       the same for one that has it: only the block-merge pin differs
 stub/pr-body.md               the PR body enforce.sh uses
 stub/runner-template/<owner>/ the stubs installed in each <owner>/runner-template
 stub/runner-template-pr-body.md  the PR body of their sync

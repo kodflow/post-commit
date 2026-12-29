@@ -191,7 +191,7 @@ class FakeGitHub:
         if name not in self.refs:
             raise APIError("branch", 404)
         value = self.refs[name]
-        return {"commit": {"sha": value, "parents": [{"sha": item} for item in self.commits[value]["parents"]]}}
+        return {"commit": {"sha": value}}
 
     def ref(self, name):
         if name not in self.refs:

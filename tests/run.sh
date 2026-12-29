@@ -1266,6 +1266,7 @@ for o in kodflow kitsunium supervizio; do
     "$CRPY" "$ROOT/scripts/coderabbit.py" render --root "$ROOT/stub/coderabbit" --owner "$o" > "$CRR/$o.yaml" 2>/dev/null
 done
 STUB="$ROOT/stub/post-commit.yml"
+STUB2="$ROOT/stub/post-commit-v2.yml"   # for a repository on a version 2 policy
 # What an overridden repository must carry, derived here WITHOUT render_stub —
 # every job's runs-on is the stub's hosted runner, and every one moves — so
 # this is not the code grading its own homework. Then what a repository might
@@ -1862,7 +1863,7 @@ fx="$(v2fx $S "$OLDSTUB")"; EOUT="$(erun "$fx" --apply $S)"
 grep -q 'stub=sync-created ' <<< "$EOUT" && grep -q "^pr create --repo $S --base develop " "$fx/calls.log"; eok "version 2, stub behind on develop: the sync is opened on develop" $?
 grep -qx "api repos/$S/git/ref/heads/develop --jq .object.sha" "$fx/calls.log"; eok "...from a branch cut from develop" $?
 ! grep -q -- '--base main' "$fx/calls.log"; eok "...and nothing on the trunk" $?
-fx="$(v2fx $S "$STUB")"; EOUT="$(erun "$fx" --apply $S)"
+fx="$(v2fx $S "$STUB2")"; EOUT="$(erun "$fx" --apply $S)"
 grep -q 'stub=present ' <<< "$EOUT" && ! grep -qE '^pr create|-X PUT.*contents' "$fx/calls.log"; eok "version 2, current on develop, behind on the trunk: a promotion brings it, no sync" $?
 # An open sync is never touched there: neither a push nor a move starts the quick CI.
 renewed() {   # renewed <fixture> <base>: closed with its branch, a new one opened there
@@ -1870,7 +1871,7 @@ renewed() {   # renewed <fixture> <base>: closed with its branch, a new one open
 }
 fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$STUB" "$fx/$S/branch.yml"; EOUT="$(erun "$fx" --apply $S)"
 renewed "$fx" develop; eok "version 2, a sync left open on the trunk: replaced by one on develop" $?
-printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$STUB" "$fx/$S/branch.yml"; : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"
+printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$STUB2" "$fx/$S/branch.yml"; : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"
 grep -q 'stub=stale:pr-open ' <<< "$EOUT" && ! grep -qE '^pr (close|create)|contents/.* -X' "$fx/calls.log"; eok "...once it is there and current: left as it is" $?
 cp "$OLDSTUB" "$fx/$S/branch.yml"; : > "$fx/$S/close_fails"; : > "$fx/calls.log"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
 [ "$rc" -eq 1 ] && grep -q 'stub=error:close ' <<< "$EOUT" && ! grep -qE '^pr create|contents/.* -X' "$fx/calls.log"; eok "version 2, a sync behind that cannot be closed: an error, nothing written" $?
@@ -1883,7 +1884,7 @@ fx="$(efx $S private "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$
 mkdir "$fx/$S/develop"; printf '{"version": 1}' > "$fx/$S/develop/policy.json"; EOUT="$(erun "$fx" --apply $S)"
 grep -q 'stub=stale:pr-open ' <<< "$EOUT" && ! grep -q '^pr close' "$fx/calls.log"; eok "version 1, a sync its controller moved to develop: left there" $?
 RT=kodflow/runner-template; RTOPEN=https://github.com/$RT/pull/9; CROPEN=https://github.com/$RT/pull/10
-fx="$(v2fx $RT "$STUB")"; printf public > "$fx/$RT/visibility"; printf develop > "$fx/$RT/pr_base"
+fx="$(v2fx $RT "$STUB2")"; printf public > "$fx/$RT/visibility"; printf develop > "$fx/$RT/pr_base"
 printf '%s' "$RTOPEN" > "$fx/$RT/open_pr.rt"; printf '%s' "$CROPEN" > "$fx/$RT/open_pr.cr"; EOUT="$(erun "$fx" --apply $RT)"
 grep -q "^pr close $RTOPEN " "$fx/calls.log" && grep -q "^pr create --repo $RT --base develop --head chore/runner-template " "$fx/calls.log"; eok "version 2: a runner-template sync behind is replaced too" $?
 grep -q "^pr close $CROPEN " "$fx/calls.log" && grep -q "^pr create --repo $RT --base develop --head chore/coderabbit " "$fx/calls.log"; eok "...and so is a CodeRabbit one" $?
@@ -1893,7 +1894,7 @@ fx="$(efx $S private "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$
 ! grep -qE '^pr (close|create)' "$fx/calls.log" && grep -q -- 'contents/.* -X PUT' "$fx/calls.log"; eok "without a version 2: updated in place" $?
 fx="$(v2fx $S "$OLDSTUB")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; EOUT="$(erun "$fx" $S)"
 ! grep -qE '^pr (close|create)|-X ' "$fx/calls.log"; eok "...and a dry-run touches nothing" $?
-fx="$(v2fx kodflow/fresh "$STUB")"; EOUT="$(erun "$fx" --apply kodflow/fresh)"
+fx="$(v2fx kodflow/fresh "$STUB2")"; EOUT="$(erun "$fx" --apply kodflow/fresh)"
 grep -q '^pr create --repo kodflow/fresh --base develop --head chore/coderabbit' "$fx/calls.log"; eok "version 2: the CodeRabbit sync goes to develop too" $?
 fx="$(efx $S private "$OLDSTUB")"; mkdir "$fx/$S/develop"; printf '{"version": 1}' > "$fx/$S/develop/policy.json"; EOUT="$(erun "$fx" --apply $S)"
 grep -q "^pr create --repo $S --base main " "$fx/calls.log"; eok "version 1 on develop: the sync goes to the default branch, as before" $?
@@ -1905,6 +1906,29 @@ EOUT="$(erun "$fx" --apply kodflow/fresh)"; rc=$?
 [ "$rc" -eq 1 ] && grep -q 'coderabbit=error:stale-branch' <<< "$EOUT" && [ -e "$fx/kodflow/fresh/cr-branch-exists" ]; eok "chore/coderabbit that renames another file: kept, an error" $?
 fx="$(efx $S private "$OLDSTUB")"; mkdir "$fx/$S/develop"; printf '{"version": "2"}' > "$fx/$S/develop/policy.json"; EOUT="$(erun "$fx" --apply $S)"
 grep -q "^pr create --repo $S --base main " "$fx/calls.log"; eok "a version written as text is no version 2, as for the check" $?
+
+# The stub that moves a stray pull request to develop goes to these repositories
+# alone. The others keep theirs: no drift, no pull request.
+quiet() { ! grep -qE '^pr (close|create)|contents/.* -X' "$1/calls.log"; }
+fx="$(v2fx $S "$STUB")"; EOUT="$(erun "$fx" --apply $S)"
+grep -q 'stub=sync-created ' <<< "$EOUT" && cmp -s "$(put "$fx" $S)" "$STUB2"; eok "version 2, the stub of the others on develop: a sync brings the version 2 one" $?
+grep -q '^pr create .*stub/post-commit-v2.yml' <<< "$(tr '\n' ' ' < "$fx/calls.log" | sed 's/pr create/\n&/')"; eok "...and its body links that file" $?
+fx="$(v2fx supervizio/agent "$OLDSTUB")"; EOUT="$(erun "$fx" --apply supervizio/agent)"
+cmp -s "$(put "$fx" supervizio/agent)" <(sed 's|^    runs-on: ubuntu-latest$|    runs-on: supervizio-runner|' "$STUB2"); eok "...on its owner's runner when it is private" $?
+for v in none 1; do
+    fx="$(efx $S private "$STUB")"; [ $v = none ] || { mkdir "$fx/$S/develop"; printf '{"version": %s}' $v > "$fx/$S/develop/policy.json"; }
+    EOUT="$(erun "$fx" --apply $S)"
+    grep -q 'stub=present ' <<< "$EOUT" && quiet "$fx"; eok "policy $v: the stub it has is current, nothing opened, an enrolment pull request left alone" $?
+done
+fx="$(efx $S private "$STUB2")"; printf '%s' "$V2" > "$fx/$S/policy.json"; EOUT="$(erun "$fx" --apply $S)"
+grep -q 'stub=present ' <<< "$EOUT" && quiet "$fx"; eok "version 2 on the trunk, none on develop: the version 2 stub is current" $?
+fx="$(efx $S private "$STUB")"; printf '%s' "$V2" > "$fx/$S/policy.json"; EOUT="$(erun "$fx" --apply $S)"
+grep -q "^pr create --repo $S --base main " "$fx/calls.log" && cmp -s "$(put "$fx" $S)" "$STUB2"; eok "...and the other is replaced, on the trunk" $?
+fx="$(efx $S private "$STUB" policy_fails)"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
+[ "$rc" -eq 1 ] && grep -q 'flow policy unreadable' <<< "$EOUT" && quiet "$fx"; eok "the trunk's policy unreadable: an error, nothing written" $?
+# The enrolment pull request is merged: policy and stub reach develop together.
+fx="$(v2fx $S "$STUB2")"; printf '%s' "$OPEN" > "$fx/$S/open_pr"; cp "$STUB" "$fx/$S/branch.yml"; EOUT="$(erun "$fx" --apply $S)"
+grep -q 'stub=present:closed-obsolete ' <<< "$EOUT" && ! grep -q '^pr create' "$fx/calls.log"; eok "enrolled, a sync to the former stub still open: closed, not renewed" $?
 
 echo "== enforce: what could not be read is said =="
 fx="$(efx $S private "$STUB" view_fails)"; EOUT="$(erun "$fx" --apply $S)"; rc=$?
@@ -1936,13 +1960,17 @@ bok() {   # bok <name> <rc>
     if [ "$2" -eq 0 ]; then PASS=$((PASS+1)); printf '  ok   %s\n' "$1"
     else FAIL=$((FAIL+1)); printf '  FAIL %s\n' "$1"; fi
 }
-n="$(grep -cE '^      - uses: kodflow/post-commit/block-merge@[0-9a-f]{40}  # [0-9]{4}-[0-9]{2}-[0-9]{2}$' "$STUB")"
-bok "the stub pins block-merge to a full SHA, dated" $(( n == 1 ? 0 : 1 ))
-! grep -qE 'block-merge@(main|master|v[0-9])' "$STUB"; bok "...never to a branch or a tag" $?
-grep -qx '      - uses: kodflow/post-commit@main' "$STUB"; bok "the gate stays at @main" $?
+PINNED='^      - uses: kodflow/post-commit/block-merge@[0-9a-f]{40}  # [0-9]{4}-[0-9]{2}-[0-9]{2}$'
+cmp -s <(grep -vE "$PINNED" "$STUB") <(grep -vE "$PINNED" "$STUB2") && ! cmp -s "$STUB" "$STUB2"; bok "the two stubs differ on the pin alone" $?
+for f in "$STUB" "$STUB2"; do
+n="$(grep -cE "$PINNED" "$f")"
+bok "${f##*/} pins block-merge to a full SHA, dated" $(( n == 1 ? 0 : 1 ))
+! grep -qE 'block-merge@(main|master|v[0-9])' "$f"; bok "...never to a branch or a tag" $?
+grep -qx '      - uses: kodflow/post-commit@main' "$f"; bok "...and the gate stays at @main" $?
+done
 
 b="$(mktemp -d)"; mkdir -p "$b/scripts" "$b/stub" "$b/block-merge"
-cp "$ROOT/scripts/bump-block-merge.sh" "$b/scripts/"; cp "$STUB" "$b/stub/"
+cp "$ROOT/scripts/bump-block-merge.sh" "$b/scripts/"; cp "$STUB" "$STUB2" "$b/stub/"
 cp "$ROOT/block-merge/action.yml" "$b/block-merge/"
 git -C "$b" init -q; git -C "$b" config user.email t@t; git -C "$b" config user.name t
 git -C "$b" add -A; git -C "$b" commit -qm "chore: one"
@@ -1950,10 +1978,11 @@ echo "# two" >> "$b/block-merge/action.yml"; git -C "$b" commit -qam "fix: two"
 c2="$(git -C "$b" rev-parse HEAD)"
 echo "# unrelated" >> "$b/scripts/bump-block-merge.sh"; git -C "$b" commit -qam "chore: three"
 REF=HEAD bash "$b/scripts/bump-block-merge.sh" >/dev/null 2>&1; bok "bump runs" $?
-grep -qE "^      - uses: kodflow/post-commit/block-merge@$c2  # " "$b/stub/post-commit.yml"
+grep -qE "^      - uses: kodflow/post-commit/block-merge@$c2  # " "$b/stub/post-commit-v2.yml"
 bok "...pinning the last commit that touched block-merge/, not the tip" $?
-n="$(diff "$STUB" "$b/stub/post-commit.yml" | grep -c '^[<>]')"
+n="$(diff "$STUB2" "$b/stub/post-commit-v2.yml" | grep -c '^[<>]')"
 bok "...changing that line and no other" $(( n == 2 ? 0 : 1 ))
+cmp -s "$STUB" "$b/stub/post-commit.yml"; bok "...and not the stub of the repositories that are not enrolled" $?
 REF=HEAD bash "$b/scripts/bump-block-merge.sh" --check >/dev/null 2>&1; bok "--check after a bump: current" $?
 git -C "$b" commit -qam "ci: pin"
 echo "# four" >> "$b/block-merge/action.yml"; git -C "$b" commit -qam "fix: four"
@@ -1961,7 +1990,7 @@ REF=HEAD bash "$b/scripts/bump-block-merge.sh" --check >/dev/null 2>&1; bok "--c
 git -C "$b" switch -qc side; echo "# side" >> "$b/block-merge/action.yml"; git -C "$b" commit -qam "fix: side"
 side="$(git -C "$b" rev-parse HEAD)"; git -C "$b" switch -q -
 REF=HEAD bash "$b/scripts/bump-block-merge.sh" "$side" >/dev/null 2>&1; bok "a commit main does not contain is refused (rc 1)" $(( $? == 1 ? 0 : 1 ))
-grep -q "block-merge@$side" "$b/stub/post-commit.yml"; bok "...and not written" $(( $? == 0 ? 1 : 0 ))
+grep -q "block-merge@$side" "$b/stub/post-commit-v2.yml"; bok "...and not written" $(( $? == 0 ? 1 : 0 ))
 rm -rf "$b"
 
 echo "== runner-template pin =="

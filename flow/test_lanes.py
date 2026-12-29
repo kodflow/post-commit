@@ -36,7 +36,7 @@ def policy(**changes):
 def enrolled(**files):
     """The files of an enrolled repository, some replaced or, with None, removed."""
     found = {POLICY: policy(), QUICK: example("quick"), FULL: example("full"),
-             STUB: (ROOT / "stub/post-commit.yml").read_text(), "code.txt": "one\n"}
+             STUB: (ROOT / "stub/post-commit-v2.yml").read_text(), "code.txt": "one\n"}
     found.update(files)
     return {path: text for path, text in found.items() if text is not None}
 
