@@ -753,12 +753,21 @@ settle_sync() {   # settle_sync <owner/repo> <state> <pr-url>
         FLEET_ERRORS+=("$1: base of its sync unreadable"); return
     fi
     draft="${base##* }"; base="${base% *}"
+    if [ "$SYNC_BASE" = "$DEFAULT_BRANCH" ]; then
+        # Ready first: once it is moved, nothing would tell the next run.
+        if [ "$base" != "$SYNC_BASE" ]; then
+            { [ "$draft" != true ] || gh pr ready "$3" >/dev/null 2>&1; } \
+                && gh api "repos/$1/pulls/${3##*/}" -X PATCH -f base="$SYNC_BASE" >/dev/null 2>&1 \
+                || FLEET_ERRORS+=("$1: sync not moved to $SYNC_BASE")
+        fi
+        return
+    fi
     if [ "$base" != "$SYNC_BASE" ]; then
         { [ "$draft" = true ] || hold_sync "$3"; } && gh api "repos/$1/pulls/${3##*/}" -X PATCH -f base="$SYNC_BASE" >/dev/null 2>&1 \
             || { FLEET_ERRORS+=("$1: sync not moved to $SYNC_BASE"); return; }
         draft=true
     fi
-    [ "$draft" = true ] && [ "$SYNC_BASE" != "$DEFAULT_BRANCH" ] || return 0
+    [ "$draft" = true ] || return 0
     gh pr ready "$3" >/dev/null 2>&1 || FLEET_ERRORS+=("$1: sync not marked ready again")
 }
 
