@@ -8,7 +8,7 @@ policy, a deviation is a refusal. When only the pull request brings one, the
 repository is being enrolled and the same findings are warnings. Otherwise
 there is nothing to say.
 
-What is judged is what a merge would give, computed file by file: a branch cut
+What is judged is what a merge would give, as git computes it: a branch cut
 before the last change of develop is not blamed for the files it never touched.
 """
 
@@ -18,7 +18,6 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass, field
 
 if os.environ.get("LANES_YAML_DIR"):
@@ -26,7 +25,7 @@ if os.environ.get("LANES_YAML_DIR"):
 import yaml
 
 from flow_policy import (POLICY_PATH, PROMOTION_PREFIX, QUICK_JOB_MINUTES, STUB_WORKFLOW, exceptions,
-                         parse_policy_v2, policy_version, trunk_branch)
+                         parse_policy_v2, policy_version, trunk_branch, validate_policy)
 
 DEVELOP = "develop"
 WORKFLOWS = ".github/workflows/"
@@ -101,39 +100,27 @@ def tree_files(revision):
     return found
 
 
-def merged_files(base_rev, head_rev):
-    """{path: bytes}: these files as a merge of the head into the base leaves them."""
-    ancestor = git("merge-base", base_rev, head_rev, check=False)
-    before = tree_files(ancestor.decode().split()[0] if ancestor else None)
-    ours, theirs = tree_files(head_rev), tree_files(base_rev)
-    result = {}
-    for path in sorted(before.keys() | ours.keys() | theirs.keys()):
-        old, head, base = before.get(path), ours.get(path), theirs.get(path)
-        chosen = base if head == old else head
-        if chosen is None:
-            continue
-        if old and head and base and len({old, head, base}) == 3:
-            result[path] = merge_blobs(head, old, base)
-        else:
-            result[path] = blob_bytes(chosen)
-    return result
+def merge(base_rev, head_rev):
+    """(tree of GitHub's merge of the head into the base, {path: bytes} of the policy
+    and the workflows in it). In a conflict the head's file stands: GitHub does not
+    merge before the author has settled it, and this runs again then."""
+    done = subprocess.run(["git", "merge-tree", "--write-tree", "--allow-unrelated-histories", "--no-messages",
+                           "--name-only", "-z", base_rev, head_rev], capture_output=True)
+    if done.returncode not in (0, 1):
+        raise RuntimeError(f"git merge-tree: {done.stderr.decode(errors='replace').strip()}")
+    tree, *conflicts = done.stdout.decode(errors="replace").rstrip("\0").split("\0")
+    found = tree_files(tree)
+    if conflicts:
+        ours = tree_files(head_rev)
+        for path in conflicts:
+            found.pop(path, None)
+            if path in ours:
+                found[path] = ours[path]
+    return tree, {path: blob_bytes(blob) for path, blob in found.items()}
 
 
 def blob_bytes(blob):
     return git("cat-file", "blob", blob)
-
-
-def merge_blobs(head, old, base):
-    """Both sides changed the file. In a conflict the head's stands: GitHub does
-    not merge it before the author has settled it, and this runs again then."""
-    with tempfile.TemporaryDirectory() as folder:
-        paths = []
-        for name, blob in (("head", head), ("old", old), ("base", base)):
-            paths.append(os.path.join(folder, name))
-            with open(paths[-1], "wb") as handle:
-                handle.write(blob_bytes(blob))
-        merged = git("merge-file", "-p", *paths, check=False)
-    return blob_bytes(head) if merged is None else merged
 
 
 # --- branches -----------------------------------------------------------------
@@ -147,8 +134,7 @@ def check_source(pull, trunk, found):
         return
     found.move = pull.own
     found.add("trunk-source", f"`{trunk}` only takes a promotion, from a `promote/` branch of this repository. This pull "
-              f"request goes to `{DEVELOP}`: `gh pr edit {pull.number} --base {DEVELOP}` (done for you when the branch is "
-              f"in this repository), then `{pull.ready_command}` to start its checks.")
+              f"request goes to `{DEVELOP}`: `gh pr edit {pull.number} --base {DEVELOP}`, unless it is already there, then `{pull.ready_command}` to start its checks.")
 
 
 def check_trunk_commits(pull, trunk, found):
@@ -182,7 +168,7 @@ def check_new_commit(pull, policy, files, found):
     # Without quick there is no run to start again.
     if pull.base == DEVELOP and pull.action == "synchronize" and not pull.draft and "quick" in policy:
         # An exception may have it start on a push.
-        if exceptions(policy, "events", workflow=policy["quick"]) and starts_on_push(files.get(policy["quick"])):
+        if exceptions(policy, "events", workflow=policy["quick"]) and starts_on_push(files.get(policy["quick"]), pull.own):
             return
         found.add("new-commit", "a commit was pushed to a pull request already marked ready, and the quick CI does not "
                   f"start on a push. Mark it ready again: `{pull.ready_command}`.")
@@ -258,7 +244,8 @@ def check_events(policy, lane, path, document, branch, types, found):
         filters = [key for key in ("branches-ignore", "paths", "paths-ignore") if key in settings]
         if filters:
             wrong.append(f"{quoted(filters)} would leave its summary pending for ever")
-    if "pull_request_target" in declared and not excepted:
+    # On full, never: the guard of the first job lets that event through.
+    if "pull_request_target" in declared and (lane == "full" or not excepted):
         wrong.append("it starts on `pull_request_target`")
     if "push" in declared and not excepted and pushes_anywhere(declared["push"]):
         wrong.append("its `push` starts at each push of a pull request's branch: name the branches")
@@ -266,13 +253,15 @@ def check_events(policy, lane, path, document, branch, types, found):
         found.add("events", f"`{path}` ({lane}): " + "; ".join(wrong) + ".")
 
 
-def starts_on_push(raw):
-    """Whether a push to a pull request starts it, in so many words."""
+def starts_on_push(raw, own):
+    """Whether a push to a pull request starts it, in so many words. The push of a
+    fork starts nothing in this repository."""
     try:
-        settings = events(load_workflow(raw or b"")).get("pull_request", {})
+        declared = events(load_workflow(raw or b""))
     except Unreadable:
         return False
-    return "synchronize" in as_list(settings.get("types"))
+    return ("synchronize" in as_list(declared.get("pull_request", {}).get("types"))
+            or own and "push" in declared and not declared["push"])
 
 
 def pushes_anywhere(settings):
@@ -332,7 +321,7 @@ def timeout_problems(label, job, limit, excepted, files, callers):
         elif not re.fullmatch(r"[0-9]+(\.[0-9]+)?", written):
             yield label, f"has a `timeout-minutes` that is not a number: write one, {limit} at most."
         elif not 0 < float(written) <= limit:
-            yield label, (f"has `timeout-minutes: {written}`, above {limit}. Shorten it, move it to `full`, or declare a "
+            yield label, (f"has `timeout-minutes: {written}`: it must be above 0, and {limit} at most. Correct it, move it to `full`, or declare a "
                           "`timeout` exception with its reason.")
         return
     called = str(called)
@@ -386,9 +375,10 @@ PLAIN_ECHO = re.compile(r"""echo ("[^"$`\\]*"|'[^']*')( >&2)?""")
 
 def tampered(document):
     """Whether the workflow changes the shell of every step."""
-    shell = ((document.get("defaults") or {}).get("run") or {}).get("shell", "bash")
+    defaults = document.get("defaults") or {}
+    run = (defaults.get("run") or {}) if isinstance(defaults, dict) else None
     names = document.get("env") or {}
-    return (shell not in ("bash", "sh") or not isinstance(names, dict)
+    return (not isinstance(run, dict) or run.get("shell", "bash") not in ("bash", "sh") or not isinstance(names, dict)
             or any(name in ("ENV", "PATH", "SHELLOPTS") or name.startswith(("BASH", "LD_")) for name in names))
 
 
@@ -527,13 +517,32 @@ def declares_v2(raw):
     return re.search(rb'"version"\s*:\s*2(?![0-9.])', letters) is not None
 
 
+def leaves_version_2(raw, base_rev, tree):
+    """Whether the pull request only takes the repository off version 2.
+
+    It is the documented way back, and the one that no other rule may stop. It
+    leaves no policy, or a valid version 1, and changes nothing but the files of
+    the flow, so that no other change can pass with it.
+    """
+    if raw is not None:
+        try:
+            validate_policy(json.loads(raw))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return False
+    changed = git("diff", "--name-only", "--no-renames", "-z", base_rev, tree).decode(errors="replace").split("\0")
+    return all(path.startswith((".github/", ".coderabbit.")) for path in changed if path)
+
+
 def judge(pull):
     """(enrolled, findings). None when neither side holds a version 2 policy."""
     blob = tree_files(pull.base_rev).get(POLICY_PATH)
     base_raw = blob_bytes(blob) if blob else None
-    files = merged_files(pull.base_rev, pull.head_rev)
+    tree, files = merge(pull.base_rev, pull.head_rev)
     enrolled = declares_v2(base_raw)
     if not enrolled and not declares_v2(files.get(POLICY_PATH)):
+        return None
+    if not declares_v2(files.get(POLICY_PATH)) and leaves_version_2(files.get(POLICY_PATH), pull.base_rev, tree):
+        print("::warning::lanes: this pull request takes the repository off version 2. The lane rule lets it through.")
         return None
     found = Findings()
     policy, refused = read_policy(files.get(POLICY_PATH))

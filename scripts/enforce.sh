@@ -257,14 +257,18 @@ while [ $# -gt 0 ]; do
                 done
                 shift; continue
             fi
-            OWNER="$(gh api user --jq .login)"
-            mapfile -t ORGS < <(gh api user/orgs --jq '.[].login')
-            LISTED=("$OWNER" "${ORGS[@]}")
-            for o in "$OWNER" "${ORGS[@]}"; do
-                while IFS= read -r r; do TARGETS+=("$r"); done < <(
-                    gh repo list "$o" --limit 1000 --json nameWithOwner,isArchived,isFork,defaultBranchRef \
-                        --jq ".[] | select(.isArchived==false and ($AUDIT or (.isFork==false and .defaultBranchRef!=null))) | .nameWithOwner")
-            done ;;
+            # As above: a listing that fails is said, never read as an empty one.
+            OWNER="$(gh api user --jq .login)" || { echo "cannot tell whose repositories to list" >&2; exit 2; }
+            orgs="$(gh api --paginate user/orgs --jq '.[].login')" || { orgs=""; FLEET_ERRORS+=("organizations: list unreadable"); }
+            while IFS= read -r o; do
+                [ -n "$o" ] || continue
+                if ! listing="$(gh repo list "$o" --limit 1000 --json nameWithOwner,isArchived,isFork,defaultBranchRef \
+                        --jq ".[] | select(.isArchived==false and ($AUDIT or (.isFork==false and .defaultBranchRef!=null))) | .nameWithOwner")"; then
+                    FLEET_ERRORS+=("$o: repositories unreadable"); continue
+                fi
+                while IFS= read -r r; do [ -n "$r" ] && TARGETS+=("$r"); done <<< "$listing"
+                LISTED+=("$o")
+            done <<< "$OWNER"$'\n'"$orgs" ;;
         -*) echo "unknown option: $1" >&2; exit 2 ;;
         *) TARGETS+=("$1") ;;
     esac
@@ -536,14 +540,10 @@ ensure_stub() {   # -> sets STUB_STATE, PR_URL, STUB_NOTE
     # copy of the stub as it was when the PR was opened, and a stub that moved
     # since (kitsunium/sdk#345, which would have taken merge_group back out)
     # must not be left for someone to merge.
-    # --head matches a branch NAME, whoever's it is: a fork's pull request from
-    # its own chore/post-commit would come back too. Only one whose head is in
-    # this repository is ours to update or close.
     local pr_branch="" b lookup=ok
     for b in "$BRANCH" "${LEGACY_BRANCHES[@]}"; do
-        PR_URL="$(gh pr list --repo "$repo" --head "$b" --state open --json url,isCrossRepository \
-                    --jq '[.[] | select(.isCrossRepository | not)][0].url // empty' 2>/dev/null)" \
-            || { lookup=failed; PR_URL=""; break; }
+        find_sync "$repo" "$b" || { lookup=failed; PR_URL=""; break; }
+        PR_URL="$FOUND_PR"
         [ -n "$PR_URL" ] && { pr_branch="$b"; break; }
     done
 
@@ -574,11 +574,16 @@ ensure_stub() {   # -> sets STUB_STATE, PR_URL, STUB_NOTE
         onbranch="$(workflow_blob "$repo" "${STUB_PATH##*/}" "$target")"; rc=$?
         [ "$rc" -eq 2 ] && { STUB_STATE="error:read"; return; }
         [ "$verb" = sync ] && pending="stale:pr-" || pending="pr-open:"
-        if [ "$onbranch" = "$want_blob" ]; then
+        if [ "$onbranch" = "$want_blob" ] && ! misplaced; then
             [ "$verb" = sync ] && STUB_STATE="stale:pr-open" || STUB_STATE="pr-open"
             return
         fi
         if ! $APPLY; then STUB_STATE="${pending}would-update"; return; fi
+        if [ "$FLOW_VERSION" = 2 ] || misplaced; then
+            if [ -z "${3:-}" ] && close_replaced "$repo" "$PR_URL"; then ensure_stub "$repo" "$db" replaced
+            else STUB_STATE="error:close"; fi
+            return
+        fi
     else
         if ! $APPLY; then
             [ "$verb" = sync ] && STUB_STATE="stale:would-sync" || STUB_STATE="would-open-pr"
@@ -600,7 +605,6 @@ ensure_stub() {   # -> sets STUB_STATE, PR_URL, STUB_NOTE
     else
         title="ci: add the mandatory post-commit gate"
     fi
-    [ -z "$PR_URL" ] || hold_sync "$PR_URL" || { STUB_STATE="error:draft"; return; }
     out="$(gh api "repos/$repo/contents/$STUB_PATH" -X PUT -f message="$title" \
             -f content="$want_b64" -f branch="$target" "${args[@]}" 2>&1)" \
         || { STUB_STATE="error:put:${out:0:60}"; return; }
@@ -669,11 +673,8 @@ ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STAT
 
     # A failed lookup is not "no pull request": read as one, it would open a
     # second sync next to the first.
-    # Same-repository only, as for the gate's sync: --head matches a fork's
-    # branch of the same name too.
-    RT_PR="$(gh pr list --repo "$repo" --head "$RT_BRANCH" --state open --json url,isCrossRepository \
-               --jq '[.[] | select(.isCrossRepository | not)][0].url // empty' 2>/dev/null)" \
-        || { RT_STATE="error:pr-lookup"; RT_PR=""; return; }
+    find_sync "$repo" "$RT_BRANCH" || { RT_STATE="error:pr-lookup"; return; }
+    RT_PR="$FOUND_PR"
 
     if [ "${#drift[@]}" -eq 0 ]; then
         # Current on the default branch, and a sync still open: its branch
@@ -693,6 +694,7 @@ ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STAT
         return
     fi
 
+    if [ -n "$RT_PR" ] && misplaced; then replace_rt "$@"; return; fi
     if [ -z "$RT_PR" ]; then
         sha="$(gh api "repos/$repo/git/ref/heads/$db" --jq .object.sha 2>/dev/null)" || { RT_STATE="error:no-sha"; return; }
         gh api "repos/$repo/git/refs" -X POST -f ref="refs/heads/$RT_BRANCH" -f sha="$sha" >/dev/null 2>&1 \
@@ -707,7 +709,7 @@ ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STAT
         [ "$rc" -eq 2 ] && { RT_STATE="error:read:$name@$RT_BRANCH"; return; }
         [ "$onbranch" = "$want" ] && continue
         [ -n "$onbranch" ] && args=(-f "sha=$onbranch")
-        [ -z "$RT_PR" ] || hold_sync "$RT_PR" || { RT_STATE="error:draft"; return; }
+        if [ -n "$RT_PR" ] && [ "$FLOW_VERSION" = 2 ]; then replace_rt "$@"; return; fi
         out="$(gh api "repos/$repo/contents/.github/workflows/$name" -X PUT \
                 -f message="ci(runner-template): sync $name with the central stub" \
                 -f content="$(base64 -w0 < "$f")" -f branch="$RT_BRANCH" "${args[@]}" 2>&1)" \
@@ -725,50 +727,45 @@ ensure_rt_stubs() {   # ensure_rt_stubs <owner/repo> <default-branch> -> RT_STAT
 # develop holds a version 2 policy: the trunk then takes promotions only, and a
 # commit made there would have to be merged back. Everywhere else, the default
 # branch. A failed read is not "no policy": it could send a sync to the trunk.
-sync_branch() {   # sync_branch <owner/repo> <default-branch> -> SYNC_BASE, DEFAULT_BRANCH; rc 1 lookup failed
-    local json version
-    DEFAULT_BRANCH="$2"; SYNC_BASE="$2"
+sync_branch() {   # sync_branch <owner/repo> <default-branch> -> SYNC_BASE, FLOW_VERSION ("" without a policy); rc 1 lookup failed
+    local json
+    SYNC_BASE="$2"; FLOW_VERSION=""
     if json="$(gh api "repos/$1/contents/.github/flow-policy.json?ref=develop" 2>"$WORKDIR/sync-branch.err")"; then
-        version="$(printf '%s' "$json" | jq -r .content | base64 -d 2>/dev/null | jq -r .version 2>/dev/null)" || return 1
-        [ "$version" != 2 ] || SYNC_BASE=develop
+        FLOW_VERSION="$(printf '%s' "$json" | jq -r .content | base64 -d 2>/dev/null | jq -r .version 2>/dev/null)" || return 1
+        [ "$FLOW_VERSION" != 2 ] || SYNC_BASE=develop
         return 0
     fi
     grep -q 'HTTP 404' "$WORKDIR/sync-branch.err"
 }
 
-# Under version 2 the quick CI starts when a pull request is marked ready, neither
-# on a push nor on a change of base. So an open sync is made a draft before either
-# (hold_sync), and settle_sync marks it ready once both are done. A draft is thus
-# always unfinished work, whatever stopped the run, and the next run finishes it.
-# Elsewhere a sync is never a draft; one left on develop by a repository that went
-# back to version 1 still returns to the default branch.
-hold_sync() {   # hold_sync <pr-url>: rc 1 when it is not a draft: write nothing then
-    [ "$SYNC_BASE" = "$DEFAULT_BRANCH" ] || gh pr ready "$1" --undo >/dev/null 2>&1
+# The sync open on a branch of this repository. --head matches a branch NAME,
+# whoever's it is: a fork's pull request from a branch of the same name is not ours
+# to update or close.
+find_sync() {   # find_sync <owner/repo> <branch> -> FOUND_PR ("" when none), FOUND_BASE; rc 1 lookup failed
+    FOUND_PR=""; FOUND_BASE=""
+    FOUND_PR="$(gh pr list --repo "$1" --head "$2" --state open --json url,isCrossRepository,baseRefName \
+        --jq '[.[] | select(.isCrossRepository | not)][0] // empty | "\(.url) \(.baseRefName)"' 2>/dev/null)" || return 1
+    FOUND_BASE="${FOUND_PR##* }"; FOUND_PR="${FOUND_PR%% *}"
 }
-settle_sync() {   # settle_sync <owner/repo> <state> <pr-url>
-    local base draft
-    $APPLY && [ -n "$3" ] || return 0
-    case "$2" in error:*|*close*) return 0 ;; esac
-    if ! base="$(gh api "repos/$1/pulls/${3##*/}" --jq '"\(.base.ref) \(.draft)"' 2>/dev/null)"; then
-        FLEET_ERRORS+=("$1: base of its sync unreadable"); return
-    fi
-    draft="${base##* }"; base="${base% *}"
-    if [ "$SYNC_BASE" = "$DEFAULT_BRANCH" ]; then
-        # Ready first: once it is moved, nothing would tell the next run.
-        if [ "$base" != "$SYNC_BASE" ]; then
-            { [ "$draft" != true ] || gh pr ready "$3" >/dev/null 2>&1; } \
-                && gh api "repos/$1/pulls/${3##*/}" -X PATCH -f base="$SYNC_BASE" >/dev/null 2>&1 \
-                || FLEET_ERRORS+=("$1: sync not moved to $SYNC_BASE")
-        fi
-        return
-    fi
-    if [ "$base" != "$SYNC_BASE" ]; then
-        { [ "$draft" = true ] || hold_sync "$3"; } && gh api "repos/$1/pulls/${3##*/}" -X PATCH -f base="$SYNC_BASE" >/dev/null 2>&1 \
-            || { FLEET_ERRORS+=("$1: sync not moved to $SYNC_BASE"); return; }
-        draft=true
-    fi
-    [ "$draft" = true ] || return 0
-    gh pr ready "$3" >/dev/null 2>&1 || FLEET_ERRORS+=("$1: sync not marked ready again")
+
+# Opening a pull request starts the quick CI of a version 2 repository; a push or a
+# change of base does not. So a sync there is never touched: one that is behind, or
+# on another base than the one asked, is closed, and a new one opened. A run cut
+# short in between leaves no open sync, and the next one opens it.
+# On version 1, the controller moves a sync to develop and merges it there: that
+# base is left alone.
+misplaced() { [ "$FOUND_BASE" != "$SYNC_BASE" ] && [ "$FLOW_VERSION" != 1 ]; }   # of the last find_sync
+close_replaced() {   # close_replaced <owner/repo> <pr-url>
+    gh pr close "$2" --repo "$1" --delete-branch \
+        --comment "Replaced by kodflow/post-commit's enforce: a new pull request starts the checks that a push or a change of base does not." \
+        >/dev/null 2>&1
+}
+# One attempt: a closed sync that is still listed is an error, not a loop.
+replace_rt() {   # replace_rt <arguments of ensure_rt_stubs>
+    if [ -z "${3:-}" ] && close_replaced "$1" "$RT_PR"; then ensure_rt_stubs "$1" "$2" replaced; else RT_STATE="error:close"; fi
+}
+replace_cr() {   # replace_cr <arguments of ensure_coderabbit>
+    if [ -z "${3:-}" ] && close_replaced "$1" "$CR_PR"; then ensure_coderabbit "$1" "$2" replaced; else CR_STATE="error:close"; fi
 }
 
 # --- CodeRabbit ---------------------------------------------------------------
@@ -827,9 +824,8 @@ ensure_coderabbit() {   # ensure_coderabbit <owner/repo> <default-branch> -> CR_
     for f in .coderabbit.local.yaml .coderabbit.yaml; do [ -f "$d/plan/write/$f" ] && names+=("$f"); done
     while IFS= read -r f; do [ -n "$f" ] && del+=("$f"); done < "$d/plan/delete"
 
-    CR_PR="$(gh pr list --repo "$repo" --head "$CR_BRANCH" --state open --json url,isCrossRepository \
-               --jq '[.[] | select(.isCrossRepository | not)][0].url // empty' 2>/dev/null)" \
-        || { CR_STATE="error:pr-lookup"; CR_PR=""; return; }
+    find_sync "$repo" "$CR_BRANCH" || { CR_STATE="error:pr-lookup"; return; }
+    CR_PR="$FOUND_PR"
 
     if [ "$kind" = present ]; then
         if [ -z "$CR_PR" ]; then CR_STATE="present"; return; fi
@@ -846,11 +842,15 @@ ensure_coderabbit() {   # ensure_coderabbit <owner/repo> <default-branch> -> CR_
         return
     fi
 
+    if [ -n "$CR_PR" ] && misplaced; then replace_cr "$@"; return; fi
     if [ -z "$CR_PR" ]; then
-        # No sync open, so the branch must not exist: one that does was left
-        # behind by hand (enforce closes its own with --delete-branch) and may
-        # carry anything. It is never reused for a new pull request.
+        # No sync open, so the branch must not exist. One that does was left by a
+        # run cut short, or by a person, and may carry anything: it is made again
+        # when it changes nothing but the files of a sync, and kept otherwise.
         sha="$(gh api "repos/$repo/git/ref/heads/$db" --jq .object.sha 2>/dev/null)" || { CR_STATE="error:no-sha"; return; }
+        if gh api "repos/$repo/compare/$db...$CR_BRANCH" --jq '.files | map(.filename) - [".coderabbit.yaml", ".coderabbit.local.yaml", ".coderabbit.yml"] | length' 2>/dev/null | grep -qx 0; then
+            gh api "repos/$repo/git/refs/heads/$CR_BRANCH" -X DELETE >/dev/null 2>&1
+        fi
         if ! gh api "repos/$repo/git/refs" -X POST -f ref="refs/heads/$CR_BRANCH" -f sha="$sha" >/dev/null 2>&1; then
             if gh api "repos/$repo/git/refs/heads/$CR_BRANCH" >/dev/null 2>&1; then
                 CR_STATE="error:stale-branch"
@@ -873,7 +873,7 @@ ensure_coderabbit() {   # ensure_coderabbit <owner/repo> <default-branch> -> CR_
             .coderabbit.local.yaml) msg="ci(coderabbit): keep this repository's own settings in .coderabbit.local.yaml" ;;
             *) msg="ci(coderabbit): render .coderabbit.yaml from the central template" ;;
         esac
-        [ -z "$CR_PR" ] || hold_sync "$CR_PR" || { CR_STATE="error:draft"; return; }
+        if [ -n "$CR_PR" ] && [ "$FLOW_VERSION" = 2 ]; then replace_cr "$@"; return; fi
         out="$(gh api "repos/$repo/contents/$f" -X PUT -f message="$msg" \
                 -f content="$(base64 -w0 < "$d/plan/write/$f")" -f branch="$CR_BRANCH" "${args[@]}" 2>&1)" \
             || { CR_STATE="error:put:$f:${out:0:60}"; return; }
@@ -883,7 +883,7 @@ ensure_coderabbit() {   # ensure_coderabbit <owner/repo> <default-branch> -> CR_
         cr_get "$repo" "$f" "$CR_BRANCH" "$d/branch/$f"; rc=$?
         [ "$rc" -eq 2 ] && { CR_STATE="error:read:$f@$CR_BRANCH"; return; }
         [ "$rc" -eq 1 ] && continue
-        [ -z "$CR_PR" ] || hold_sync "$CR_PR" || { CR_STATE="error:draft"; return; }
+        if [ -n "$CR_PR" ] && [ "$FLOW_VERSION" = 2 ]; then replace_cr "$@"; return; fi
         out="$(gh api "repos/$repo/contents/$f" -X DELETE \
                 -f message="ci(coderabbit): drop $f, superseded by the rendered .coderabbit.yaml" \
                 -f sha="$(cat "$d/branch/$f.sha")" -f branch="$CR_BRANCH" 2>&1)" \
@@ -1274,20 +1274,31 @@ if $AUDIT; then
                 audit_error "$repo" "flow profile missing"
             fi
         fi
-        if gh api "repos/$repo/contents/$STUB_PATH?ref=$db" --jq .content >/dev/null 2>&1 \
-           || [ "$repo" = "$SELF_REPO" ]; then wf=yes; else wf=NO; fi
-        raw="$(gh api "repos/$repo/rulesets" 2>&1)"
-        if grep -q 'Upgrade to GitHub' <<< "$raw"; then
-            req="unavailable"; byp="-"
-            [ "$FLOW_STATE" = enrolled ] && FLOW_STATE="not-locked"
+        unread=""; wf=yes
+        if [ "$repo" != "$SELF_REPO" ]; then
+            workflow_blob "$repo" "${STUB_PATH##*/}" "$db" >/dev/null
+            case $? in 0) ;; 1) wf=NO ;; *) wf="-"; unread="gate workflow" ;; esac
+        fi
+        if ! raw="$(gh api "repos/$repo/rulesets" 2>&1)"; then
+            byp="-"
+            if grep -q 'Upgrade to GitHub' <<< "$raw"; then
+                req="unavailable"
+                [ "$FLOW_STATE" = enrolled ] && FLOW_STATE="not-locked"
+            else req="-"; unread="rulesets"; fi
         else
             id="$(printf '%s' "$raw" | jq -r --arg n "$RULESET_NAME" '.[]|select(.name==$n)|.id' 2>/dev/null | head -1)"
             if [ -z "$id" ]; then req=NO; byp="-"
             else
                 req=yes
-                byp="$(gh api "repos/$repo/rulesets/$id" --jq '[.bypass_actors[]?]|length' 2>/dev/null)"
-                [ "$byp" = "0" ] || byp="$byp BYPASSABLE"
+                if ! byp="$(gh api "repos/$repo/rulesets/$id" --jq '[.bypass_actors[]?]|length' 2>/dev/null)"; then
+                    byp="-"; unread="rulesets"
+                elif [ "$byp" != 0 ]; then byp="$byp BYPASSABLE"; fi
             fi
+        fi
+        # Neither enforced nor a gap: this run could not tell.
+        if [ -n "$unread" ]; then
+            total=$((total - 1)); audit_error "$repo" "$unread unreadable"
+            audit_row "$repo" "$vis" "$wf" "$req" "$byp" error:read; continue
         fi
         # Three outcomes, not two. A repository GitHub refuses a ruleset on is
         # not the same failure as one where nobody created it: the first is a
@@ -1312,7 +1323,7 @@ if $AUDIT; then
     exit $?
 fi
 
-ROWS=(); RT_ROWS=(); RT_SEEN=(); CR_ROWS=()
+ROWS=(); RT_ROWS=(); CR_ROWS=()
 for err in "${FLEET_ERRORS[@]}"; do
     ROWS+=("${err%%:*}/*"$'\t'"-"$'\t'"error:listing"$'\t'"-"$'\t'"")
 done
@@ -1322,13 +1333,16 @@ for repo in "${TARGETS[@]}"; do
         ROWS+=("$repo"$'\t'"-"$'\t'"error:no-token"$'\t'"-"$'\t'""); echo "$repo: no token for its owner"
         FLEET_ERRORS+=("$repo: no token for its owner"); continue
     fi
-    db="$(gh repo view "$repo" --json defaultBranchRef --jq '.defaultBranchRef.name // empty' 2>/dev/null)"
+    if ! db="$(gh repo view "$repo" --json defaultBranchRef --jq '.defaultBranchRef.name // empty' 2>/dev/null)"; then
+        ROWS+=("$repo"$'\t'"-"$'\t'"error:read"$'\t'"-"$'\t'""); echo "$repo: default branch unreadable"
+        FLEET_ERRORS+=("$repo: default branch unreadable"); continue
+    fi
     if [ -z "$db" ]; then
         ROWS+=("$repo"$'\t'"-"$'\t'"skip:empty"$'\t'"-"$'\t'""); echo "$repo: empty, skipped"
         # An empty runner-template exists: it is not "missing", and the stubs
         # need a first commit to land on, which is a person's to make.
         if [ "${repo#*/}" = "$RT_REPO" ] && [ -d "$RT_STUB_ROOT/${repo%%/*}" ]; then
-            RT_ROWS+=("$repo"$'\t'"skip:empty"$'\t'""); RT_SEEN+=("${repo%%/*}")
+            RT_ROWS+=("$repo"$'\t'"skip:empty"$'\t'"")
             printf '%-40s runner-template-stubs=%s\n' "$repo" "skip:empty"
         fi
         continue
@@ -1338,7 +1352,6 @@ for repo in "${TARGETS[@]}"; do
         FLEET_ERRORS+=("$repo: flow policy unreadable"); continue
     fi
     ensure_stub "$repo" "$SYNC_BASE"
-    settle_sync "$repo" "$STUB_STATE" "$PR_URL"
     # The ruleset goes on only once the stub is actually on the default
     # branch. Creating it first makes `post-commit` a required status that no
     # workflow reports yet, which blocks EVERY open pull request in the
@@ -1355,12 +1368,10 @@ for repo in "${TARGETS[@]}"; do
     case "$STUB_STATE" in error:*) FLEET_ERRORS+=("$repo: stub $STUB_STATE") ;; esac
     case "$RULE_STATE" in error:*) FLEET_ERRORS+=("$repo: ruleset $RULE_STATE") ;; esac
     ensure_rt_stubs "$repo" "$SYNC_BASE"
-    settle_sync "$repo" "$RT_STATE" "$RT_PR"
     if [ -n "$RT_STATE" ]; then
         RT_ROWS+=("$repo"$'\t'"$RT_STATE"$'\t'"$RT_PR")
         printf '%-40s runner-template-stubs=%s %s\n' "$repo" "$RT_STATE" "$RT_PR"
         case "$RT_STATE" in error:*) FLEET_ERRORS+=("$repo: runner-template stubs $RT_STATE") ;; esac
-        RT_SEEN+=("${repo%%/*}")
     fi
     if $FLOW; then
         flow_registry="$SCRIPT_DIR/../flow/projects.json"
@@ -1379,10 +1390,12 @@ for repo in "${TARGETS[@]}"; do
         fi
         # Of a promotion nobody finished, only this run would ever speak.
         overdue="$(python3 "$SCRIPT_DIR/../flow/promote.py" overdue "$repo" "$db")" \
-            || FLEET_ERRORS+=("${overdue:-$repo: open promotions unreadable}")
+            || case "$overdue" in
+                "$repo: "*) FLEET_ERRORS+=("$overdue") ;;
+                *) FLEET_ERRORS+=("$repo: open promotions unreadable") ;;
+            esac
     fi
     ensure_coderabbit "$repo" "$SYNC_BASE"
-    settle_sync "$repo" "$CR_STATE" "$CR_PR"
     if [ -n "$CR_STATE" ]; then
         CR_ROWS+=("$repo"$'\t'"$CR_STATE"$'\t'"$CR_PR"$'\t'"$CR_NOTE")
         printf '%-40s coderabbit=%s %s%s\n' "$repo" "$CR_STATE" "$CR_PR" "${CR_NOTE:+ [$CR_NOTE]}"
@@ -1401,7 +1414,7 @@ reveal
 if $ALL; then
     for o in ${LISTED[@]+"${LISTED[@]}"}; do
         [ -d "$RT_STUB_ROOT/$o" ] || continue
-        case " ${RT_SEEN[*]-} " in *" $o "*) continue ;; esac
+        case " ${TARGETS[*]} " in *" $o/$RT_REPO "*) continue ;; esac
         RT_ROWS+=("$o/$RT_REPO"$'\t'"missing"$'\t'"")
         echo "::warning::$o has runner-template stubs (stub/runner-template/$o) but no $o/$RT_REPO repository: create it (public, environment private-source on main)" >&2
         printf '%-40s runner-template-stubs=%s\n' "$o/$RT_REPO" "missing"

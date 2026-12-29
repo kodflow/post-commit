@@ -14,6 +14,7 @@ from pathlib import Path
 import yaml
 
 import lanes
+from test_flow_policy import example_policy
 
 ROOT = Path(__file__).resolve().parent.parent
 README = (ROOT / "flow/README.md").read_text()
@@ -159,6 +160,8 @@ class BranchTests(LaneCase):
         result = self.lanes(repo, "feat/x", "main")
         self.assertRefused(result, "trunk-source", says="gh pr ready --undo 7 && gh pr ready 7")
         self.assertEqual(result.report.splitlines()[0], lanes.MOVE_MARKER)
+        # Nothing moves a draft, or a pull request GitHub refuses to move.
+        self.assertNotIn("done for you", result.report)
 
     def test_a_promotion_from_a_fork_is_not_one_and_cannot_be_moved(self):
         repo = self.repository()
@@ -285,6 +288,24 @@ class WorkflowTests(LaneCase):
                 ("permissions:", "    paths: [src/**]\npermissions:", ["events"])):
             self.assertEqual(self.rules(**{QUICK: quick.replace(old, new, 1), POLICY: allowed}), expected, new)
 
+    def test_no_exception_starts_full_on_pull_request_target(self):
+        # The guard of its first job lets every event but pull_request through.
+        allowed = policy(exceptions=[{"rule": "events", "workflow": FULL, "reason": "why"}])
+        text = example("full").replace("permissions:", "  pull_request_target:\npermissions:")
+        self.assertEqual(self.rules(**{FULL: text, POLICY: allowed}), ["events"])
+
+    def test_a_push_event_that_starts_quick_by_exception_is_no_new_commit(self):
+        allowed = policy(exceptions=[{"rule": "events", "workflow": QUICK, "reason": "why"}])
+        for push, fork, green in (("  push:\n", False, True), ("  push:\n", True, False),
+                                  ("  push: {branches: ['release/**']}\n", False, False)):
+            with self.subTest(push, fork=fork), tempfile.TemporaryDirectory() as folder:
+                repo = Repository(folder, enrolled(**{
+                    POLICY: allowed, QUICK: example("quick").replace("permissions:", push + "permissions:")}))
+                repo.branch("feat/x", "develop")
+                result = self.lanes(repo, "feat/x", LANES_ACTION="synchronize",
+                                    LANES_HEAD_REPOSITORY="someone/name" if fork else REPO)
+                self.assertGreen(result) if green else self.assertRefused(result, "new-commit")
+
     def test_a_push_that_starts_quick_by_exception_is_no_new_commit(self):
         allowed = policy(exceptions=[{"rule": "events", "workflow": QUICK, "reason": "why"}])
         repo = self.repository(enrolled(**{
@@ -337,6 +358,7 @@ class WorkflowTests(LaneCase):
         self.change("has no `timeout-minutes`", "timeout", **{QUICK: quick.replace("    timeout-minutes: 15\n", "")})
         for value, expected in (("30", []), ("31", ["timeout"]), ("0", ["timeout"]), ("${{ vars.LIMIT }}", ["timeout"])):
             self.assertEqual(self.rules(**{QUICK: quick.replace("minutes: 15", f"minutes: {value}")}), expected, value)
+        self.assertIn("must be above 0", self.judged(**{QUICK: quick.replace("minutes: 15", "minutes: 0")})[0][1])
         allowed = policy(exceptions=[{"rule": "timeout", "job": "test", "minutes": 35, "reason": "26 at most"}])
         for value, expected in (("35", []), ("36", ["timeout"])):
             text = quick.replace("minutes: 15", f"minutes: {value}")
@@ -404,7 +426,8 @@ class WorkflowTests(LaneCase):
                          (step, "      - run: echo BASH_ENV=x >> $GITHUB_ENV\n" + step),
                          ("  promotion:\n", "  promotion:\n    env: {SHELLOPTS: noexec}\n"),
                          ("jobs:\n", "env: {BASH_ENV: ./x}\njobs:\n"),
-                         ("jobs:\n", "defaults: {run: {shell: 'true {0}'}}\njobs:\n")):
+                         ("jobs:\n", "defaults: {run: {shell: 'true {0}'}}\njobs:\n"),
+                         ("jobs:\n", "defaults: bash\njobs:\n"), ("jobs:\n", "defaults: {run: bash}\njobs:\n")):
             self.assertEqual(self.rules(**{FULL: full.replace(old, new, 1)}), ["full-guard"], new)
         self.assertEqual(self.rules(**{FULL: full.replace("jobs:\n", "env: {GOFLAGS: x}\njobs:\n")}), [])
 
@@ -442,12 +465,33 @@ class PolicyTests(LaneCase):
     def test_the_policy_of_the_pull_request_is_validated(self):
         self.change("unknown policy key: colour", "policy", **{POLICY: policy(colour="red")})
 
-    def test_a_policy_cannot_be_removed_or_taken_back_to_version_1(self):
-        self.change("it is absent", "policy", **{POLICY: None})
-        with tempfile.TemporaryDirectory() as folder:
-            repo = Repository(folder, enrolled())
-            repo.branch("feat/x", "develop", {POLICY: '{"version": 1}'})
-            self.assertRefused(self.lanes(repo, "feat/x"), "policy", says="version must be 2")
+    V1 = json.dumps(example_policy())
+
+    def test_the_way_back_passes_on_both_branches(self):
+        for left in (None, self.V1):
+            for base in ("develop", "main"):
+                with self.subTest(base, removed=left is None), tempfile.TemporaryDirectory() as folder:
+                    repo = Repository(folder, enrolled(**{".coderabbit.yaml": "a: 1\n"}))
+                    repo.branch("chore/back", base, {POLICY: left, QUICK: None, FULL: "on: push\njobs: {a: {runs-on: x}}\n",
+                                                     ".github/old/ci.yml": "x\n", ".coderabbit.yaml": None})
+                    result = self.lanes(repo, "chore/back", base, LANES_ACTION="synchronize")
+                    self.assertEqual((result.code, result.report), (0, "## post-commit\n"), result.output)
+                    self.assertIn("::warning::lanes: this pull request takes the repository off version 2", result.output)
+
+    def test_the_way_back_carries_nothing_else(self):
+        for left, extra in ((None, "code.txt"), (self.V1, "code.txt"), (None, "x/.github/ci.yml"), (None, ".coderabbit/x")):
+            with self.subTest(extra), tempfile.TemporaryDirectory() as folder:
+                repo = Repository(folder, enrolled())
+                repo.branch("chore/back", "develop", {POLICY: left, extra: "two\n"})
+                self.assertRefused(self.lanes(repo, "chore/back"), "policy")
+                self.assertRefused(self.lanes(repo, "chore/back", "main"), "policy", "trunk-source")
+
+    def test_the_way_back_leaves_a_valid_policy_or_none(self):
+        for left in ('{"version": 1}', '{"version": 3}', "{", "[]"):
+            with self.subTest(left), tempfile.TemporaryDirectory() as folder:
+                repo = Repository(folder, enrolled())
+                repo.branch("chore/back", "develop", {POLICY: left})
+                self.assertRefused(self.lanes(repo, "chore/back"), "policy")
 
     def test_a_broken_policy_on_the_base_does_not_read_as_none(self):
         repo = self.repository(enrolled(**{POLICY: '{"version": 2,'}))
@@ -484,6 +528,21 @@ class PolicyTests(LaneCase):
         repo.git("switch", "-q", "develop")
         repo.commit({QUICK: "# top\n" + example("quick")})
         self.assertGreen(self.lanes(repo, "feat/x"))
+
+    def test_a_workflow_renamed_on_develop_is_judged_as_merged(self):
+        repo = self.repository()
+        repo.branch("feat/x", "develop", {QUICK: example("quick").replace("make test", "make check")})
+        repo.git("switch", "-q", "develop")
+        fast = ".github/workflows/fast.yml"
+        repo.commit({QUICK: None, fast: example("quick"), POLICY: policy(quick=fast)})
+        self.assertGreen(self.lanes(repo, "feat/x"))
+
+    def test_in_a_conflict_the_head_stands(self):
+        repo = self.repository()
+        repo.branch("feat/x", "develop", {QUICK: example("quick").replace("minutes: 15", "minutes: 45"), "code.txt": "two\n"})
+        repo.git("switch", "-q", "develop")
+        repo.commit({QUICK: example("quick").replace("minutes: 15", "minutes: 20"), "code.txt": "three\n"})
+        self.assertRefused(self.lanes(repo, "feat/x"), "timeout", says="timeout-minutes: 45")
 
 
 class NoChangeTests(LaneCase):

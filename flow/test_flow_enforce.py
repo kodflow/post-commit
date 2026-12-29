@@ -28,7 +28,7 @@ esac
 if [ "$1" = -c ] || [ "$2" = check-policy ]; then exit 0; fi
 printf '%s\\n' "$*" >> "$FLOW_LOG"
 case "$1" in
-  */flow/promote.py) [ -z "$OVERDUE" ] || { echo "$3: open for more than a day"; exit 1; } ;;
+  */flow/promote.py) [ -z "$OVERDUE" ] || { echo "$OVERDUE"; exit 1; } ;;
   */flow/*) exit "$FLOW_RESULT" ;;
   *coderabbit.py) echo present > "${10}/kind"; : > "${10}/note"; : > "${10}/delete" ;;
 esac
@@ -56,9 +56,16 @@ esac
                     passed = subprocess.run(command, env=env, capture_output=True, text=True)
                     self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
             late = subprocess.run(["bash", str(SCRIPT), "--apply", "--flow", "kodflow/post-commit"],
-                                  env=env | {"OVERDUE": "1"}, capture_output=True, text=True)
+                                  env=env | {"OVERDUE": "kodflow/post-commit: open for more than a day"},
+                                  capture_output=True, text=True)
             self.assertEqual(late.returncode, 1, late.stdout + late.stderr)
             self.assertIn("  kodflow/post-commit: open for more than a day", late.stdout)
+            # An error of its own names no repository: the run says which one.
+            broken = subprocess.run(["bash", str(SCRIPT), "--apply", "--flow", "kodflow/post-commit"],
+                                    env=env | {"OVERDUE": "::error::unexpected ValueError"}, capture_output=True, text=True)
+            self.assertEqual(broken.returncode, 1, broken.stdout + broken.stderr)
+            self.assertIn("  kodflow/post-commit: open promotions unreadable", broken.stdout)
+            self.assertNotIn("::error::", broken.stdout)
 
     def test_a_version_2_policy_needs_no_profile(self):
         with tempfile.TemporaryDirectory() as directory:
