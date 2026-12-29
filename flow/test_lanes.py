@@ -14,7 +14,6 @@ from pathlib import Path
 import yaml
 
 import lanes
-from test_flow_policy import example_policy
 
 ROOT = Path(__file__).resolve().parent.parent
 README = (ROOT / "flow/README.md").read_text()
@@ -465,33 +464,12 @@ class PolicyTests(LaneCase):
     def test_the_policy_of_the_pull_request_is_validated(self):
         self.change("unknown policy key: colour", "policy", **{POLICY: policy(colour="red")})
 
-    V1 = json.dumps(example_policy())
-
-    def test_the_way_back_passes_on_both_branches(self):
-        for left in (None, self.V1):
-            for base in ("develop", "main"):
-                with self.subTest(base, removed=left is None), tempfile.TemporaryDirectory() as folder:
-                    repo = Repository(folder, enrolled(**{".coderabbit.yaml": "a: 1\n"}))
-                    repo.branch("chore/back", base, {POLICY: left, QUICK: None, FULL: "on: push\njobs: {a: {runs-on: x}}\n",
-                                                     ".github/old/ci.yml": "x\n", ".coderabbit.yaml": None})
-                    result = self.lanes(repo, "chore/back", base, LANES_ACTION="synchronize")
-                    self.assertEqual((result.code, result.report), (0, "## post-commit\n"), result.output)
-                    self.assertIn("::warning::lanes: this pull request takes the repository off version 2", result.output)
-
-    def test_the_way_back_carries_nothing_else(self):
-        for left, extra in ((None, "code.txt"), (self.V1, "code.txt"), (None, "x/.github/ci.yml"), (None, ".coderabbit/x")):
-            with self.subTest(extra), tempfile.TemporaryDirectory() as folder:
-                repo = Repository(folder, enrolled())
-                repo.branch("chore/back", "develop", {POLICY: left, extra: "two\n"})
-                self.assertRefused(self.lanes(repo, "chore/back"), "policy")
-                self.assertRefused(self.lanes(repo, "chore/back", "main"), "policy", "trunk-source")
-
-    def test_the_way_back_leaves_a_valid_policy_or_none(self):
-        for left in ('{"version": 1}', '{"version": 3}', "{", "[]"):
-            with self.subTest(left), tempfile.TemporaryDirectory() as folder:
-                repo = Repository(folder, enrolled())
-                repo.branch("chore/back", "develop", {POLICY: left})
-                self.assertRefused(self.lanes(repo, "chore/back"), "policy")
+    def test_a_policy_cannot_be_removed_or_taken_back_to_version_1(self):
+        self.change("it is absent", "policy", **{POLICY: None})
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Repository(folder, enrolled())
+            repo.branch("feat/x", "develop", {POLICY: '{"version": 1}'})
+            self.assertRefused(self.lanes(repo, "feat/x"), "policy", says="version must be 2")
 
     def test_a_broken_policy_on_the_base_does_not_read_as_none(self):
         repo = self.repository(enrolled(**{POLICY: '{"version": 2,'}))

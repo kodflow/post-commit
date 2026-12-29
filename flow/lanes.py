@@ -25,7 +25,7 @@ if os.environ.get("LANES_YAML_DIR"):
 import yaml
 
 from flow_policy import (POLICY_PATH, PROMOTION_PREFIX, QUICK_JOB_MINUTES, STUB_WORKFLOW, exceptions,
-                         parse_policy_v2, policy_version, trunk_branch, validate_policy)
+                         parse_policy_v2, policy_version, trunk_branch)
 
 DEVELOP = "develop"
 WORKFLOWS = ".github/workflows/"
@@ -100,10 +100,10 @@ def tree_files(revision):
     return found
 
 
-def merge(base_rev, head_rev):
-    """(tree of GitHub's merge of the head into the base, {path: bytes} of the policy
-    and the workflows in it). In a conflict the head's file stands: GitHub does not
-    merge before the author has settled it, and this runs again then."""
+def merged_files(base_rev, head_rev):
+    """{path: bytes}: these files as GitHub's merge of the head into the base leaves
+    them. In a conflict the head's stands: GitHub does not merge before the author
+    has settled it, and this runs again then."""
     done = subprocess.run(["git", "merge-tree", "--write-tree", "--allow-unrelated-histories", "--no-messages",
                            "--name-only", "-z", base_rev, head_rev], capture_output=True)
     if done.returncode not in (0, 1):
@@ -116,7 +116,7 @@ def merge(base_rev, head_rev):
             found.pop(path, None)
             if path in ours:
                 found[path] = ours[path]
-    return tree, {path: blob_bytes(blob) for path, blob in found.items()}
+    return {path: blob_bytes(blob) for path, blob in found.items()}
 
 
 def blob_bytes(blob):
@@ -517,32 +517,13 @@ def declares_v2(raw):
     return re.search(rb'"version"\s*:\s*2(?![0-9.])', letters) is not None
 
 
-def leaves_version_2(raw, base_rev, tree):
-    """Whether the pull request only takes the repository off version 2.
-
-    It is the documented way back, and the one that no other rule may stop. It
-    leaves no policy, or a valid version 1, and changes nothing but the files of
-    the flow, so that no other change can pass with it.
-    """
-    if raw is not None:
-        try:
-            validate_policy(json.loads(raw))
-        except (ValueError, KeyError, TypeError, AttributeError):
-            return False
-    changed = git("diff", "--name-only", "--no-renames", "-z", base_rev, tree).decode(errors="replace").split("\0")
-    return all(path.startswith((".github/", ".coderabbit.")) for path in changed if path)
-
-
 def judge(pull):
     """(enrolled, findings). None when neither side holds a version 2 policy."""
     blob = tree_files(pull.base_rev).get(POLICY_PATH)
     base_raw = blob_bytes(blob) if blob else None
-    tree, files = merge(pull.base_rev, pull.head_rev)
+    files = merged_files(pull.base_rev, pull.head_rev)
     enrolled = declares_v2(base_raw)
     if not enrolled and not declares_v2(files.get(POLICY_PATH)):
-        return None
-    if not declares_v2(files.get(POLICY_PATH)) and leaves_version_2(files.get(POLICY_PATH), pull.base_rev, tree):
-        print("::warning::lanes: this pull request takes the repository off version 2. The lane rule lets it through.")
         return None
     found = Findings()
     policy, refused = read_policy(files.get(POLICY_PATH))
