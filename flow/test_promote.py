@@ -19,7 +19,7 @@ import promote
 from flow_api import APIError, GitHub
 from flow_controller import blob_sha
 from promote import Promoter, Stop, main, overdue
-from promotion import BOT_LOGIN, branch_name
+from promotion import BOT_LOGIN, SCAN_CHECK, branch_name
 from test_flow_policy_v2 import FULL, QUICK, policy_v2
 
 GATE = ".github/workflows/post-commit.yml"
@@ -50,6 +50,7 @@ class FakeGitHub:
         self.pulls, self.runs, self.jobs = {}, [], {}
         self.comments, self.statuses, self.events, self.on_sleep = {}, {}, {}, []
         self.messages = {}
+        self.checks = {}
         self.locked, self.policy = True, policy_v2()
         base = self.commit("m0", policy=self.policy)
         self.refs = {"main": base, "develop": base}
@@ -163,6 +164,7 @@ class FakeGitHub:
                     "message": self.messages.get(commit, "feat: change"),
                     "parents": [{"sha": item} for item in self.commits[commit]["parents"]], "tree": {"sha": "tree"}}),
                 (r"GET commits/(\w+)/statuses", lambda commit: self.statuses.get(commit, [])),
+                (r"GET commits/(\w+)/check-runs", lambda commit: {"check_runs": self.checks.get(commit, [])}),
                 (r"POST statuses/(\w+)", lambda commit: self.post_status(commit, payload)),
                 (r"GET pulls", lambda: self.list_pulls(query)),
                 (r"POST pulls", lambda: self.open(payload)),
@@ -1011,6 +1013,50 @@ class SkippedCommitTests(PromoteCase):
                 body, = self.api.said(number)
                 self.assertIn("full-not-started", body)
                 self.assertEqual("`[skip ci]`" in body, named)
+
+
+class SecretScanTests(PromoteCase):
+    def scan(self, number, conclusion, status="completed"):
+        self.api.checks[self.api.pulls[number]["head"]["sha"]] = [{
+            "name": SCAN_CHECK, "status": status, "conclusion": conclusion, "app": {"slug": "gitguardian"},
+            "html_url": "https://github.test/scan/1"}]
+
+    def test_the_red_comment_says_to_revoke_and_not_to_run_again(self):
+        number = self.api.promotion()
+        self.api.prove()
+        self.scan(number, "failure")
+        self.assertEqual(self.follow(number), 1)
+        body, = self.api.said(number)
+        self.assertIn(f"- [`{SCAN_CHECK}`](https://github.test/scan/1): failure", body)
+        self.assertIn("revoke", body)
+        self.assertIn("Running the jobs again does not clear it", body)
+        self.assertNotIn("If a machine failed", body)
+        self.assertEqual(self.api.writes("PUT .*"), [])
+
+    def test_a_red_job_beside_it_keeps_the_advice_on_machines(self):
+        number = self.api.promotion()
+        self.api.prove(**{"ci-main": "failure"})
+        self.scan(number, "failure")
+        self.follow(number)
+        body, = self.api.said(number)
+        self.assertIn("revoke", body)
+        self.assertIn("If a machine failed", body)
+
+    def test_a_scanner_that_never_answers_is_refused_after_half_an_hour(self):
+        number = self.api.promotion()
+        self.api.prove()
+        self.scan(number, None, "queued")
+        start = self.api.now
+        self.assertEqual(self.follow(number), 1)
+        self.assertGreaterEqual(self.api.now - start, promote.STARTED_WITHIN)
+        self.assertLess(self.api.now - start, promote.STARTED_WITHIN + timedelta(minutes=2))
+        body, = self.api.said(number)
+        self.assertIn(f"scan-not-concluded: {SCAN_CHECK}", body)
+        self.assertEqual(self.api.writes("PUT .*"), [])
+
+    def test_both_tokens_may_read_the_checks(self):
+        workflow = (Path(promote.__file__).parent.parent / ".github/workflows/promote.yml").read_text()
+        self.assertEqual(workflow.count("permission-checks: read"), 2)
 
 
 class CommandTests(unittest.TestCase):

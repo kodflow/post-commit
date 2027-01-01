@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from flow_api import APIError
 from flow_controller import blob_sha
-from promotion import (BOT_LOGIN, MERGED, READY, RED, REFUSED, WAITING, branch_name, changed_ci_files, judge,
+from promotion import (BOT_LOGIN, SCAN_CHECK, MERGED, READY, RED, REFUSED, WAITING, branch_name, changed_ci_files, judge,
                        main, on_version_2, settle)
 from test_flow_policy import example_policy
 from test_flow_policy_v2 import FULL, QUICK, policy_v2
@@ -41,6 +41,7 @@ class FakeGitHub:
         self.jobs = {1: [self.job("ci-main"), self.job("test")], 2: [self.job("post-commit"),
                                                                       self.job("block-merge", "skipped")]}
         self.statuses, self.writes = [], []
+        self.checks = []
         self.merge_answer = {"merged": True, "sha": "m"}
         self.locked, self.on_trunk = True, set()
         self.pr["merge_commit_sha"] = TRIAL
@@ -70,6 +71,11 @@ class FakeGitHub:
             return self.events
         if endpoint == f"repos/a/b/commits/{HEAD}/statuses":
             return self.statuses
+        if endpoint == f"repos/a/b/commits/{HEAD}/check-runs":
+            assert (field, parameters) == ("check_runs", {"check_name": SCAN_CHECK})
+            if isinstance(self.checks, Exception):
+                raise self.checks
+            return self.checks
         raise AssertionError("unexpected read " + endpoint)
 
     def request(self, method, endpoint, payload=None):
@@ -196,6 +202,51 @@ class SourceTests(PromotionCase):
         self.api = FakeGitHub()
         self.api.pr["mergeable"] = False
         self.verdict(REFUSED, "merge-conflict")
+
+
+def scan(conclusion="success", status="completed", app="gitguardian"):
+    return {"name": SCAN_CHECK, "status": status, "conclusion": conclusion, "app": {"slug": app},
+            "html_url": "https://github.test/scan/1"}
+
+
+class SecretScanTests(PromotionCase):
+    """The check run of the secret scanner, another App, on the promoted commit."""
+
+    def test_a_red_scan_makes_the_promotion_red(self):
+        for conclusion in ("failure", "timed_out", "cancelled", "action_required"):
+            with self.subTest(conclusion=conclusion):
+                self.api = FakeGitHub()
+                self.api.checks = [scan(conclusion)]
+                self.verdict(RED, f"check-{conclusion.replace('_', '-')}: {SCAN_CHECK}")
+
+    def test_one_red_among_several_is_enough(self):
+        self.api.checks = [scan(), scan("failure")]
+        self.verdict(RED, f"check-failure: {SCAN_CHECK}")
+
+    def test_a_scan_still_going_on_is_waited_for(self):
+        for status in ("queued", "in_progress"):
+            with self.subTest(status=status):
+                self.api = FakeGitHub()
+                self.api.checks = [scan(None, status)]
+                self.verdict(WAITING, f"scan-not-concluded: {SCAN_CHECK}")
+
+    def test_a_green_neutral_skipped_or_absent_scan_says_nothing(self):
+        for checks in ([], [scan("success")], [scan("neutral")], [scan("skipped")],
+                       # Another App under the same name is not the scanner.
+                       [scan("failure", app="github-actions")]):
+            with self.subTest(checks=checks):
+                self.api = FakeGitHub()
+                self.api.checks = checks
+                self.verdict(READY)
+
+    def test_an_error_of_github_is_not_an_absence(self):
+        for error in (APIError("x", 403, message="Resource not accessible by integration"), APIError("x", 404), OSError()):
+            with self.subTest(error=error):
+                self.api = FakeGitHub()
+                self.api.checks = error
+                with self.assertRaises(type(error)):
+                    settle(self.api, "a/b", 7)
+                self.assertEqual(self.api.writes, [])
 
 
 class CheckTests(PromotionCase):

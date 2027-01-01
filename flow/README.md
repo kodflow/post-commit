@@ -416,6 +416,22 @@ follows: it never opens nor closes a promotion. When the checks have not started
 30 minutes after the last opening, the promotion counts as refused; a run that waits
 for a machine has started.
 
+### The secret scanner
+
+GitGuardian is another App: its check run `GitGuardian Security Checks` on the
+promoted commit is read beside the jobs, and counts only when that App made it.
+Red (failure, timed out, cancelled, action required) makes the promotion red;
+queued or in progress is waited for, and is refused once the runs are over and 30
+minutes have passed since the last opening; success, neutral, skipped or no such
+check run says nothing, since not every repository has the App. A check run that
+appears after the merge is not seen. An error of GitHub stops the run: it is not
+an absence. A secret it found must be revoked; running the jobs again does not
+clear it.
+
+The App needs the repository permission `Checks: Read-only`, accepted on each
+installation. Without it, `promote.yml` gets no token for the target and no
+promotion starts.
+
 ### A quick run GitHub no longer keeps
 
 GitHub deletes runs and their jobs after the retention set for them, so step 4
@@ -466,6 +482,7 @@ been open for more than a day, on a fork excepted.
 | `workflows: write` | a branch or a merge that carries changed workflow files |
 | `pull-requests: write` | opening, closing, commenting |
 | `actions: read` | runs and jobs |
+| `checks: read` | the secret scanner's check run |
 | `statuses: write` | `flow-promotion` |
 | `administration: write` | the rules of step 5; only in the token of steps 1 to 7 |
 
@@ -513,7 +530,7 @@ a merge is reported even when a later step fails.
 
 - **develop**: `mergeable` is ignored; the merge-tree against develop decides.
   Required checks are read from statuses and from the Actions jobs of the
-  head's `pull_request` runs (the App has no Checks: read), the qualification
+  head's `pull_request` runs (the controller's token has no Checks: read), the qualification
   workflow excluded. A job name two workflows report, a context pinned to
   another App, or a 403 is `required-checks-unreadable`: nothing is merged.
 - **main**: a promotion keeps `mergeable` and `base-changed`; afterwards
