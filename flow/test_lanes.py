@@ -166,6 +166,31 @@ class BranchTests(LaneCase):
         # Nothing moves a draft, or a pull request GitHub refuses to move.
         self.assertNotIn("done for you", result.report)
 
+    def test_without_develop_the_only_finding_is_how_to_create_it(self):
+        for trunk in ("main", "master"):
+            with self.subTest(trunk=trunk):
+                self.setUp()
+                full = example("full").replace("[main]", f"[{trunk}]")
+                repo = self.repository(enrolled(**{FULL: full}) if trunk == "main" else
+                                       enrolled(**{FULL: full, POLICY: policy(trunk=trunk)}))
+                if trunk != "main":
+                    repo.git("branch", "-m", "main", trunk)
+                repo.git("branch", "-D", "develop")
+                repo.branch("feat/x", trunk)
+                result = self.lanes(repo, "feat/x", trunk)
+                command = f"git fetch origin {trunk} && git push origin FETCH_HEAD:refs/heads/develop"
+                self.assertRefused(result, "trunk-commit", says=f"`{command}`")
+                self.assertNotIn(lanes.MOVE_MARKER, result.report)
+                self.assertNotIn("--base develop", result.report)
+                # The command does what it says, also where a fetch writes no origin/<trunk>.
+                single = self.folder / "single"
+                subprocess.run(["git", "clone", "-q", "--no-local", "--single-branch", "--branch", "feat/x",
+                                str(repo.path), str(single)], env=CLEAN, check=True)
+                for clone in (repo.checkout("feat/x"), single):
+                    subprocess.run(["sh", "-c", command], cwd=clone, env=CLEAN, check=True, capture_output=True)
+                    self.assertEqual(repo.git("rev-parse", "develop"), repo.git("rev-parse", trunk))
+                    repo.git("branch", "-D", "develop")
+
     def test_a_promotion_from_a_fork_is_not_one_and_cannot_be_moved(self):
         repo = self.repository()
         repo.branch("promote/0123456789ab", "main")
