@@ -388,7 +388,7 @@ repositories included.
 | 1 | The person is an administrator of the target, or nothing is done and the run in progress goes on. So is whoever runs an old run again | The App opened the pull request it was given as a promotion, or the run stops |
 | 2 | A red left on the trunk by the last promotion, or by one merged in the last 24 hours, is reported, if it was not | |
 | 3 | An open promotion, neither red nor refused, is followed | |
-| 4 | `develop` holds a valid version 2 policy, is ahead of the trunk, and its last pull request has a green `ci-develop` when the policy names `quick` | |
+| 4 | `develop` holds a valid version 2 policy, is ahead of the trunk, and its last pull request has a green `ci-develop` when the policy names `quick`, or [nothing of it is left](#a-quick-run-github-no-longer-keeps) | |
 | 5 | First promotion: the former rules are saved on the pull request that brought the policy to `develop`, and replaced. Later ones: the rules are brought in line with the policy of the trunk. A rule only a person can lift stops the command | |
 | 6 | A red or refused promotion is closed, its branch deleted | |
 | 7 | `promote/<12 characters>` is created at the tip of `develop`, and the App opens the pull request | |
@@ -405,6 +405,24 @@ number of the pull request, since the App's token lasts an hour. That run only
 follows: it never opens nor closes a promotion. When the checks have not started
 30 minutes after the last opening, the promotion counts as refused; a run that waits
 for a machine has started.
+
+### A quick run GitHub no longer keeps
+
+GitHub deletes runs and their jobs after the retention set for them, so step 4
+tells "absent" from "not green". A `ci-develop` that is there and is not a
+success (job or, without a run, commit status: red, cancelled, skipped, pending,
+queued) stops the command, as does a run that lists no `ci-develop`. When no
+quick run and no `ci-develop` status is listed on the head of that pull request,
+the command goes on, warns in its log and in the body of the promotion, and
+names the pull request: the full run tests the promoted commit, so nothing enters
+the trunk untested. This also covers a quick run that never started, which
+cannot be told apart. An error of GitHub, or a list not read to its end, is not
+an absence: the command stops.
+
+The red comment of a promotion never says "never run by the quick lane" about
+jobs of a run that is gone. What the push of a merged promotion started on the
+trunk is judged on the runs GitHub still lists: a red that GitHub deleted before
+anybody looked is no longer said.
 
 **What it says, and where.** A red or refused promotion gets one comment per
 attempt. It mentions the person, gives the reason, links the red jobs, names those the

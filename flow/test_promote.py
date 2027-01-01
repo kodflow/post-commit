@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, unquote
 import yaml
 
 import promote
-from flow_api import APIError
+from flow_api import APIError, GitHub
 from flow_controller import blob_sha
 from promote import Promoter, Stop, main, overdue
 from promotion import BOT_LOGIN, branch_name
@@ -367,8 +367,7 @@ class OrderTests(PromoteCase):
                 (lambda api: api.feature(3, policy=policy_v2(trunk="master")), "not valid"),
                 (lambda api: api.refs.update(develop=api.refs["main"]), "nothing to promote"),
                 (lambda api: api.feature(3, quick=[("ci-develop", "failure")]), "no green ci-develop"),
-                (lambda api: api.feature(3, quick=[("unit", "success")]), "no green ci-develop"),
-                (lambda api: api.feature(3, quick=()), "no green ci-develop")):
+                (lambda api: api.feature(3, quick=[("unit", "success")]), "no green ci-develop")):
             with self.subTest(message=message):
                 self.api = FakeGitHub()
                 change(self.api)
@@ -894,6 +893,109 @@ class ErrorTests(PromoteCase):
         self.api.prove(**{"secret-job": "failure", "ci-main": "failure"})
         self.assertEqual(self.follow(number), 1)
         self.assertEqual(self.log, ["promotion opened", "promotion red"])
+
+
+class ExpiredQuickRunTests(PromoteCase):
+    """GitHub deletes old runs and their jobs: absent is not "not green"."""
+
+    WARNING = "is no longer kept"
+
+    def head(self, number):
+        return self.api.pulls[number]["head"]["sha"]
+
+    def status(self, number, state):
+        self.api.post_status(self.head(number), {"context": "ci-develop", "state": state, "description": ""})
+
+    def test_without_any_check_left_it_goes_on_and_says_so_twice(self):
+        self.api.feature(3, quick=())
+        number = self.order()
+        body = self.api.pulls[number]["body"]
+        self.assertIn("**Warning:** the quick run of #3, the last pull request merged into develop, " + self.WARNING, body)
+        warning, = [line for line in self.log if self.WARNING in line]
+        self.assertTrue(warning.startswith("::warning::"))
+        self.assertTrue(warning.endswith(": #3"))
+
+    def test_the_log_of_a_private_target_names_no_pull_request(self):
+        self.api = FakeGitHub(private=True)
+        self.api.feature(3, quick=())
+        self.order()
+        warning, = [line for line in self.log if self.WARNING in line]
+        self.assertNotIn("#", warning)
+
+    def test_a_green_run_still_kept_says_nothing(self):
+        number = self.order()
+        self.assertNotIn(self.WARNING, self.api.pulls[number]["body"] + " ".join(self.log))
+
+    def test_a_check_that_is_there_and_not_green_still_refuses(self):
+        for result in ("failure", "cancelled", "skipped", None):
+            with self.subTest(result=result):
+                self.api = FakeGitHub()
+                self.api.feature(3, quick=[("ci-develop", result)])
+                self.refuses("no green ci-develop")
+
+    def test_a_run_that_lists_no_job_yet_still_refuses(self):
+        self.api.feature(3)
+        run = self.api.runs[-1]
+        run.update(status="queued", conclusion=None)
+        self.api.jobs[run["id"]] = []
+        self.refuses("no green ci-develop")
+
+    def test_a_status_left_without_its_run_counts(self):
+        for state in ("failure", "error", "pending"):
+            with self.subTest(state=state):
+                self.api = FakeGitHub()
+                self.api.feature(3, quick=())
+                self.status(3, "success")
+                self.status(3, state)  # the latest
+                self.refuses("no green ci-develop")
+        self.api = FakeGitHub()
+        self.api.feature(3, quick=())
+        self.status(3, "failure")
+        self.status(3, "success")
+        number = self.order()
+        self.assertNotIn(self.WARNING, self.api.pulls[number]["body"] + " ".join(self.log))
+
+    def test_an_error_of_github_is_not_an_absence(self):
+        for pattern, quick in ((r"GET .*/actions/runs\?.*", ()), (r"GET .*/actions/runs/\d+/attempts/.*", (("ci-develop", "success"),)),
+                               (r"GET .*/commits/\w+/statuses.*", ())):
+            for error in (APIError("x", 502), APIError("x", 404), OSError(), json.JSONDecodeError("cut", "", 0)):
+                with self.subTest(pattern=pattern, error=error):
+                    self.api = FakeGitHub()
+                    self.api.feature(3, quick=quick)
+                    self.api.failures = [(pattern, error, False)] * 5
+                    self.refuses("cannot read its (quick run|statuses)")
+
+    def test_a_list_not_read_to_its_end_is_not_an_absence(self):
+        """The pages of the real client, whose second one is never read."""
+        for last, field in ((r"actions/runs\?.*head_sha", "workflow_runs"), (r"commits/\w+/statuses", None)):
+            with self.subTest(list=last):
+                self.api = FakeGitHub()
+                self.api.feature(3, quick=())
+                answer, full = self.api.request, [{"path": GATE, "context": "other", "id": 1}] * 100
+
+                def request(method, endpoint, payload=None):
+                    if not re.search(last, endpoint) or self.head(3) not in endpoint:
+                        return answer(method, endpoint, payload)
+                    if re.search(r"[?&]page=1$", endpoint):
+                        return {field: full} if field else full
+                    raise APIError(endpoint, 502)
+
+                self.api.request = request
+                self.api.pages = types.MethodType(GitHub.pages, self.api)
+                with self.assertRaisesRegex(Stop, "cannot read its (quick run|statuses): HTTP 502"):
+                    self.order()
+                self.nothing_opened_or_closed()
+
+    def test_a_red_promotion_does_not_call_never_run_what_is_no_longer_kept(self):
+        # The quick run of #1; dropping it from the list would shift the ids.
+        self.api.runs[0]["head_sha"] = "gone"
+        number = self.api.promotion()
+        self.api.prove(unit="failure", windows="failure", **{"ci-main": "failure"})
+        self.assertEqual(self.follow(number), 1)
+        body, = self.api.said(number)
+        self.assertNotIn("Never run by the quick lane", body)
+        self.assertIn("### Not seen in the quick runs still kept\n\n- `windows`\n\n", body)
+        self.assertIn("GitHub keeps no quick run of #1 any more", body)
 
 
 class CommandTests(unittest.TestCase):

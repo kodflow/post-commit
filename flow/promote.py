@@ -190,14 +190,38 @@ class Promoter:
                      if pr["merged_at"] and pr["base"]["ref"] == "develop"), None)
 
     def quick_jobs(self, policy, pr):
-        """The jobs of the last quick run on a pull request to develop."""
+        """The jobs of the last quick run on a pull request to develop; None
+        when GitHub lists no such run, which it deletes after a while."""
         runs = [run for run in self.api.pages(f"repos/{self.repo}/actions/runs", "workflow_runs",
                                               {"head_sha": pr["head"]["sha"], "event": "pull_request"})
                 if run["path"].split("@")[0] == policy["quick"]]
         if not runs:
-            return []
+            return None
         run = max(runs, key=lambda item: item["id"])
         return self.api.pages(f"repos/{self.repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs")
+
+    def quick_status(self, pr):
+        """The state of the latest status named as the quick summary, or None."""
+        # GitHub lists the latest first.
+        listed = self.api.pages(f"repos/{self.repo}/commits/{pr['head']['sha']}/statuses")
+        return next((item["state"] for item in listed if item["context"] == QUICK_SUMMARY), None)
+
+    def require_quick(self, policy, pr):
+        """Stop unless what is left of the quick summary on a pull request is
+        green. True when nothing is left of it: GitHub no longer keeps the run.
+        The full run of the promotion tests the commit either way. Only a
+        complete, successful read says that nothing is there."""
+        jobs = self.retry("read its quick run", lambda: self.quick_jobs(policy, pr))
+        if jobs is None:
+            state = self.retry("read its statuses", lambda: self.quick_status(pr))
+            if state is None:
+                return True
+            green = state == "success"
+        else:
+            green = [job["conclusion"] for job in jobs if job["name"] == QUICK_SUMMARY] == ["success"]
+        if not green:
+            raise Stop(f"the last pull request merged into develop has no green {QUICK_SUMMARY}", f"#{pr['number']}")
+        return False
 
     def recently_merged(self, other_than=None):
         """The promotions whose report may still be due, leaving out one number:
@@ -282,7 +306,7 @@ class Promoter:
             dead.append(pr)
         self.left = due[0]["number"] if due else None
         try:
-            commit, trunk_sha, policy, enrolling = self.check_develop()
+            commit, trunk_sha, policy, enrolling, unkept = self.check_develop()
         except NothingToPromote:
             if not due:
                 raise
@@ -295,11 +319,12 @@ class Promoter:
             self.keep_rules()
         for pr in dead:
             self.abandon(pr)
-        return self.open(commit, trunk_sha, login, dead)
+        return self.open(commit, trunk_sha, login, dead, unkept)
 
     def check_develop(self):
         """(tip of develop, tip of the trunk, policy, whether the trunk still
-        has no version 2), when that tip can be promoted."""
+        has no version 2, the pull request whose quick run is no longer kept or
+        None), when that tip can be promoted."""
         develop = self.retry("read develop", lambda: self.absent("branches/develop"))
         if develop is None:
             raise Stop("this repository has no develop")
@@ -316,14 +341,17 @@ class Promoter:
                            lambda: self.get(f"compare/{trunk_sha}...{commit}?per_page=1"))["ahead_by"]
         if not ahead:
             raise NothingToPromote("nothing to promote: the trunk holds every commit of develop")
+        unkept = None
         if "quick" in policy:
             last = self.retry("read the last pull request of develop", lambda: self.brought_by(commit))
-            jobs = self.retry("read its quick run", lambda: self.quick_jobs(policy, last)) if last else None
-            if jobs is not None and [job["conclusion"] for job in jobs if job["name"] == QUICK_SUMMARY] != ["success"]:
-                raise Stop(f"the last pull request merged into develop has no green {QUICK_SUMMARY}", f"#{last['number']}")
+            if last and self.require_quick(policy, last):
+                unkept = last["number"]
+                self.say(f"::warning::the quick run of the last pull request merged into develop is no longer kept "
+                         f"(or never ran): nothing says {QUICK_SUMMARY} was green, the full run will test it",
+                         f"#{unkept}")
         current = self.retry("read the policy", lambda: read_file(self.api, self.repo, POLICY_PATH, trunk_sha))
         # As in promotion.effective_policy: anything else there is judged as it is.
-        return commit, trunk_sha, policy, current is None or policy_version(current) == 1
+        return commit, trunk_sha, policy, current is None or policy_version(current) == 1, unkept
 
     def install(self, commit, policy, login):
         """The first promotion: the branch rules go on before it is opened."""
@@ -356,13 +384,16 @@ class Promoter:
         found = self.brought_by(origin) if origin else None
         return found and found["number"]
 
-    def open(self, commit, trunk_sha, login, replaced):
+    def open(self, commit, trunk_sha, login, replaced, unkept=None):
         merged = self.retry("list the pull requests to promote", lambda: self.merged_since(trunk_sha, commit))
         files = self.retry("compare the workflows", lambda: changed_ci_files(self.api, self.repo, trunk_sha, commit))
         body = "\n\n".join(filter(None, (
             f"Promotion of `develop` at {commit} to `{self.trunk}`, ordered by @{login}.",
             "Replaces " + ", ".join(f"#{pr['number']}" for pr in replaced) + "." if replaced else "",
             "It merges by itself once its checks are green. Its head never moves; closing it abandons it.",
+            f"**Warning:** the quick run of #{unkept}, the last pull request merged into develop, is no longer kept "
+            f"by GitHub (or never ran): nothing says its `{QUICK_SUMMARY}` was green. The full run of this promotion "
+            "tests the commit." if unkept else "",
             "### Pull requests since the last promotion", bullets([f"#{pr['number']}" for pr in merged]),
             "### Workflows and policy it changes", bullets([code(path) for path in files]),
             f"<!-- promote:by={login} -->")))
@@ -485,12 +516,20 @@ class Promoter:
         own = {*policy.get("promotion_checks", ()), GATE_JOB}
         names = list(dict.fromkeys(job["name"] for job in red if job["name"] not in own))
         if names and "quick" in policy:
-            ran = {job["name"] for item in merged
-                   for job in self.retry("read a quick run", lambda item=item: self.quick_jobs(policy, item))
-                   if job["conclusion"] not in (None, "skipped")}
+            ran, gone = set(), []
+            for item in merged:
+                jobs = self.retry("read a quick run", lambda item=item: self.quick_jobs(policy, item))
+                if jobs is None:
+                    gone.append(f"#{item['number']}")
+                ran |= {job["name"] for job in jobs or () if job["conclusion"] not in (None, "skipped")}
             unseen = [name for name in names if name not in ran]
             if unseen:
-                lines += ["### Never run by the quick lane on these pull requests", bullets([code(name) for name in unseen])]
+                lines += ["### Not seen in the quick runs still kept" if gone else
+                          "### Never run by the quick lane on these pull requests",
+                          bullets([code(name) for name in unseen])]
+                if gone:
+                    lines.append(f"GitHub keeps no quick run of {', '.join(gone[:MAX_LISTED])} any more: "
+                                 "these jobs may have run there.")
         lines += ["### Pull requests since the last promotion", bullets([f"#{item['number']}" for item in merged])]
         lines.append(
             "If a machine failed: \"Re-run failed jobs\", then the same command, which follows this same commit. "
