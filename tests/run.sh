@@ -1197,6 +1197,7 @@ n="$(grep 'github\.event\.pull_request' "$ROOT/action.yml" \
       | grep -vF -e 'PR_BASE: ${{ github.event.pull_request.base.sha }}' \
                  -e 'PR_HEAD: ${{ github.event.pull_request.head.sha }}' \
                  -e 'LANES_DRAFT: ${{ github.event.pull_request.draft }}' \
+                 -e 'LANES_TITLE: ${{ github.event.pull_request.title }}' \
                  -e 'LANES_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}' \
                  -e "\${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}" \
       | wc -l | tr -d ' ')"

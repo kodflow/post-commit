@@ -17,6 +17,7 @@
 # usage: lanes.sh <report-file>, with
 #   LANES_EVENT LANES_ACTION LANES_NUMBER LANES_DRAFT LANES_REPOSITORY
 #   LANES_BASE LANES_HEAD LANES_HEAD_REPOSITORY     names, from the event
+#   LANES_TITLE                                     the pull request's
 #   LANES_BASE_SHA LANES_HEAD_SHA
 #
 # exit 0 = nothing refused · 1 = refused
@@ -84,7 +85,7 @@ fi
 "$PYTHON" -E -B "$ROOT/flow/lanes.py" --report "$WORK/lanes.md" --number "${LANES_NUMBER:-0}" \
     --action "${LANES_ACTION:-}" --draft "${LANES_DRAFT:-}" --repo "${LANES_REPOSITORY:-}" \
     --base="${LANES_BASE:-}" --head="${LANES_HEAD:-}" --head-repo="${LANES_HEAD_REPOSITORY:-}" \
-    --base-rev="$BASE" --head-rev="$HEAD"
+    --base-rev="$BASE" --head-rev="$HEAD" --title="${LANES_TITLE:-}"
 rc=$?
 if [ "$rc" -gt 1 ] || { [ "$rc" -eq 1 ] && [ ! -s "$WORK/lanes.md" ]; }; then
     unable "The lane rule stopped on an error of its own (see the run). It is a defect of kodflow/post-commit, not of this pull request."

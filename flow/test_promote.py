@@ -49,6 +49,7 @@ class FakeGitHub:
         self.commits, self.refs, self.files = {}, {}, {}
         self.pulls, self.runs, self.jobs = {}, [], {}
         self.comments, self.statuses, self.events, self.on_sleep = {}, {}, {}, []
+        self.messages = {}
         self.locked, self.policy = True, policy_v2()
         base = self.commit("m0", policy=self.policy)
         self.refs = {"main": base, "develop": base}
@@ -159,6 +160,7 @@ class FakeGitHub:
                 (r"GET commits", lambda: self.history(query)),
                 (r"GET commits/(\w+)/pulls", self.pulls_of),
                 (r"GET git/commits/(\w+)", lambda commit: {
+                    "message": self.messages.get(commit, "feat: change"),
                     "parents": [{"sha": item} for item in self.commits[commit]["parents"]], "tree": {"sha": "tree"}}),
                 (r"GET commits/(\w+)/statuses", lambda commit: self.statuses.get(commit, [])),
                 (r"POST statuses/(\w+)", lambda commit: self.post_status(commit, payload)),
@@ -996,6 +998,19 @@ class ExpiredQuickRunTests(PromoteCase):
         self.assertNotIn("Never run by the quick lane", body)
         self.assertIn("### Not seen in the quick runs still kept\n\n- `windows`\n\n", body)
         self.assertIn("GitHub keeps no quick run of #1 any more", body)
+
+
+class SkippedCommitTests(PromoteCase):
+    def test_checks_that_never_start_on_such_a_commit_name_the_cause(self):
+        for message, named in (("Merge pull request #3\n\ndocs: [skip ci]", True), ("Merge pull request #3", False)):
+            with self.subTest(message=message):
+                self.api = FakeGitHub()
+                number = self.api.promotion()
+                self.api.messages[self.api.pulls[number]["head"]["sha"]] = message
+                self.assertEqual(self.follow(number), 1)
+                body, = self.api.said(number)
+                self.assertIn("full-not-started", body)
+                self.assertEqual("`[skip ci]`" in body, named)
 
 
 class CommandTests(unittest.TestCase):

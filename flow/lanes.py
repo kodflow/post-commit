@@ -24,7 +24,7 @@ if os.environ.get("LANES_YAML_DIR"):
     sys.path.append(os.environ["LANES_YAML_DIR"])
 import yaml
 
-from flow_policy import (POLICY_PATH, PROMOTION_PREFIX, QUICK_JOB_MINUTES, STUB_WORKFLOW, exceptions,
+from flow_policy import (POLICY_PATH, PROMOTION_PREFIX, QUICK_JOB_MINUTES, SKIPS_CI, STUB_WORKFLOW, exceptions,
                          parse_policy_v2, policy_version, trunk_branch)
 
 DEVELOP = "develop"
@@ -58,6 +58,7 @@ class Pull:
     repo: str
     base_rev: str      # revisions of the checkout
     head_rev: str
+    title: str = ""
 
     @property
     def own(self):
@@ -199,6 +200,23 @@ def check_branches(pull, trunk, found):
     found.add("trunk-commit", f"the branch `{DEVELOP}` does not exist, and the policy needs it. Create it from "
               f"`{trunk}`: `git fetch origin {trunk} && git push origin FETCH_HEAD:refs/heads/{DEVELOP}`, "
               f"then `{pull.ready_command}` to check this pull request again.")
+
+
+def check_skips(pull, found):
+    """A commit of develop, or the title that goes into its merge commit, may
+    be the head of a promotion: its full CI would never start."""
+    if pull.base != DEVELOP:
+        return
+    why = ("GitHub starts no workflow for a commit whose message says so, and a promotion of it would wait for a "
+           "full CI that never starts.")
+    if SKIPS_CI.search(pull.title):
+        found.add("skip-ci", f"the title goes into the merge commit on `{DEVELOP}`. {why} Take the instruction out of "
+                  f"the title, then `{pull.ready_command}` to check it again.")
+    log = git("log", "-z", "--format=%H%n%B", f"{pull.base_rev}..{pull.head_rev}").decode(errors="replace")
+    named = [entry.split("\n", 1)[0] for entry in log.split("\0") if SKIPS_CI.search(entry.partition("\n")[2])]
+    if named:
+        shown = ", ".join(f"`{sha[:12]}`" for sha in named[:MAX_COMMITS])
+        found.add("skip-ci", f"commit(s) {shown} tell GitHub to skip the CI. {why} Reword them.")
 
 
 # --- workflows ----------------------------------------------------------------
@@ -640,6 +658,7 @@ def judge(pull):
         trunk = trunk_branch(read_policy(base_raw)[0] or policy)
         check_branches(pull, trunk, found)
         check_new_commit(pull, policy, files, found)
+        check_skips(pull, found)
     return enrolled, found
 
 
@@ -660,7 +679,7 @@ def annotation(text):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    for name in ("number", "action", "draft", "base", "head", "head-repo", "repo", "base-rev", "head-rev", "report"):
+    for name in ("number", "action", "draft", "base", "head", "head-repo", "repo", "base-rev", "head-rev", "report", "title"):
         parser.add_argument("--" + name, required=True)
     options = vars(parser.parse_args(argv))
     target = options.pop("report")
