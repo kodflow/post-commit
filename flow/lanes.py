@@ -189,6 +189,18 @@ def check_new_commit(pull, policy, files, found):
                   f"start on a push. Mark it ready again: `{pull.ready_command}`.")
 
 
+def check_branches(pull, trunk, found):
+    """Without develop there is nowhere to move a pull request: that is the one
+    thing to say, with what creates it."""
+    if commit(f"refs/remotes/origin/{DEVELOP}") or not commit(f"refs/remotes/origin/{trunk}"):
+        check_source(pull, trunk, found)
+        check_trunk_commits(pull, trunk, found)
+        return
+    found.add("trunk-commit", f"the branch `{DEVELOP}` does not exist, and the policy needs it. Create it from "
+              f"`{trunk}`: `git fetch origin {trunk} && git push origin refs/remotes/origin/{trunk}:refs/heads/{DEVELOP}`, "
+              f"then `{pull.ready_command}` to check this pull request again.")
+
+
 # --- workflows ----------------------------------------------------------------
 
 class Loader(yaml.BaseLoader):
@@ -626,8 +638,7 @@ def judge(pull):
         check_workflows(policy, files, found)
     if policy:
         trunk = trunk_branch(read_policy(base_raw)[0] or policy)
-        check_source(pull, trunk, found)
-        check_trunk_commits(pull, trunk, found)
+        check_branches(pull, trunk, found)
         check_new_commit(pull, policy, files, found)
     return enrolled, found
 
