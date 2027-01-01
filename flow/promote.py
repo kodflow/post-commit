@@ -83,9 +83,10 @@ def open_promotions(api, repo, trunk):
 
 
 def unless_stalled(facts, decision, now):
-    """The decision, or a refusal when the checks never started: no run will
-    ever end the wait."""
-    never = [item for item in decision.findings if item.reason in ("full-not-started", "check-not-started")]
+    """The decision, or a refusal when the checks never started, or the secret
+    scanner never concluded: no run will ever end the wait."""
+    never = [item for item in decision.findings
+             if item.reason in ("full-not-started", "check-not-started", "scan-not-concluded")]
     if (decision.outcome != WAITING or not never or now - facts.since < STARTED_WITHIN
             or any(run["status"] != "completed" for run in facts.runs.values())):
         return decision
@@ -537,11 +538,19 @@ class Promoter:
                     lines.append(f"GitHub keeps no quick run of {', '.join(gone[:MAX_LISTED])} any more: "
                                  "these jobs may have run there.")
         lines += ["### Pull requests since the last promotion", bullets([f"#{item['number']}" for item in merged])]
-        lines.append(
-            "If a machine failed: \"Re-run failed jobs\", then the same command, which follows this same commit. "
-            "Otherwise correct it on `develop`, then the same command, which closes this one and takes the new tip."
-            if decision.outcome == RED else
-            "No new run clears this. Once its cause is gone, the same command closes this one and takes the tip of `develop`.")
+        scans = [run for run in facts.scans if run["status"] == "completed" and run["conclusion"] in RED_CONCLUSIONS]
+        if scans:
+            lines += ["### Secret scan", bullets([f"[{code(run['name'])}]({run['html_url']}): {run['conclusion']}"
+                                                  for run in scans]),
+                      "A secret it found must be revoked: it is in the history already. Running the jobs again does "
+                      "not clear it: settle it with the scanner, then give the same command."]
+        if decision.outcome != RED:
+            lines.append("No new run clears this. Once its cause is gone, the same command closes this one "
+                         "and takes the tip of `develop`.")
+        elif red or not scans:
+            lines.append("If a machine failed: \"Re-run failed jobs\", then the same command, which follows this "
+                         "same commit. Otherwise correct it on `develop`, then the same command, which closes this "
+                         "one and takes the new tip.")
         runs = "-".join(f"{run['id']}.{run.get('run_attempt', 1)}" for _, run in sorted(facts.runs.items()))
         self.comment(pr["number"], f"<!-- promote:{decision.outcome} {runs or 'no-run'} -->", "\n\n".join(lines))
 

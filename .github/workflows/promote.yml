@@ -94,6 +94,8 @@ jobs:
           owner: ${{ needs.check.outputs.owner }}
           repositories: ${{ needs.check.outputs.name }}
           permission-actions: read
+          # The secret scanner's check run. The App must have been granted it.
+          permission-checks: read
           permission-administration: write
           permission-contents: write
           permission-pull-requests: write
@@ -117,6 +119,8 @@ jobs:
           owner: ${{ needs.check.outputs.owner }}
           repositories: ${{ needs.check.outputs.name }}
           permission-actions: read
+          # The secret scanner's check run. The App must have been granted it.
+          permission-checks: read
           permission-contents: write
           permission-pull-requests: write
           permission-statuses: write

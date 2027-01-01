@@ -279,7 +279,7 @@ WAITING = {"queued", "in_progress", "waiting", "requested", "pending"}
 def required_state(rules, jobs, statuses, own=("flow-admission",), single=()):
     """What develop's required checks say about a head, before asking to merge.
 
-    The kodflow-ci App does not hold Checks: read, so check runs are read the
+    The controller's token does not hold Checks: read, so check runs are read the
     two ways its token can: a context pinned to GitHub Actions (integration
     15368) through the Actions jobs of the head's pull_request runs, matched
     by job name (two workflows reporting it: unreadable); an unpinned context

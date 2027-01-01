@@ -6,8 +6,9 @@ workflow proves on it stays proved. decide() is pure: it takes the Facts that
 read_facts() collected and calls nothing. settle() alone writes.
 
 The names of the checks come from the policy, never from GitHub's rules: the
-verdict is the same where GitHub refuses rules. The App holds no Checks: read,
-so a check is read as an Actions job, never as a check run.
+verdict is the same where GitHub refuses rules. A check of a workflow is read as
+an Actions job; the secret scanner, another App, as its check run, which takes
+Checks: read on a private repository.
 
 flow_controller.py stays the version 1 path; nothing here is shared with it but
 the reader of a file.
@@ -30,6 +31,8 @@ STATUS_CONTEXT = "flow-promotion"
 GATE_JOB = "post-commit"
 WORKFLOWS = ".github/workflows"
 NOT_SHOWN = "merge-not-shown-yet"
+SCAN_APP = "gitguardian"    # the slug of the secret scanner's App, which no workflow can bear
+SCAN_CHECK = "GitGuardian Security Checks"
 
 # Outcomes of a promotion.
 MERGED = "merged"    # done
@@ -81,6 +84,9 @@ class Facts:
     # The latest pull_request run of each workflow on this promotion, by path;
     # each one carries its jobs under "jobs".
     runs: dict = field(default_factory=dict)
+    # The secret scanner's check runs on the promoted commit; none where its App
+    # is not installed.
+    scans: tuple = ()
 
 
 def branch_name(commit):
@@ -155,6 +161,16 @@ def gate_findings(runs):
     return [check_finding(GATE_JOB, [], own)]
 
 
+def scan_findings(scans):
+    found = []
+    for run in scans:
+        if run["status"] != "completed":
+            found.append(Finding(WAITING, "scan-not-concluded", SCAN_CHECK))
+        elif run["conclusion"] not in ("success", "neutral", "skipped"):
+            found.append(Finding(RED, f"check-{run['conclusion']}".replace("_", "-"), SCAN_CHECK))
+    return list(dict.fromkeys(found))
+
+
 def undeclared_ci(policy, runs):
     """Without full, post-commit alone decides: only for a repository without CI."""
     return [Finding(REFUSED, "ci-without-full", path) for path, run in sorted(runs.items())
@@ -186,6 +202,7 @@ def decide(facts):
         found.append(Finding(REFUSED, "trunk-moved"))
     if pr.get("mergeable") is False:
         found.append(Finding(REFUSED, "merge-conflict"))
+    found += scan_findings(facts.scans)
     red_jobs = []
     if facts.policy:
         full = facts.policy.get("full")
@@ -292,6 +309,13 @@ def latest_runs(api, repo, pr, since):
         for path, run in latest.items()}
 
 
+def scans_of(api, repo, commit):
+    """The latest check runs of the secret scanner on a commit. Its App is what
+    says so: a job of a workflow may bear the same name."""
+    listed = api.pages(f"repos/{repo}/commits/{commit}/check-runs", "check_runs", {"check_name": SCAN_CHECK})
+    return tuple(run for run in listed if (run.get("app") or {}).get("slug") == SCAN_APP)
+
+
 def read_facts(api, repo, number):
     repository_name(repo)
     trunk = api.request("GET", f"repos/{repo}")["default_branch"]
@@ -306,7 +330,7 @@ def read_facts(api, repo, number):
     landed = tip["sha"] != pr["base"]["sha"] and reachable(api, repo, commit, tip["sha"])
     return Facts(repo, trunk, pr, trunk_sha=tip["sha"], landed=landed, since=since, policy=policy,
                  policy_errors=errors, in_develop=reachable(api, repo, commit, "develop"),
-                 runs=latest_runs(api, repo, pr, since))
+                 runs=latest_runs(api, repo, pr, since), scans=scans_of(api, repo, commit))
 
 
 def judge(api, repo, number):
