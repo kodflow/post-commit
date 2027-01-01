@@ -116,7 +116,7 @@ class LaneCase(unittest.TestCase):
 
     def event(self, repo, head, base, **changes):
         return {"LANES_EVENT": "pull_request", "LANES_ACTION": "opened", "LANES_NUMBER": "7", "LANES_DRAFT": "false",
-                "LANES_REPOSITORY": REPO, "LANES_BASE": base, "LANES_HEAD": head, "LANES_HEAD_REPOSITORY": REPO,
+                "LANES_REPOSITORY": REPO, "LANES_BASE": base, "LANES_HEAD": head, "LANES_TITLE": "feat: change", "LANES_HEAD_REPOSITORY": REPO,
                 "LANES_HEAD_SHA": repo.git("rev-parse", head), "LANES_BASE_SHA": repo.git("rev-parse", base),
                 "PC_LANES_PYTHON": sys.executable, **changes}
 
@@ -257,6 +257,43 @@ class BranchTests(LaneCase):
         repo.branch("feat/x", "stable")
         self.assertRefused(self.lanes(repo, "feat/x", "stable"), "trunk-source", says="`stable`")
         self.assertGreen(self.lanes(repo, "feat/x"))
+
+
+class SkipCiTests(LaneCase):
+    """GitHub starts no workflow for a commit whose message holds one of these."""
+
+    STRINGS = ("[skip ci]", "[ci skip]", "[no ci]", "[skip actions]", "[actions skip]", "[Skip CI]")
+
+    def test_the_title_goes_into_the_merge_commit(self):
+        repo = self.repository()
+        repo.branch("feat/x", "develop")
+        for text in (*self.STRINGS, "skip-checks: true"):
+            title = text if text.startswith("skip") else f"docs: note {text}"
+            with self.subTest(title=title):
+                result = self.lanes(repo, "feat/x", LANES_TITLE=title)
+                self.assertRefused(result, "skip-ci", says="title")
+                self.assertIn("full CI", result.report)
+                self.assertIn("gh pr ready --undo 7 && gh pr ready 7", result.report)
+
+    def test_a_commit_message_anywhere_in_the_pull_request(self):
+        for message in ("docs: a [skip ci]", "docs: a\n\nbody [no ci]", "docs: a\n\n\nskip-checks: true",
+                        "docs: a\n\n\nskip-checks:true"):
+            with self.subTest(message=message):
+                self.setUp()
+                repo = self.repository()
+                repo.branch("feat/x", "develop")
+                sha = repo.commit({"a": "b"}, message)
+                repo.commit({"c": "d"})
+                self.assertRefused(self.lanes(repo, "feat/x"), "skip-ci", says=f"`{sha[:12]}`")
+
+    def test_the_words_alone_and_other_branches_pass(self):
+        repo = self.repository()
+        repo.branch("feat/x", "develop")
+        repo.commit({"a": "b"}, "docs: how to skip ci\n\nA skip-checks: true line in a sentence is no trailer.")
+        self.assertGreen(self.lanes(repo, "feat/x", LANES_TITLE="docs: when not to skip ci"))
+        # Only what goes to develop can end as the head of a promotion.
+        repo.branch("feat/y", "feat/x")
+        self.assertGreen(self.lanes(repo, "feat/y", "feat/x", LANES_TITLE="docs: [skip ci]"))
 
 
 class WorkflowTests(LaneCase):

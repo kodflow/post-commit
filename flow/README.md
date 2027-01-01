@@ -210,6 +210,7 @@ being enrolled. Everywhere else the check says nothing.
 | `trunk-source` | A pull request to the trunk that is not from a `promote/` branch of the repository | `block-merge` moves it to `develop`, unless it is a draft or comes from a fork: then `gh pr edit N --base develop`. In both cases, `gh pr ready --undo N && gh pr ready N` starts its checks |
 | `trunk-commit` | The trunk holds a commit `develop` cannot reach, other than a merge whose second parent it reaches: that one is a promotion | Merge the trunk into a branch cut from `develop`. Its pull request to `develop` is let through; merge it with a merge commit |
 | `trunk-commit` | `develop` does not exist | The one finding about branches: create it from the trunk with the command it gives. Nothing is moved |
+| `skip-ci` | A pull request to `develop` whose title or a commit message tells GitHub to skip the CI (`[skip ci]`, `[ci skip]`, `[no ci]`, `[skip actions]`, `[actions skip]`, a `skip-checks: true` line) | Take it out, then `gh pr ready --undo N && gh pr ready N` |
 | `new-commit` | A push to a pull request to `develop` already marked ready | `gh pr ready --undo N && gh pr ready N` |
 | `extra-workflow` | Another workflow starts on `pull_request` or `pull_request_target` | Move its jobs, or an exception |
 | `events` | `quick` or `full` starts on other events than the ones below | An exception allows more events, never fewer, and never `pull_request_target` on `full`: the guard of its first job lets that event through |
@@ -220,6 +221,14 @@ being enrolled. Everywhere else the check says nothing.
 | `full-guard` | `full` has no first job that fails for anything but a promotion, or a job that does not need it, directly or not | Copy the one below |
 | `pinned` | A `uses` of a workflow or of an `action.yml` / `action.yaml` under `.github` that is neither `./…`, `owner/repo[/path]@<40 hex>` nor `docker://image@sha256:<64 hex>` | Pin it, the version in a comment. No exception |
 | `workflow` | `quick` or `full` does not exist, or a workflow or an action file cannot be read | |
+
+**Skipped CI.** GitHub starts no `pull_request` workflow when the message of the
+head commit holds one of the `skip-ci` strings, and a promotion's head is a commit
+of `develop`, whose merge commit carries the title of its pull request. The check
+reads them when it runs: it does not run again when only the title changes, and it
+does not run at all when the head commit itself holds one, which the required
+check then shows as missing. The body of the pull request is not read: leave the
+merge commit message of the repository on its default, the title.
 
 The workflows and the policy are judged as a merge would leave them, so a branch
 cut before the last change of `develop` is not blamed for it. `new-commit` does

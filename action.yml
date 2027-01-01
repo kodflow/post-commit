@@ -190,6 +190,7 @@ runs:
         LANES_REPOSITORY: ${{ github.repository }}
         LANES_BASE: ${{ github.base_ref }}
         LANES_HEAD: ${{ github.head_ref }}
+        LANES_TITLE: ${{ github.event.pull_request.title }}
         LANES_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
         LANES_HEAD_SHA: ${{ steps.rev.outputs.head }}
         LANES_RANGE: ${{ steps.rev.outputs.range }}

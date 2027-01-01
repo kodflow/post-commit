@@ -29,7 +29,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from flow_api import APIError, GitHub, repository_name
-from flow_policy import POLICY_PATH, PROMOTION_PREFIX, policy_version
+from flow_policy import POLICY_PATH, PROMOTION_PREFIX, SKIPS_CI, policy_version
 from promotion import (BOT_LOGIN, GATE_JOB, MERGED, READY, RED, RED_CONCLUSIONS, REFUSED, WAITING, Decision, Finding,
                        Facts, branch_name, changed_ci_files, judge, policy_for, post_status, read_file, settle)
 
@@ -513,6 +513,12 @@ class Promoter:
         if red:
             lines += ["### Red jobs", bullets([f"[{code(job['name'])}]({job['html_url']}): {job['conclusion']}"
                                                for job in red])]
+        if any(item.reason in ("full-not-started", "check-not-started") for item in decision.findings):
+            message = self.retry("read the promoted commit", lambda: self.get(f"git/commits/{pr['head']['sha']}"))
+            if SKIPS_CI.search(message["message"]):
+                lines.append("The message of the promoted commit tells GitHub to skip the CI (`[skip ci]` or the "
+                             "like), so no workflow will ever start on it. Merge a pull request whose title and "
+                             "commits hold no such instruction into `develop`, then give the same command.")
         own = {*policy.get("promotion_checks", ()), GATE_JOB}
         names = list(dict.fromkeys(job["name"] for job in red if job["name"] not in own))
         if names and "quick" in policy:

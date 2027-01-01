@@ -197,6 +197,10 @@ WORKFLOW_PATH = re.compile(r"\.github/workflows/[A-Za-z0-9_][A-Za-z0-9_.-]*\.yml
 BRANCH_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:[./][A-Za-z0-9_-]+)*")
 JOB_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 PROMOTION_PREFIX = "promote/"
+# GitHub starts no push or pull_request workflow for a commit whose message
+# holds one of these.
+SKIPS_CI = re.compile(r"\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]|^skip-checks: ?true[ \t\r]*$",
+                      re.IGNORECASE | re.MULTILINE)
 V2_KEYS = {"version", "trunk", "quick", "full", "promotion_checks", "exceptions"}
 # Reported by the centre or by the quick workflow: never the name of a summary
 # of the full one.
