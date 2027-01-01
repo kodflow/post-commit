@@ -209,6 +209,7 @@ being enrolled. Everywhere else the check says nothing.
 | `policy` | The policy the pull request leaves is absent or invalid | Correct it |
 | `trunk-source` | A pull request to the trunk that is not from a `promote/` branch of the repository | `block-merge` moves it to `develop`, unless it is a draft or comes from a fork: then `gh pr edit N --base develop`. In both cases, `gh pr ready --undo N && gh pr ready N` starts its checks |
 | `trunk-commit` | The trunk holds a commit `develop` cannot reach, other than a merge whose second parent it reaches: that one is a promotion | Merge the trunk into a branch cut from `develop`. Its pull request to `develop` is let through; merge it with a merge commit |
+| `trunk-commit` | `develop` does not exist | The one finding about branches: create it from the trunk with the command it gives. Nothing is moved |
 | `new-commit` | A push to a pull request to `develop` already marked ready | `gh pr ready --undo N && gh pr ready N` |
 | `extra-workflow` | Another workflow starts on `pull_request` or `pull_request_target` | Move its jobs, or an exception |
 | `events` | `quick` or `full` starts on other events than the ones below | An exception allows more events, never fewer, and never `pull_request_target` on `full`: the guard of its first job lets that event through |
