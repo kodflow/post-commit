@@ -1,6 +1,7 @@
 """The lane rule, through scripts/lanes.sh, on real repositories: a bare origin
 and the checkout of a pull request's head, as actions/checkout leaves it."""
 
+import http.server
 import json
 import os
 import re
@@ -8,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -145,6 +147,34 @@ class LaneCase(unittest.TestCase):
         repo.branch("feat/x", "develop", files)
         result = self.lanes(repo, "feat/x")
         self.assertRefused(result, *rules, says=says) if rules else self.assertGreen(result)
+
+
+class Runs:
+    """The runs list of GitHub's API, on a local port."""
+
+    def __init__(self, runs, status=200):
+        asked = self.asked = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                asked.append(self.path)
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(json.dumps({"workflow_runs": runs}).encode())
+
+            def log_message(self, *arguments):
+                pass
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.env = {"LANES_TOKEN": "t", "GITHUB_API_URL": f"http://127.0.0.1:{self.server.server_port}"}
+
+    def __enter__(self):
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *error):
+        self.server.shutdown()
+        self.server.server_close()
 
 
 class BranchTests(LaneCase):
@@ -358,6 +388,34 @@ class WorkflowTests(LaneCase):
         allowed = policy(exceptions=[{"rule": "events", "workflow": FULL, "reason": "why"}])
         text = example("full").replace("permissions:", "  pull_request_target:\npermissions:")
         self.assertEqual(self.rules(**{FULL: text, POLICY: allowed}), ["events"])
+
+    def test_a_push_judged_after_quick_started_on_it_is_no_new_commit(self):
+        """GitHub may queue ready_for_review before the synchronize of the push:
+        the push is then judged last, with quick already started on its commit."""
+        repo = self.repository()
+        repo.branch("feat/x", "develop")
+        head = repo.git("rev-parse", "feat/x")
+        with Runs([{"path": QUICK, "head_sha": head}]) as api:
+            self.assertGreen(self.lanes(repo, "feat/x", LANES_ACTION="synchronize", **api.env))
+            asked, = api.asked
+            self.assertEqual(asked, f"/repos/{REPO}/actions/runs?head_sha={head}&event=pull_request&per_page=100")
+
+    def test_it_stays_refused_without_a_quick_run_to_show(self):
+        repo = self.repository()
+        repo.branch("feat/x", "develop")
+        unseen = "wait until this check has started, then toggle again"
+        for runs, status, read in (([], 200, True), ([{"path": FULL}], 200, True),
+                                   ([{"path": QUICK}], 403, False), (None, 200, False)):
+            with self.subTest(runs=runs, status=status), Runs(runs, status) as api:
+                result = self.lanes(repo, "feat/x", LANES_ACTION="synchronize", **api.env)
+                self.assertRefused(result, "new-commit")
+                (self.assertNotIn if read else self.assertIn)(unseen, result.report)
+        result = self.lanes(repo, "feat/x", LANES_ACTION="synchronize", LANES_TOKEN="t",
+                            GITHUB_API_URL="http://127.0.0.1:1")
+        self.assertRefused(result, "new-commit", says=unseen)
+
+    def test_the_action_gives_the_rule_the_job_s_own_token(self):
+        self.assertIn("LANES_TOKEN: ${{ github.token }}\n", (ROOT / "action.yml").read_text())
 
     def test_a_push_event_that_starts_quick_by_exception_is_no_new_commit(self):
         allowed = policy(exceptions=[{"rule": "events", "workflow": QUICK, "reason": "why"}])

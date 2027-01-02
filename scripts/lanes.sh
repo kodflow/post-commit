@@ -18,6 +18,7 @@
 #   LANES_EVENT LANES_ACTION LANES_NUMBER LANES_DRAFT LANES_REPOSITORY
 #   LANES_BASE LANES_HEAD LANES_HEAD_REPOSITORY     names, from the event
 #   LANES_TITLE                                     the pull request's
+#   LANES_TOKEN, GITHUB_API_URL                     to read the runs of the head commit
 #   LANES_BASE_SHA LANES_HEAD_SHA
 #
 # exit 0 = nothing refused · 1 = refused
@@ -76,7 +77,7 @@ git merge-tree --write-tree "$HEAD" "$HEAD" >/dev/null 2>&1 \
 (cd "$WORK" && "$PYTHON" -E -c 'import sys; sys.exit(sys.version_info < (3, 10))') 2>/dev/null \
     || unable "This repository is on a version 2 policy, and its runner has no python3 of version 3.10 or later. Install it on the runner."
 if ! (cd "$WORK" && "$PYTHON" -E -c 'import yaml') 2>/dev/null; then
-    (cd "$WORK" && "$PYTHON" -E -m pip install --isolated --disable-pip-version-check --quiet --no-deps --only-binary :all: \
+    (cd "$WORK" && env -u LANES_TOKEN "$PYTHON" -E -m pip install --isolated --disable-pip-version-check --quiet --no-deps --only-binary :all: \
         --require-hashes --target "$WORK/yaml" -r "$ROOT/scripts/lanes-requirements.txt") > "$WORK/pip.log" 2>&1 \
         || { cat "$WORK/pip.log"; unable "The runner's python3 has no PyYAML, and installing it failed (see the run). Install python3-yaml on the runner, or run this job again."; }
     export LANES_YAML_DIR="$WORK/yaml"

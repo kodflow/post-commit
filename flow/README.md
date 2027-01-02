@@ -211,7 +211,7 @@ being enrolled. Everywhere else the check says nothing.
 | `trunk-commit` | The trunk holds a commit `develop` cannot reach, other than a merge whose second parent it reaches: that one is a promotion | Merge the trunk into a branch cut from `develop`. Its pull request to `develop` is let through; merge it with a merge commit |
 | `trunk-commit` | `develop` does not exist | The one finding about branches: create it from the trunk with the command it gives. Nothing is moved |
 | `skip-ci` | A pull request to `develop` whose title or a commit message tells GitHub to skip the CI (`[skip ci]`, `[ci skip]`, `[no ci]`, `[skip actions]`, `[actions skip]`, a `skip-checks: true` line) | Take it out, then `gh pr ready --undo N && gh pr ready N` |
-| `new-commit` | A push to a pull request to `develop` already marked ready | `gh pr ready --undo N && gh pr ready N` |
+| `new-commit` | A push to a pull request to `develop` already marked ready, unless a `quick` run is listed on the pushed commit (see below) | `gh pr ready --undo N && gh pr ready N` |
 | `extra-workflow` | Another workflow starts on `pull_request` or `pull_request_target` | Move its jobs, or an exception |
 | `events` | `quick` or `full` starts on other events than the ones below | An exception allows more events, never fewer, and never `pull_request_target` on `full`: the guard of its first job lets that event through |
 | `summary` | A summary is missing, held by two jobs, a matrix or a called workflow, or has another condition than `always()` | |
@@ -221,6 +221,25 @@ being enrolled. Everywhere else the check says nothing.
 | `full-guard` | `full` has no first job that fails for anything but a promotion, or a job that does not need it, directly or not | Copy the one below |
 | `pinned` | A `uses` of a workflow or of an `action.yml` / `action.yaml` under `.github` that is neither `./…`, `owner/repo[/path]@<40 hex>` nor `docker://image@sha256:<64 hex>` | Pin it, the version in a comment. No exception |
 | `workflow` | `quick` or `full` does not exist, or a workflow or an action file cannot be read | |
+
+**A push judged late.** GitHub may queue the `ready_for_review` of a
+`gh pr ready --undo N && gh pr ready N` before the `synchronize` of the push just
+made: that one then cancels it and is judged last. The check therefore reads the
+runs of the pushed commit and refuses nothing when `quick` has one, which only
+`opened`, `reopened` or `ready_for_review` can have started. On a private
+repository the read needs `actions: read` in the job's permissions; without it
+the refusal stands.
+
+After a push, wait for the gate to start on the new commit before the toggle:
+
+```sh
+until [ -n "$(gh run list --commit "$(git rev-parse HEAD)" --workflow post-commit.yml --json databaseId --jq '.[]')" ]
+do sleep 5; done && gh pr ready --undo N && gh pr ready N
+```
+
+**To add with the next change of the stub**, not on its own: `actions: read` on
+the `post-commit` job of `stub/post-commit-v2.yml`, so that private repositories
+get the same reading.
 
 **Skipped CI.** GitHub starts no `pull_request` workflow when the message of the
 head commit holds one of the `skip-ci` strings, and a promotion's head is a commit
