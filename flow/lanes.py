@@ -13,11 +13,13 @@ before the last change of develop is not blamed for the files it never touched.
 """
 
 import argparse
+import http.client
 import json
 import os
 import re
 import subprocess
 import sys
+import urllib.request
 from dataclasses import dataclass, field
 
 if os.environ.get("LANES_YAML_DIR"):
@@ -180,11 +182,36 @@ def check_trunk_commits(pull, trunk, found):
               "merge it with a merge commit, never a squash.")
 
 
+def quick_started(pull, workflow):
+    """Whether GitHub lists a run of quick on the head commit. quick does not
+    start on a push, so one of its runs says that somebody marked the pull
+    request ready, or opened it, on this commit: GitHub may queue that event
+    before the one of the push, which is then judged last.
+
+    False too when the runs cannot be read: on a private repository the token
+    of the job needs actions: read.
+    """
+    token, api = os.environ.get("LANES_TOKEN"), os.environ.get("GITHUB_API_URL")
+    if not token or not api:
+        return False
+    asked = urllib.request.Request(
+        f"{api}/repos/{pull.repo}/actions/runs?head_sha={pull.head_rev}&event=pull_request&per_page=100",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(asked, timeout=10) as answer:
+            runs = json.load(answer)["workflow_runs"]
+        return any(run["path"].split("@")[0] == workflow for run in runs)
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def check_new_commit(pull, policy, files, found):
     # Without quick there is no run to start again.
     if pull.base == DEVELOP and pull.action == "synchronize" and not pull.draft and "quick" in policy:
         # An exception may have it start on a push.
         if exceptions(policy, "events", workflow=policy["quick"]) and starts_on_push(files.get(policy["quick"]), pull.own):
+            return
+        if quick_started(pull, policy["quick"]):
             return
         found.add("new-commit", "a commit was pushed to a pull request already marked ready, and the quick CI does not "
                   f"start on a push. Mark it ready again: `{pull.ready_command}`.")
