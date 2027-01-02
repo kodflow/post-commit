@@ -188,12 +188,12 @@ def quick_started(pull, workflow):
     request ready, or opened it, on this commit: GitHub may queue that event
     before the one of the push, which is then judged last.
 
-    False too when the runs cannot be read: on a private repository the token
-    of the job needs actions: read.
+    None when the runs cannot be read: on a private repository the token of
+    the job needs actions: read.
     """
     token, api = os.environ.get("LANES_TOKEN"), os.environ.get("GITHUB_API_URL")
     if not token or not api:
-        return False
+        return None
     asked = urllib.request.Request(
         f"{api}/repos/{pull.repo}/actions/runs?head_sha={pull.head_rev}&event=pull_request&per_page=100",
         headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"})
@@ -202,7 +202,7 @@ def quick_started(pull, workflow):
             runs = json.load(answer)["workflow_runs"]
         return any(run["path"].split("@")[0] == workflow for run in runs)
     except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
-        return False
+        return None
 
 
 def check_new_commit(pull, policy, files, found):
@@ -211,10 +211,14 @@ def check_new_commit(pull, policy, files, found):
         # An exception may have it start on a push.
         if exceptions(policy, "events", workflow=policy["quick"]) and starts_on_push(files.get(policy["quick"]), pull.own):
             return
-        if quick_started(pull, policy["quick"]):
+        started = quick_started(pull, policy["quick"])
+        if started:
             return
+        # Without the runs, a toggle made right after the push cannot be seen.
+        unseen = "" if started is False else (" This check could not read the runs of that commit: if you have just "
+                                             "marked it ready, wait until this check has started, then toggle again.")
         found.add("new-commit", "a commit was pushed to a pull request already marked ready, and the quick CI does not "
-                  f"start on a push. Mark it ready again: `{pull.ready_command}`.")
+                  f"start on a push. Mark it ready again: `{pull.ready_command}`.{unseen}")
 
 
 def check_branches(pull, trunk, found):

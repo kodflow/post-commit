@@ -403,11 +403,16 @@ class WorkflowTests(LaneCase):
     def test_it_stays_refused_without_a_quick_run_to_show(self):
         repo = self.repository()
         repo.branch("feat/x", "develop")
-        for runs, status in (([], 200), ([{"path": FULL}], 200), ([{"path": QUICK}], 403), (None, 200)):
+        unseen = "wait until this check has started, then toggle again"
+        for runs, status, read in (([], 200, True), ([{"path": FULL}], 200, True),
+                                   ([{"path": QUICK}], 403, False), (None, 200, False)):
             with self.subTest(runs=runs, status=status), Runs(runs, status) as api:
-                self.assertRefused(self.lanes(repo, "feat/x", LANES_ACTION="synchronize", **api.env), "new-commit")
-        self.assertRefused(self.lanes(repo, "feat/x", LANES_ACTION="synchronize", LANES_TOKEN="t",
-                                      GITHUB_API_URL="http://127.0.0.1:1"), "new-commit")
+                result = self.lanes(repo, "feat/x", LANES_ACTION="synchronize", **api.env)
+                self.assertRefused(result, "new-commit")
+                (self.assertNotIn if read else self.assertIn)(unseen, result.report)
+        result = self.lanes(repo, "feat/x", LANES_ACTION="synchronize", LANES_TOKEN="t",
+                            GITHUB_API_URL="http://127.0.0.1:1")
+        self.assertRefused(result, "new-commit", says=unseen)
 
     def test_the_action_gives_the_rule_the_job_s_own_token(self):
         self.assertIn("LANES_TOKEN: ${{ github.token }}\n", (ROOT / "action.yml").read_text())

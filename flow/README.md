@@ -230,6 +230,17 @@ runs of the pushed commit and refuses nothing when `quick` has one, which only
 repository the read needs `actions: read` in the job's permissions; without it
 the refusal stands.
 
+After a push, wait for the gate to start on the new commit before the toggle:
+
+```sh
+until [ -n "$(gh run list --commit "$(git rev-parse HEAD)" --workflow post-commit.yml --json databaseId --jq '.[]')" ]
+do sleep 5; done && gh pr ready --undo N && gh pr ready N
+```
+
+**To add with the next change of the stub**, not on its own: `actions: read` on
+the `post-commit` job of `stub/post-commit-v2.yml`, so that private repositories
+get the same reading.
+
 **Skipped CI.** GitHub starts no `pull_request` workflow when the message of the
 head commit holds one of the `skip-ci` strings, and a promotion's head is a commit
 of `develop`, whose merge commit carries the title of its pull request. The check
